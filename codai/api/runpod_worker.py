@@ -228,6 +228,16 @@ class RunpodModelConfig:
     # Send a conversation back to the pod that already served it, so the remote's
     # prefix/KV cache still holds its context. Off = always pick the least-loaded.
     sticky_sessions: bool = True
+    # Concentrate a light load on as few pods as it justifies, instead of
+    # spreading it over every pod that happens to be up. The idle reaper is per
+    # pod, so least-connections over an over-provisioned fleet keeps EVERY pod
+    # alive under a trickle: two pods each touched every ~240s never reach a
+    # 900s idle_timeout_s, and on 2026-11-26 two embedding pods billed 13 hours
+    # with nothing in flight. With this on, a request goes to one of the
+    # ceil((in_flight+1) / scale_up_inflight_per_pod) busiest pods, so the
+    # surplus receives nothing and is reaped; a fleet the load does need is
+    # balanced exactly as before. Off = always balance over every pod.
+    pack_light_load: bool = True
     idle_timeout_s: int = 300                # destroy a pod this long after its last request
     # --- placement ---
     # RunPod data centre (region) for this model's pods, e.g. "EU-RO-1". Blank
@@ -2470,6 +2480,7 @@ def parse_model_runpod(block: Optional[dict]) -> RunpodModelConfig:
     cfg.max_inflight_per_pod = max(0, _as_int(b.get("max_inflight_per_pod"),
                                               cfg.max_inflight_per_pod))
     cfg.sticky_sessions = _as_bool(b.get("sticky_sessions"), cfg.sticky_sessions)
+    cfg.pack_light_load = _as_bool(b.get("pack_light_load"), cfg.pack_light_load)
     cfg.idle_timeout_s = max(0, _as_int(b.get("idle_timeout_s"), cfg.idle_timeout_s))
     cfg.boot_timeout_s = max(30, _as_int(b.get("boot_timeout_s"), cfg.boot_timeout_s))
     cfg.load_timeout_s = max(30, _as_int(b.get("load_timeout_s"), cfg.load_timeout_s))
@@ -4509,12 +4520,36 @@ class RunpodPodPool:
             for p in free:
                 if p.pod_id == pid:
                     return p
+        free = self._pack(free)
         # Weighted least-connections. Plain least-inflight is card-blind: in a
         # mixed fleet it hands an A100 and an A40 the same number of pages, so
         # the fast card drains its share and idles while the slow one straggles
         # -- and a document finishes only when its LAST page lands, so the
         # slowest pod sets the latency the client sees.
         return min(free, key=lambda x: _load(x) / max(0.01, self.pod_weight(x)))
+
+    def _pack(self, free: list) -> list:
+        """The pods a light load should be spread over: as many as it justifies.
+
+        Same arithmetic as scaling up — one pod per ``scale_up_inflight_per_pod``
+        requests in flight, counting the one being placed — so a fleet the load
+        needs is left whole and balanced as before. When there are more pods
+        than that, only the busiest (most recently used among equals) keep
+        receiving work; the rest go quiet and the idle reaper retires them.
+        Least-connections over all of them would touch each one just often
+        enough that none ever looks idle. A pod over the line is never starved
+        of a request it is needed for: the moment the load grows, the set grows.
+        """
+        if len(free) <= 1 or not getattr(self.mcfg, "pack_light_load", True):
+            return free
+        threshold = max(1, int(getattr(self.mcfg, "scale_up_inflight_per_pod", 1) or 1))
+        total = sum(_load(p) for p in free)
+        need = -(-(total + 1) // threshold)          # ceil, in integers
+        if need >= len(free):
+            return free
+        ranked = sorted(free, key=lambda p: (_load(p), float(p.last_used or 0.0)),
+                        reverse=True)
+        return ranked[:need]
 
     def _remember_affinity(self, affinity: str, pod: "PodHandle") -> None:
         if not affinity or not getattr(self.mcfg, "sticky_sessions", True):

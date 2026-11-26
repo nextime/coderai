@@ -3337,7 +3337,7 @@ async def api_model_configure(request: Request, username: str = Depends(require_
         if isinstance(sd, list) and sd:
             rpo["schedule_days"] = [str(d).strip().lower() for d in sd if str(d).strip()]
         # bools
-        for k in ("allow_spot", "allow_open_pod", "sticky_sessions", "keep_warm",
+        for k in ("allow_spot", "allow_open_pod", "sticky_sessions", "pack_light_load", "keep_warm",
                   "model_url_is_tar", "venv_on_volume", "schedule_enabled",
                   # rent a different card when no preferred one is free, and let
                   # a client lease warm pods

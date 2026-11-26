@@ -96,7 +96,10 @@ def test_the_faster_card_is_given_more_of_the_load():
 
 
 def test_an_equal_fleet_still_balances_evenly():
-    p = _pool()
+    # A load that needs both pods (4+1 in flight at 2 per pod -> 3 pods' worth)
+    # is balanced as before. A lighter one is packed: see
+    # test_runpod_pack_light_load.py.
+    p = _pool(threshold=2)
     a = _pod("a", "NVIDIA A40", 48.0, inflight=3)
     b = _pod("b", "NVIDIA A40", 48.0, inflight=1)
     p.pods = [a, b]
