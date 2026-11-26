@@ -63,6 +63,14 @@ def test_a_fleet_the_load_needs_is_balanced_as_before():
     assert p._pick([a, b, c], "") is b
 
 
+def test_off_by_default_so_other_pools_keep_balancing():
+    p = _pool(pack=False)
+    del p.mcfg.pack_light_load
+    a, b = _pod("a", inflight=1, last_used=100.0), _pod("b", inflight=0)
+    p.pods = [a, b]
+    assert p._pick([a, b], "") is b
+
+
 def test_off_restores_plain_balancing():
     p = _pool(pack=False)
     a, b = _pod("a", inflight=1, last_used=100.0), _pod("b", inflight=0)
@@ -71,5 +79,6 @@ def test_off_restores_plain_balancing():
 
 
 def test_the_setting_is_read_from_the_model_config():
-    assert rw.parse_model_runpod({}).pack_light_load is True
+    assert rw.parse_model_runpod({}).pack_light_load is False
+    assert rw.parse_model_runpod({"pack_light_load": True}).pack_light_load is True
     assert rw.parse_model_runpod({"pack_light_load": False}).pack_light_load is False

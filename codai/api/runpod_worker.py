@@ -236,8 +236,9 @@ class RunpodModelConfig:
     # with nothing in flight. With this on, a request goes to one of the
     # ceil((in_flight+1) / scale_up_inflight_per_pod) busiest pods, so the
     # surplus receives nothing and is reaped; a fleet the load does need is
-    # balanced exactly as before. Off = always balance over every pod.
-    pack_light_load: bool = True
+    # balanced exactly as before. Off (the default) = always balance over every
+    # pod; turn it on per model for a bursty, light load such as embeddings.
+    pack_light_load: bool = False
     idle_timeout_s: int = 300                # destroy a pod this long after its last request
     # --- placement ---
     # RunPod data centre (region) for this model's pods, e.g. "EU-RO-1". Blank
@@ -4540,7 +4541,7 @@ class RunpodPodPool:
         enough that none ever looks idle. A pod over the line is never starved
         of a request it is needed for: the moment the load grows, the set grows.
         """
-        if len(free) <= 1 or not getattr(self.mcfg, "pack_light_load", True):
+        if len(free) <= 1 or not getattr(self.mcfg, "pack_light_load", False):
             return free
         threshold = max(1, int(getattr(self.mcfg, "scale_up_inflight_per_pod", 1) or 1))
         total = sum(_load(p) for p in free)
