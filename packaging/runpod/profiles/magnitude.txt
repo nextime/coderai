@@ -1,0 +1,4 @@
+# magnitude as a coderai pod (light core). The engine lives outside this venv -- see
+# Dockerfile.capability-magnitude and packaging/engines/magnitude.sh -- so the main venv needs only
+# what coderai itself uses to supervise and proxy it.
+nvidia-ml-py>=12.0.0

@@ -103,6 +103,36 @@ def get_active_llamasrv_config():
         pass
 
 
+def _get_active_engine(attr: str):
+    """The active config block ``attr`` from the server config, or None."""
+    try:
+        from codai.admin.routes import config_manager
+        if config_manager is not None and config_manager.config is not None:
+            return getattr(config_manager.config, attr, None)
+    except Exception:
+        pass
+    return None
+
+
+def get_active_strata_config():
+    """Return the active StrataConfig, or None."""
+    return _get_active_engine("strata")
+
+
+def get_active_qwenflash_config():
+    """Return the active QwenFlashConfig (lean-qwenflash), or None."""
+    return _get_active_engine("qwenflash")
+
+
+def get_active_magnitude_config():
+    """Return the active MagnitudeConfig, or None."""
+    return _get_active_engine("magnitude")
+
+
+#: The engines driven by :mod:`codai.api.managed_engine_worker`.
+MANAGED_ENGINES = ("strata", "qwenflash", "magnitude")
+
+
 def get_active_llamampere_config():
     """Return the active LlamAmpereConfig (the FORK engine), or None.
 
@@ -286,7 +316,7 @@ _EVICT_HEADROOM_FRACTION_KEY = "evict_headroom_fraction"
 _WAIT_IDLE_SAY_EVERY_S = 15.0
 
 _ENGINE_BACKENDS = ("ds4", "colibri", "k3", "kt", "vllm", "llamasrv",
-                    "llamampere", "runpod")
+                    "llamampere", "strata", "qwenflash", "magnitude", "runpod")
 
 
 def _engine_config(engine: str):
@@ -299,6 +329,9 @@ def _engine_config(engine: str):
         "vllm": get_active_vllm_config,
         "llamasrv": get_active_llamasrv_config,
         "llamampere": get_active_llamampere_config,
+        "strata": get_active_strata_config,
+        "qwenflash": get_active_qwenflash_config,
+        "magnitude": get_active_magnitude_config,
         "runpod": get_active_runpod_config,
     }.get(engine)
     return getter() if getter else None
@@ -438,7 +471,8 @@ def _model_entry_for(model_name: str):
 #: engine, the model would fall back to the ordinary in-process path, and the
 #: only symptom is that a model configured for one engine is quietly answered
 #: by another. Both spellings resolve; nothing has to be migrated.
-_ENGINE_KEY_ALIASES = {"llamasrv_fork": "llamampere"}
+_ENGINE_KEY_ALIASES = {"llamasrv_fork": "llamampere",
+                       "lean-qwenflash": "qwenflash", "lean_qwenflash": "qwenflash"}
 
 
 def normalise_engine_key(key: str) -> str:
@@ -553,6 +587,11 @@ _ENGINE_NAME_CLAIMS = {
     "vllm": _vllm_name_claims,
     "llamasrv": _llamasrv_name_claims,
     "llamampere": _llamampere_name_claims,
+    # The managed MoE engines serve GGUFs (or EXL3) other engines serve too, so
+    # none of them may claim a model by its name: pin-only.
+    "strata": lambda _n: False,
+    "qwenflash": lambda _n: False,
+    "magnitude": lambda _n: False,
     "runpod": _runpod_name_claims,
 }
 
@@ -953,6 +992,15 @@ class ModelManager:
         # the server has — speculative decoding (the draft-and-verify loop is in
         # llama.cpp's common/, not in libllama) and real slots with continuous
         # batching. Pin-selected only, so the default GGUF path is untouched.
+        _managed = resolve_engine_backend(model_name)
+        if _managed in MANAGED_ENGINES:
+            from codai.backends.managed_engine import ManagedEngineBackend
+            print(f"Routing '{model_name}' to the managed {_managed} engine")
+            self.backend_type = _managed
+            self.backend = ManagedEngineBackend(_engine_config(_managed))
+            self.backend.load_model(model_name, **kwargs)
+            self.tool_parser = ModelParserAdapter(model_name=model_name)
+            return
         if llamampere_should_handle(model_name):
             from codai.backends.llamasrv import LlamaSrvBackend
             print(f"Routing '{model_name}' to a managed llama-server (fork)")

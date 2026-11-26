@@ -418,6 +418,13 @@ PUBLISHED_CAPABILITY_IMAGES = (
     # the OCR model only; everything else on it is pinned back seven minor
     # releases. See packaging/runpod/profiles/vllm-ocr.txt for the measurement.
     "vllm-ocr",
+    # The managed MoE engines that stream experts from RAM/NVMe, one image
+    # each because they share nothing: Strata (C++/CUDA + its Python front
+    # end), lean-qwenflash (ExLlamaV3 in its own torch venv) and Magnitude (a
+    # Rust release). A model names one with `engine: coderai-<name>`.
+    "strata",
+    "qwenflash",
+    "magnitude",
 )
 
 #: Model backends served by an engine image, and which image. ds4, colibri
@@ -425,9 +432,11 @@ PUBLISHED_CAPABILITY_IMAGES = (
 #: (kt-kernel + SGLang, pinning their own torch) that takes a venv of its own,
 #: so it has an image of its own rather than doubling the first.
 _ENGINE_POD_BACKENDS = ("ds4", "colibri", "k3", "kt", "vllm", "llamasrv",
-                        "llamampere")
+                        "llamampere", "strata", "qwenflash", "magnitude")
 _ENGINE_POD_IMAGE = {"kt": "engines-kt", "vllm": "vllm",
-                     "llamasrv": "llamasrv", "llamampere": "llamampere"}
+                     "llamasrv": "llamasrv", "llamampere": "llamampere",
+                     "strata": "strata", "qwenflash": "qwenflash",
+                     "magnitude": "magnitude"}
 #: runpod-block `engine` values that mean "a coderai pod running THIS server",
 #: as opposed to `vllm`/`llamacpp`, which mean the upstream images.
 #:
@@ -447,7 +456,10 @@ _CODERAI_SERVER_ENGINES = {"coderai-vllm": "vllm", "coderai-llama": "llama",
                            # The llamAmpere fork as a coderai pod: the image a
                            # spark2_5 GGUF (or any sjkvarn* model) is served from,
                            # so a pod matches the local `llamampere` engine.
-                           "coderai-llamampere": "llamampere"}
+                           "coderai-llamampere": "llamampere",
+                           "coderai-strata": "strata",
+                           "coderai-qwenflash": "qwenflash",
+                           "coderai-magnitude": "magnitude"}
 
 #: Capabilities served by a published image other than their own name.
 _CAPABILITY_IMAGE_ALIASES = {
@@ -751,6 +763,10 @@ def engine_pod_backend(entry: dict, mcfg: "RunpodModelConfig" = None) -> str:
         return "llamasrv"
     if want == "coderai-llamampere":
         return "llamampere"
+    if want in ("coderai-strata", "coderai-qwenflash", "coderai-magnitude"):
+        return want.split("-", 1)[1]
+    if want == "lean-qwenflash":
+        return "qwenflash"
     if want in ("coderai-vllm", "coderai-vllm-ocr"):
         # Both are coderai's vLLM backend; they differ only in which vLLM the
         # image carries, which is the image's business and not the engine's.
@@ -1189,6 +1205,13 @@ _ENGINE_FORWARDED_FIELDS = {
     "llamampere": ("ctx", "n_gpu_layers", "parallel", "flash_attn",
                    "cache_type_k", "cache_type_v", "extra_args", "extra_env",
                    "model_id", "ready_timeout_s"),
+    # The managed MoE engines: how to RUN, never how to build (the source
+    # revision, release and CUDA archs are the image's).
+    "strata": ("ctx", "parallel", "drafting", "extra_args", "extra_env",
+               "model_id", "ready_timeout_s"),
+    "qwenflash": ("ctx", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
+                  "extra_args", "extra_env", "model_id", "ready_timeout_s"),
+    "magnitude": ("ctx", "extra_args", "extra_env", "model_id", "ready_timeout_s"),
 }
 #: The config attribute behind each engine name (ktransformers is the odd one).
 _ENGINE_CONFIG_ATTR = {"kt": "ktransformers"}
@@ -2019,6 +2042,7 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
             # to load a 154 GB GGUF with transformers. Other backend pins are
             # stripped below: vulkan/opencl say something about THIS machine.
             "backend", "ds4", "colibri", "k3", "llamasrv", "llamampere",
+            "strata", "qwenflash", "magnitude",
             # …and the vLLM block, for the same reason: tool-call syntax,
             # context and memory shape describe the MODEL, and a pod that does
             # not get them serves it differently from this install.

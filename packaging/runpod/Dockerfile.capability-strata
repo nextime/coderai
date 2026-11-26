@@ -1,0 +1,75 @@
+# CoderAI Strata pod — Strata (github.com/Niko1221/Strata, MIT), compiled in, driven by
+# coderai as a managed engine under the `strata` key. For MoE models whose experts stream
+# from RAM/NVMe (first target: Qwen3.8-Flash-Next GGUF).
+#
+# The engine is built by packaging/engines/strata.sh -- the SAME script a host runs on first
+# use -- in a CUDA devel stage, for every pod GPU generation listed in CUDA_ARCHS (a fat
+# binary plus PTX for the last). Only its engine component and Terminal (which bundles its own
+# CPython) are copied out, so nothing is compiled or downloaded on a rented pod. LIGHT core: nothing in coderai's own process needs torch here.
+#
+# Build:   packaging/runpod/build_capability_image.sh strata
+# Args:    STRATA_REF  the commit (must equal StrataConfig.git_ref; a test pins them)
+#          CUDA_ARCHS  80;86;89;90 by default (A100, Ampere workstation, Ada, Hopper)
+#          CUDA_DEVEL  12.9 (driver >= 575): Strata's CI builds 12.9 and 13.0, and 13.0
+#                      needs driver 580, which fewer rentable hosts have.
+
+ARG CORE_BASE=coderai-capability-base-light:latest
+ARG CUDA_DEVEL=nvidia/cuda:12.9.1-devel-ubuntu24.04
+ARG STRATA_REF=c234774038d1c9249cb33637d27b895d47b39786
+ARG CUDA_ARCHS=80;86;89;90
+
+FROM ${CUDA_DEVEL} AS engine
+ARG STRATA_REF
+ARG CUDA_ARCHS
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates git libgomp1 libatomic1 python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+COPY packaging/engines/strata.sh /strata.sh
+RUN sh /strata.sh /opt/coderai/strata "${STRATA_REF}" "${CUDA_ARCHS}"
+
+FROM ${CORE_BASE}
+ARG PROFILE=strata
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
+ENV PROFILE=${PROFILE}
+ARG IMAGE_TAG=unknown
+ENV CODERAI_IMAGE_TAG=${IMAGE_TAG}
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libatomic1 libnuma1 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/coderai/app
+COPY packaging/runpod/profiles/ /tmp/profiles/
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    python -m pip install --extra-index-url ${TORCH_INDEX} -r /tmp/profiles/${PROFILE}.txt; \
+    if python -c "import torch" 2>/dev/null; then echo "ERROR: torch in a light-core image" >&2; exit 1; fi; \
+    rm -rf /tmp/profiles
+COPY --from=engine /opt/coderai/strata/terminal /opt/coderai/strata/terminal
+COPY --from=engine /opt/coderai/strata/components /opt/coderai/strata/components
+COPY --from=engine /opt/coderai/strata/CODERAI_BUILD.json /opt/coderai/strata/
+# The Terminal carries its own relocatable CPython with its locked wheels (package_terminal.py).
+RUN /opt/coderai/strata/terminal/bin/strata --version
+# Every library the engine needs resolves inside the image (the driver is injected at run).
+RUN set -e; for d in /opt/coderai/strata/components/engine/*/; do \
+      miss=$(find "$d" -type f \( -name 'strata*' -o -name '*.so*' \) | while read -r f; do \
+        head -c4 "$f" | grep -q ELF || continue; \
+        LD_LIBRARY_PATH="$d" ldd "$f" 2>/dev/null | grep 'not found' | grep -v -E 'libcuda\.so|libnvidia'; done | sort -u); \
+      [ -z "$miss" ] || { echo "MISSING LIBRARIES in $d: $miss"; exit 1; }; done
+ENV CODERAI_STRATA_DIR=/opt/coderai/strata
+COPY . /opt/coderai/app
+RUN python -c "import codai.api.app; print('coderai imports OK for profile ${PROFILE}')"
+RUN python -c "\
+from pathlib import Path;\
+from codai.api.engines.strata import StrataAdapter;\
+from codai.api import managed_engine_worker as w;\
+from codai.config import StrataConfig;\
+import json;\
+c = StrataConfig(); root = w.install_dir(c);\
+assert str(root) == '/opt/coderai/strata', root;\
+assert StrataAdapter().built(c, root), 'strata build not found';\
+b = json.load(open(root / 'CODERAI_BUILD.json'));\
+assert b['ref'] == c.git_ref, (b['ref'], c.git_ref);\
+print('strata engine baked:', b)"
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || curl -fsSk https://127.0.0.1:8000/healthz || exit 1
+COPY packaging/runpod/boot.sh /opt/coderai/boot.sh
+RUN chmod +x /opt/coderai/boot.sh
+CMD ["/opt/coderai/boot.sh"]

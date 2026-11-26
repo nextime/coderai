@@ -73,12 +73,15 @@ model can be served with far higher concurrency.
 | `vllm` | [vLLM](https://github.com/vllm-project/vllm) | continuous batching + paged KV for high aggregate throughput; runs in an isolated venv |
 | `llamasrv` | [llama.cpp](https://github.com/ggml-org/llama.cpp)'s own `llama-server` | the **alternative front end for a GGUF**: speculative decoding and real slots (`-np`), which the in-process bindings cannot reach because the draft-and-verify loop lives in llama.cpp's `common/`. Pin-only; builds the bindings' own tree by default, or a pinned fork |
 | `llamampere` | the same `llama-server`, built from a **fork** of llama.cpp | a *second* engine, not a setting on the first: stock and fork serve at the same time, so a fork can be measured against stock llama.cpp on one card with the same weights instead of swapped in globally. Defaults to [llamAmpere](https://github.com/JakeATX/llamAmpere) (Ampere / sm_86). Pin-only, `backend: llamampere` |
+| `strata` | [Strata](https://github.com/Niko1221/Strata) | MoE models whose experts stream from RAM/NVMe (Qwen3.8-Flash-Next GGUF), up to 16 batched slots. Built from a pinned commit; runs offline. Pin-only, `backend: strata` |
+| `qwenflash` | [lean-qwenflash](https://github.com/MaxDevv/lean-qwenflash) | Qwen3.8-Flash-Next on ExLlamaV3 (EXL3 + a packed O_DIRECT expert store) on a 16 GB card, one request at a time. Pin-only, `backend: qwenflash` |
+| `magnitude` | [Magnitude](https://github.com/magnitudedev/magnitude) | kernels tuned on the card, experts tiered over VRAM/RAM/NVMe, continuous batching (GGUF). A pinned, checksummed release. Pin-only, `backend: magnitude` |
 | `runpod` | RunPod | a **remote rented GPU** — see below |
 | `host` | a machine you have | a capability image on **your own box** — always-on, or started by command |
 
 CoderAI owns the full lifecycle of each: build, weight download, process supervision,
-health, VRAM co-tenancy and teardown. `ds4`, `kt`, `vllm`, `llamasrv`, `runpod` and `host`
-are HTTP-proxy backends; `colibri` and `k3` are driven over a native wire protocol. `vllm`
+health, VRAM co-tenancy and teardown. `ds4`, `kt`, `vllm`, `llamasrv`, `strata`, `qwenflash`, `magnitude`, `runpod` and
+`host` are HTTP-proxy backends; `colibri` and `k3` are driven over a native wire protocol. `vllm`
 and `llamasrv` also appear as **first-class engine nodes** on the engines/tasks pages,
 alongside `nvidia` and `radeon`.
 

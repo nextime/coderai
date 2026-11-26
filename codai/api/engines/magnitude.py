@@ -1,0 +1,100 @@
+# CoderAI - OpenAI-compatible API server
+# Copyright (C) 2026 Stefy Lanza <stefy@nexlab.net>
+# Licensed under the GNU GPL v3 or later; see codai/__init__.py.
+"""Magnitude (github.com/magnitudedev/magnitude) under coderai.
+
+``magnitude-inference serve`` from a pinned release. Its ``/health`` answers
+before any model is loaded -- models are lazy, and a model's FIRST load also
+tunes kernels for the card -- so the warm-up asks it to load the model
+(``POST /api/v1/instances``) and only then is the engine ready. The model is
+offered to it as a local folder root; Magnitude names it by its own id, which
+is what requests must carry.
+"""
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Optional
+
+from codai.api.engines.base import EngineAdapter, Launch, packaging_script, run
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text or "model").strip("-")[:64] or "model"
+
+
+class MagnitudeAdapter(EngineAdapter):
+
+    def _build(self, root: Path) -> dict:
+        try:
+            return json.loads((root / "CODERAI_BUILD.json").read_text())
+        except Exception:
+            return {}
+
+    def built(self, cfg, root: Path) -> bool:
+        b = self._build(root)
+        return bool(b) and b.get("sha256") == cfg.release_sha256 \
+            and Path(b.get("bin", "")).is_file() and Path(b.get("installation", "")).is_file()
+
+    def build(self, cfg, root: Path) -> None:
+        run(["sh", packaging_script("magnitude.sh"), root, cfg.release_url,
+             cfg.release_sha256, cfg.git_ref, cfg.release_native_build], label="magnitude")
+
+    def launch(self, cfg, root: Path, *, model: str, host: str, port: int, key: str,
+               ctx: Optional[int], model_name: str, entry: dict) -> Launch:
+        path = Path(os.path.expanduser(model or ""))
+        if not path.exists():
+            raise RuntimeError(f"magnitude: model files not found at {path}")
+        folder = path if path.is_dir() else path.parent
+        b = self._build(root)
+        state = root / "state" / _slug(model_name or path.name)
+        state.mkdir(parents=True, exist_ok=True)
+        local = state / "local-models.json"
+        local.write_text(json.dumps({"roots": [{"kind": "Folder", "path": str(folder),
+                                                "enabled": True}],
+                                     "added": [], "hidden": [], "drafters": []}))
+        store = Path(getattr(cfg, "model_store", "") or (root / "models")).expanduser()
+        cache = Path(getattr(cfg, "cache_root", "") or (root / "cache")).expanduser()
+        store.mkdir(parents=True, exist_ok=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        argv = [b["bin"], "serve", "--installation", b["installation"],
+                "--bind", f"{host}:{port}", "--model-store", str(store),
+                "--cache-root", str(cache), "--local-models-config", str(local)]
+        if ctx:
+            argv += ["--context-tokens", str(int(ctx))]
+        # LD_LIBRARY_PATH emptied, as Magnitude's own launcher does on Linux: the
+        # binary finds its bundled NVRTC by rpath, and an inherited path (a pod's
+        # pip CUDA stack) must not shadow it.
+        return Launch(argv=argv, env={"MAGNITUDE_ICN_AUTH_TOKEN": key, "LD_LIBRARY_PATH": "",
+                                      "XDG_CACHE_HOME": str(cache / "xdg")},
+                      cwd=state, extra={"file": path.name})
+
+    def ready_body(self, response) -> bool:
+        try:
+            body = response.json() or {}
+        except Exception:
+            return False
+        return body.get("status") == "ok"
+
+    def warmup(self, cfg, url: str, key: str, *, model: str, model_name: str) -> Optional[str]:
+        import requests
+        h = {"Authorization": f"Bearer {key}"} if key else {}
+        ids = []
+        for _ in range(60):          # the first folder scan reads GGUF headers
+            r = requests.get(url + "/v1/models", headers=h, timeout=30)
+            r.raise_for_status()
+            ids = [m.get("id") for m in (r.json() or {}).get("data") or [] if m.get("id")]
+            if ids:
+                break
+            import time
+            time.sleep(5)
+        if not ids:
+            raise RuntimeError("Magnitude found no model in the folder it was given")
+        stem = re.sub(r"(-0000\d-of-\d{5})?\.gguf$", "", os.path.basename(model or "")).lower()
+        pick = next((i for i in ids if stem and stem in i.lower()), None) or ids[0]
+        r = requests.post(url + "/api/v1/instances", headers=h, json={"modelId": pick},
+                          timeout=float(getattr(cfg, "ready_timeout_s", 3600) or 3600))
+        if r.status_code >= 400:
+            raise RuntimeError(f"loading {pick} failed: HTTP {r.status_code} {r.text[:400]}")
+        return pick

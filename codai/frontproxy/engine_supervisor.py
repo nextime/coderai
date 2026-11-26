@@ -388,8 +388,13 @@ class EngineSupervisor:
         # owning its own server processes, so both can serve at once and a fork
         # can be measured rather than believed. Separate nodes also mean one can
         # be restarted (or crash) without touching the other's models.
+        # The managed MoE engines (Strata, lean-qwenflash, Magnitude) are the
+        # same shape -- an OpenAI server per model, owned by the node that
+        # routes to it -- so they are engine nodes the same way.
         for _attr, _name in (("llamasrv", "llamasrv"),
-                             ("llamampere", "llamampere")):
+                             ("llamampere", "llamampere"),
+                             ("strata", "strata"), ("qwenflash", "qwenflash"),
+                             ("magnitude", "magnitude")):
             _cfg = getattr(self.config, _attr, None)
             if _cfg is None or not getattr(_cfg, "enabled", False) \
                     or not nvidia_gpus():

@@ -152,7 +152,7 @@ def required_capability(model: Optional[str], path: Optional[str] = None,
     except Exception:
         b = (backend or "").strip().lower()
     if b in ("colibri", "ds4", "k3", "kt", "vllm", "llamasrv", "llamampere",
-             "runpod"):
+             "strata", "qwenflash", "magnitude", "runpod"):
         return b
     m = (model or "").lower()
 

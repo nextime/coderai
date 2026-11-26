@@ -1177,6 +1177,154 @@ class LlamAmpereConfig(LlamaSrvConfig):
 
 
 @dataclass
+class ManagedEngineConfig:
+    """An external inference engine that serves its own OpenAI-compatible HTTP API.
+
+    The base of three engines -- ``strata``, ``qwenflash`` and ``magnitude`` --
+    that all stream a large MoE model's experts from RAM and NVMe instead of
+    holding them in VRAM. Each has its own build, its own launch command and its
+    own readiness signal, which live in :mod:`codai.api.engines`; what they share
+    is here, and so is everything coderai does around them: the pinned source,
+    the managed subprocess on a loopback port behind a per-launch bearer, the
+    proxy (:class:`codai.backends.managed_engine.ManagedEngineBackend`), the
+    eviction, and the pod image that bakes the build.
+
+    Pin-only, like ``llamampere``: a model reaches one of these only through
+    ``backend: "<key>"`` in its models.json entry. None of them claims a model by
+    name, because the same GGUF serves on several engines and which one is the
+    whole question being asked.
+
+    Each subclass pins ``repo_url``/``git_ref`` (or a release) that its pod image
+    compiles in, and the two MUST move together: the image bakes a build and this
+    config describes it, and nothing at runtime can tell a prebuilt binary is not
+    the revision named here.
+    """
+
+    ENGINE_KEY = ""
+    ENGINE_LABEL = ""
+    LEGACY_ENGINE_KEYS: tuple = ()
+
+    enabled: bool = False
+    # Point at an engine already running elsewhere and coderai only proxies to it.
+    service_url: str = ""
+    repo_url: str = ""
+    git_ref: str = ""
+    install_dir: Optional[str] = None     # None = ~/.coderai/<key>
+    auto_build: bool = True               # build the engine on first use if missing
+    # CUDA architectures to compile for (a cmake list). The pod images build
+    # 80;86;89;90 -- A100, Ampere workstation cards, Ada, Hopper.
+    cuda_architectures: str = "80;86;89;90"
+    host: str = "127.0.0.1"
+    port: int = 0                         # 0 = a free loopback port per launch
+    ctx: int = 32768
+    # How many requests the engine decodes together. Reported to the pool as the
+    # pod's ceiling, so a client is never told an engine takes more than it does.
+    parallel: int = 1
+    api_key: str = ""                     # blank = a bearer minted per launch
+    extra_args: str = ""
+    extra_env: str = ""                   # whitespace-separated KEY=VALUE
+    ready_timeout_s: int = 3600           # a cold 100 GB MoE load is slow
+    model_id: str = ""
+
+
+@dataclass
+class StrataConfig(ManagedEngineConfig):
+    """Strata (github.com/Niko1221/Strata, MIT) -- engine key ``strata``.
+
+    A C++/CUDA MoE engine driven by its own Python front end
+    (``terminal/serve/server.py``), which serves OpenAI ``/v1/chat/completions``,
+    ``/v1/responses`` and Anthropic ``/v1/messages`` and batches up to 16 slots
+    for Qwen on NVIDIA. Its setup script prepares a model -- packs, tokenizer,
+    the run config the server reads -- once per model.
+
+    Strata fetches by itself unless told not to: a signed engine build, the
+    model, and a drafter. coderai builds the engine from the pinned source,
+    supplies the model's local files, and starts it offline; ``drafting`` is off
+    unless set, because the drafter is a download of its own.
+    """
+
+    ENGINE_KEY = "strata"
+    ENGINE_LABEL = "Strata"
+
+    repo_url: str = "https://github.com/Niko1221/Strata"
+    git_ref: str = "c234774038d1c9249cb33637d27b895d47b39786"
+    parallel: int = 4
+    # off | mtp | dflash2 -- the speculative drafter. Anything but off needs its
+    # files on disk (or a download Strata makes on first start).
+    drafting: str = "off"
+    # Where Strata keeps models, packs and drafter files. Blank = <install>/Strata-data.
+    data_dir: str = ""
+
+
+@dataclass
+class QwenFlashConfig(ManagedEngineConfig):
+    """lean-qwenflash (github.com/MaxDevv/lean-qwenflash) -- engine key ``qwenflash``.
+
+    Qwen3.8-Flash-Next on ExLlamaV3 (EXL3 weights), streaming the routed experts
+    from a packed direct-I/O store on NVMe into a bounded GPU cache. It is built
+    for ONE request at a time (``max_batch_size=1``): a second request queues.
+    So ``parallel`` is 1 and must stay 1, or a pool would believe a pod takes
+    work it only queues.
+
+    The weights are two things: the EXL3 checkpoint (``path`` of the model) and
+    the packed expert store (``store_path``), made from the checkpoint once by
+    the repo's pack script. The store is a byte layout, not GPU-specific, so it
+    can be built once and shipped on a volume -- but it must sit on a filesystem
+    that accepts O_DIRECT reads.
+    """
+
+    ENGINE_KEY = "qwenflash"
+    ENGINE_LABEL = "lean-qwenflash"
+    LEGACY_ENGINE_KEYS = ("lean-qwenflash", "lean_qwenflash")
+
+    repo_url: str = "https://github.com/MaxDevv/lean-qwenflash"
+    git_ref: str = "fa9a772d9aa9b94a5653a2c6880eeb97af0d2e9d"
+    ctx: int = 262144
+    parallel: int = 1
+    store_path: str = ""                  # the packed qwen.bin; blank = <model>/../store/qwen.bin
+    ram_gb: int = 8                       # host-RAM expert cache
+    chunk: int = 24576                    # prefill chunk
+    # The engine's own memory guards kill it (exit 86/87) past 16 GB of VRAM or
+    # host memory, counting the WHOLE card and the whole cgroup. 0 = derive from
+    # the card / ram_gb; set explicitly on a card shared with other models.
+    vram_limit_gb: int = 0
+    ram_limit_gb: int = 0
+    python: str = ""                      # interpreter for its venv; blank = python3
+
+
+@dataclass
+class MagnitudeConfig(ManagedEngineConfig):
+    """Magnitude (github.com/magnitudedev/magnitude, Apache-2.0) -- key ``magnitude``.
+
+    A Rust engine with continuous batching that tunes its kernels on the card it
+    runs on (on a model's first load) and tiers experts over VRAM, RAM and NVMe.
+    coderai runs the headless ``magnitude-inference serve`` binary from a pinned
+    release, verified by checksum -- the official distribution path; its NVRTC is
+    bundled, so no CUDA toolkit is needed.
+
+    Models are lazy: the server is ready before any model is, so the backend
+    loads the model explicitly before the first request. Kernel tuning results
+    are cached under ``cache_root`` and keyed by model, card and driver; keeping
+    that directory on a volume is what spares a pod the tuning on every boot.
+    """
+
+    ENGINE_KEY = "magnitude"
+    ENGINE_LABEL = "Magnitude"
+
+    repo_url: str = "https://github.com/magnitudedev/magnitude"
+    git_ref: str = "0.3.5"                # release version
+    release_url: str = ("https://github.com/magnitudedev/magnitude/releases/download/"
+                        "%40magnitudedev/cli%400.3.5/magnitude-icn-base-linux-x64-gnu.tar.gz")
+    release_sha256: str = "11e9ac540e2ba5cab324216338dae3bb4308ccd8751a3c55678923ce166a0b09"
+    # The engine build the release manifest names for that archive; the binary
+    # must report exactly this, or the install is refused.
+    release_native_build: str = "0.1.0+src.06b2ad7382ebd39615dc2849"
+    parallel: int = 8
+    model_store: str = ""                 # blank = <install>/models
+    cache_root: str = ""                  # blank = <install>/cache (kernel tuning lives here)
+
+
+@dataclass
 class RunpodConfig:
     """RunPod remote-GPU backend — account-level settings.
 
@@ -2071,6 +2219,9 @@ class Config:
     ds4: Ds4Config = field(default_factory=Ds4Config)
     llamasrv: LlamaSrvConfig = field(default_factory=LlamaSrvConfig)
     llamampere: LlamAmpereConfig = field(default_factory=LlamAmpereConfig)
+    strata: StrataConfig = field(default_factory=StrataConfig)
+    qwenflash: QwenFlashConfig = field(default_factory=QwenFlashConfig)
+    magnitude: MagnitudeConfig = field(default_factory=MagnitudeConfig)
     colibri: ColibriConfig = field(default_factory=ColibriConfig)
     k3: K3Config = field(default_factory=K3Config)
     ktransformers: KtransformersConfig = field(default_factory=KtransformersConfig)
@@ -2318,6 +2469,9 @@ class ConfigManager:
                 llamasrv=_dc(LlamaSrvConfig, config_data.get("llamasrv", {})),
                 llamampere=_dc(LlamAmpereConfig,
                                _engine_block(config_data, LlamAmpereConfig)),
+                strata=_dc(StrataConfig, _engine_block(config_data, StrataConfig)),
+                qwenflash=_dc(QwenFlashConfig, _engine_block(config_data, QwenFlashConfig)),
+                magnitude=_dc(MagnitudeConfig, _engine_block(config_data, MagnitudeConfig)),
                 colibri=_dc(ColibriConfig, config_data.get("colibri", {})),
                 k3=_dc(K3Config, config_data.get("k3", {})),
                 ktransformers=_dc(KtransformersConfig, config_data.get("ktransformers", {})),
@@ -2583,6 +2737,9 @@ class ConfigManager:
             # engine and silently dropped for the other.
             "llamasrv": _dc_dict(self.config.llamasrv),
             "llamampere": _dc_dict(self.config.llamampere),
+            "strata": _dc_dict(self.config.strata),
+            "qwenflash": _dc_dict(self.config.qwenflash),
+            "magnitude": _dc_dict(self.config.magnitude),
             "colibri": {
                 "enabled": self.config.colibri.enabled,
                 "service_url": self.config.colibri.service_url,
@@ -3112,7 +3269,9 @@ class ConfigManager:
         # (CODERAI_<ENGINE>_DIR, read by the worker itself), not this block's.
         for name, attr in (("ds4", "ds4"), ("colibri", "colibri"), ("k3", "k3"),
                            ("kt", "ktransformers"), ("vllm", "vllm"),
-                           ("llamasrv", "llamasrv"), ("llamampere", "llamampere")):
+                           ("llamasrv", "llamasrv"), ("llamampere", "llamampere"),
+                           ("strata", "strata"), ("qwenflash", "qwenflash"),
+                           ("magnitude", "magnitude")):
             if not _flag(f"CODERAI_{name.upper()}_ENABLED"):
                 continue
             eng = getattr(self.config, attr, None)
@@ -3141,6 +3300,10 @@ class ConfigManager:
                          # would silently claim an architecture it was not
                          # built for.
                          "tree", "git_ref", "cuda_architectures",
+                         # A managed engine's release and its venv's
+                         # interpreter are the image's too.
+                         "release_url", "release_sha256", "release_native_build",
+                         "python",
                          "extra_cmake_args", "require_matching_arch",
                          "api_key"):
                     continue            # local to whichever machine set them

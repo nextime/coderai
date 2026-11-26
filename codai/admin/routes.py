@@ -4307,6 +4307,10 @@ def build_settings_dict(c, gpu_cards):
         # like one that did not save.
         "llamasrv": _engine_block(c.llamasrv),
         "llamampere": _engine_block(c.llamampere),
+        # The managed MoE engines, generated the same way.
+        "strata": _engine_block(c.strata),
+        "qwenflash": _engine_block(c.qwenflash),
+        "magnitude": _engine_block(c.magnitude),
         "vllm": {
             "enabled": c.vllm.enabled,
             "service_url": c.vllm.service_url,
@@ -5061,6 +5065,29 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
                 pass
         if lc.attention not in ("xformers", "flash", "sdpa"):
             lc.attention = "xformers"
+    # The managed MoE engines: every field set by its dataclass type, so a field
+    # added to the config cannot load, run, and then be dropped by this save.
+    import dataclasses as _dcm
+    for _ekey, v in (("strata", c.strata), ("qwenflash", c.qwenflash),
+                     ("magnitude", c.magnitude)):
+        d = data.get(_ekey)
+        if not isinstance(d, dict):
+            continue
+        for f in _dcm.fields(v):
+            if f.name not in d:
+                continue
+            raw, cur = d.get(f.name), getattr(v, f.name)
+            try:
+                if isinstance(cur, bool):
+                    setattr(v, f.name, bool(raw))
+                elif isinstance(cur, int):
+                    setattr(v, f.name, max(0, int(raw or 0)))
+                elif f.name == "install_dir":
+                    setattr(v, f.name, (str(raw).strip() or None) if raw else None)
+                else:
+                    setattr(v, f.name, ("" if raw is None else str(raw)).strip())
+            except (TypeError, ValueError):
+                pass
     for _ekey, v in (("llamasrv", c.llamasrv), ("llamampere", c.llamampere)):
       if _ekey in data:
         d = data[_ekey]

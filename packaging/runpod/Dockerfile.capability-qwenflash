@@ -1,0 +1,73 @@
+# CoderAI lean-qwenflash pod — lean-qwenflash (github.com/MaxDevv/lean-qwenflash), driven by
+# coderai as a managed engine under the `qwenflash` key: Qwen3.8-Flash-Next on ExLlamaV3,
+# EXL3 weights, routed experts streamed from a packed O_DIRECT store.
+#
+# Its venv (torch cu128 + the vendored ExLlamaV3 + three offload extensions) is built by
+# packaging/engines/qwenflash.sh -- the script a host runs too -- in a stage that has the
+# SAME interpreter path as the runtime (python:3.12-slim + NVIDIA's toolkit), so the venv is
+# copied over intact. The extensions land where the server's QWEN_PREBUILT_EXT=1 switch loads
+# them, so a pod runs with no compiler and no ninja.
+#
+# One request at a time is the engine's design (max_batch_size=1): the pool must not send more.
+# The store must be on a filesystem that takes O_DIRECT reads (a pod's volume, not overlayfs).
+#
+# Build:   packaging/runpod/build_capability_image.sh qwenflash
+# Args:    QWENFLASH_REF  the commit (must equal QwenFlashConfig.git_ref; a test pins them)
+#          CUDA_ARCHS     80;86;89;90
+
+ARG CORE_BASE=coderai-capability-base-light:latest
+ARG PY_BASE=python:3.12-slim
+ARG QWENFLASH_REF=fa9a772d9aa9b94a5653a2c6880eeb97af0d2e9d
+ARG CUDA_ARCHS=80;86;89;90
+
+FROM ${PY_BASE} AS engine
+ARG QWENFLASH_REF
+ARG CUDA_ARCHS
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git gnupg; \
+    curl -fsSL -o /tmp/keyring.deb \
+        https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb; \
+    dpkg -i /tmp/keyring.deb; apt-get update; \
+    apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 \
+        libcublas-dev-12-8 libcusparse-dev-12-8 libcusolver-dev-12-8 libcurand-dev-12-8 cuda-nvrtc-dev-12-8 \
+        cuda-profiler-api-12-8; \
+    rm -rf /var/lib/apt/lists/* /tmp/keyring.deb
+ENV CUDA_HOME=/usr/local/cuda-12.8 PATH=/usr/local/cuda-12.8/bin:$PATH
+COPY packaging/engines/qwenflash.sh /qwenflash.sh
+RUN sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
+    && rm -rf /opt/coderai/qwenflash/src/.git /root/.cache
+
+FROM ${CORE_BASE}
+ARG PROFILE=qwenflash
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
+ENV PROFILE=${PROFILE}
+ARG IMAGE_TAG=unknown
+ENV CODERAI_IMAGE_TAG=${IMAGE_TAG}
+WORKDIR /opt/coderai/app
+COPY packaging/runpod/profiles/ /tmp/profiles/
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    python -m pip install --extra-index-url ${TORCH_INDEX} -r /tmp/profiles/${PROFILE}.txt; \
+    if python -c "import torch" 2>/dev/null; then echo "ERROR: torch in the main venv" >&2; exit 1; fi; \
+    rm -rf /tmp/profiles
+COPY --from=engine /opt/coderai/qwenflash /opt/coderai/qwenflash
+RUN /opt/coderai/qwenflash/venv/bin/python -c "import torch, exllamav3; print('qwenflash venv: torch', torch.__version__)"
+ENV CODERAI_QWENFLASH_DIR=/opt/coderai/qwenflash
+COPY . /opt/coderai/app
+RUN python -c "import codai.api.app; print('coderai imports OK for profile ${PROFILE}')"
+RUN python -c "\
+import json;\
+from codai.api.engines.qwenflash import QwenFlashAdapter;\
+from codai.api import managed_engine_worker as w;\
+from codai.config import QwenFlashConfig;\
+c = QwenFlashConfig(); root = w.install_dir(c);\
+assert str(root) == '/opt/coderai/qwenflash', root;\
+assert QwenFlashAdapter().built(c, root), 'qwenflash build not found';\
+b = json.load(open(root / 'CODERAI_BUILD.json'));\
+assert b['ref'] == c.git_ref, (b['ref'], c.git_ref);\
+print('qwenflash engine baked:', b)"
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || curl -fsSk https://127.0.0.1:8000/healthz || exit 1
+COPY packaging/runpod/boot.sh /opt/coderai/boot.sh
+RUN chmod +x /opt/coderai/boot.sh
+CMD ["/opt/coderai/boot.sh"]

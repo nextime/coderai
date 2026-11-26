@@ -1,0 +1,4 @@
+# qwenflash as a coderai pod (light core). The engine lives outside this venv -- see
+# Dockerfile.capability-qwenflash and packaging/engines/qwenflash.sh -- so the main venv needs only
+# what coderai itself uses to supervise and proxy it.
+nvidia-ml-py>=12.0.0

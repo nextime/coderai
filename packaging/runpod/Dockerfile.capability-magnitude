@@ -1,0 +1,49 @@
+# CoderAI Magnitude pod — Magnitude (github.com/magnitudedev/magnitude, Apache-2.0), driven by
+# coderai as a managed engine under the `magnitude` key: continuous batching, kernels tuned on
+# the card a model first loads on, experts tiered over VRAM, RAM and NVMe.
+#
+# Installed by packaging/engines/magnitude.sh from the pinned release archive, verified by the
+# sha256 in that release's magnitude-release.json (the archive bundles NVRTC; the CUDA driver
+# is injected at run). Kernel tuning results go to the model's cache_root: point that at a
+# network volume and a pod does not retune on every boot.
+#
+# Build:   packaging/runpod/build_capability_image.sh magnitude
+# Args:    MAGNITUDE_URL / MAGNITUDE_SHA256 / MAGNITUDE_VERSION (must equal MagnitudeConfig's)
+
+ARG CORE_BASE=coderai-capability-base-light:latest
+FROM ${CORE_BASE}
+ARG MAGNITUDE_VERSION=0.3.5
+ARG MAGNITUDE_URL=https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev/cli%400.3.5/magnitude-icn-base-linux-x64-gnu.tar.gz
+ARG MAGNITUDE_SHA256=11e9ac540e2ba5cab324216338dae3bb4308ccd8751a3c55678923ce166a0b09
+ARG MAGNITUDE_NATIVE_BUILD=0.1.0+src.06b2ad7382ebd39615dc2849
+ARG PROFILE=magnitude
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
+ENV PROFILE=${PROFILE}
+ARG IMAGE_TAG=unknown
+ENV CODERAI_IMAGE_TAG=${IMAGE_TAG}
+WORKDIR /opt/coderai/app
+COPY packaging/runpod/profiles/ /tmp/profiles/
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    python -m pip install --extra-index-url ${TORCH_INDEX} -r /tmp/profiles/${PROFILE}.txt; \
+    if python -c "import torch" 2>/dev/null; then echo "ERROR: torch in a light-core image" >&2; exit 1; fi; \
+    rm -rf /tmp/profiles
+COPY packaging/engines/magnitude.sh /tmp/magnitude.sh
+RUN sh /tmp/magnitude.sh /opt/coderai/magnitude "${MAGNITUDE_URL}" "${MAGNITUDE_SHA256}" "${MAGNITUDE_VERSION}" "${MAGNITUDE_NATIVE_BUILD}" \
+    && rm /tmp/magnitude.sh
+ENV CODERAI_MAGNITUDE_DIR=/opt/coderai/magnitude
+COPY . /opt/coderai/app
+RUN python -c "import codai.api.app; print('coderai imports OK for profile ${PROFILE}')"
+RUN python -c "\
+from codai.api.engines.magnitude import MagnitudeAdapter;\
+from codai.api import managed_engine_worker as w;\
+from codai.config import MagnitudeConfig;\
+c = MagnitudeConfig(); root = w.install_dir(c);\
+assert str(root) == '/opt/coderai/magnitude', root;\
+assert MagnitudeAdapter().built(c, root), 'magnitude release not found or checksum differs';\
+print('magnitude release baked:', c.git_ref)"
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || curl -fsSk https://127.0.0.1:8000/healthz || exit 1
+COPY packaging/runpod/boot.sh /opt/coderai/boot.sh
+RUN chmod +x /opt/coderai/boot.sh
+CMD ["/opt/coderai/boot.sh"]

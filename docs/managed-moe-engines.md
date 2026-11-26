@@ -1,0 +1,97 @@
+# Strata, lean-qwenflash and Magnitude
+
+Three external engines for large mixture-of-experts models that do not fit in VRAM. Each
+keeps the model's shared layers on the GPU and streams the routed experts from host RAM
+and NVMe. coderai runs each one as a **managed engine**: it builds or installs it, starts it
+on a loopback port behind a per-launch bearer, waits until it can serve, proxies the OpenAI
+API to it, and stops it on eviction. All three run locally and on RunPod, each from an
+image of its own.
+
+The first model they target is **Qwen3.8-Flash-Next**, with 512 experts and top-10 routing.
+
+| engine key | Engine | What it serves | Concurrency | Source, pinned |
+|---|---|---|---|---|
+| `strata` | [Strata](https://github.com/Niko1221/Strata) (MIT), C++/CUDA + Python front end | GGUF (ISTA-DASLab, Unsloth, NVFP4 packs) | up to 16 slots for Qwen on NVIDIA | commit `StrataConfig.git_ref` |
+| `qwenflash` | [lean-qwenflash](https://github.com/MaxDevv/lean-qwenflash), on ExLlamaV3 | EXL3 checkpoint + packed expert store | **one request at a time** | commit `QwenFlashConfig.git_ref` |
+| `magnitude` | [Magnitude](https://github.com/magnitudedev/magnitude) (Apache-2.0), Rust | GGUF | continuous batching | release `MagnitudeConfig.git_ref`, sha256 checked |
+
+`lean-qwenflash` is also accepted as the key.
+
+The `strata` engine is Niko1221's Strata, not the unrelated `ro99/strata`.
+
+## Pin-only
+
+A model reaches one of these engines only through its `backend` pin:
+
+```json
+{ "alias": "qwen3.8-flash-next", "path": "/AI/models/Qwen3.8-Flash-Next/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "backend": "strata",
+  "strata": { "ctx": 65536, "parallel": 8 } }
+```
+
+None of them claims a model by its name. The same GGUF also serves on llama.cpp, so which
+engine runs it is the operator's choice. Enable the engine in `config.json`, for example
+`"strata": {"enabled": true}`.
+
+The per-model block, which goes under the engine's key, may set the following fields:
+
+- **All three engines:** `ctx`, `parallel`, `extra_args`, `extra_env`, `ready_timeout_s`.
+- **Strata:** `drafting`, `data_dir`.
+- **qwenflash:** `store_path`, `ram_gb`, `chunk`, `vram_limit_gb`, `ram_limit_gb`.
+- **Magnitude:** `model_store`, `cache_root`.
+
+The source revision, the release and the CUDA archs are install-level, and a model cannot
+change them.
+
+## Building
+
+One script per engine, in `packaging/engines/`. A host runs it on first use, and the pod
+image runs the same script at build time:
+
+- **`strata.sh`**
+  - Follows Strata's own `tools/docker/Dockerfile.src`.
+  - Compiles the engine for the listed archs as a fat binary, plus PTX for the last arch.
+  - Packages the engine as a component and builds the Terminal (the launcher) with a venv.
+- **`qwenflash.sh`**
+  - Creates a venv with torch, the vendored ExLlamaV3 and the three offload extensions.
+  - Compiles the extensions into the place the server's own `QWEN_PREBUILT_EXT=1` loads them from, so the runtime needs no compiler.
+  - torch's CUDA major must match the `nvcc` that compiles the extensions. Use `QWENFLASH_TORCH_INDEX=.../cu130` (and a matching `QWENFLASH_TORCH_VERSION`) on a CUDA 13 host; the pod uses cu128.
+- **`magnitude.sh`**
+  - Downloads the release archive and checks its sha256.
+  - Writes the `installation.json` that Magnitude's own CLI would write, refusing a binary whose native build is not the one the release manifest names.
+
+The pod images build for `80;86;89;90` (A100, Ampere workstation cards, Ada, Hopper).
+
+## How each one runs
+
+- **Strata** runs through its own headless path, `strata launch --no-tui`.
+  - The launcher prepares the model (packs, tokenizer, run config), starts the server in the background and returns. coderai stops it with `strata launch --stop`.
+  - Every launch is **offline** (`STRATA_OFFLINE=1`) unless a drafter is configured. Otherwise Strata would fetch a signed engine, the model and a drafter by itself.
+  - A split GGUF is named by its first shard; Strata is given the folder.
+- **lean-qwenflash** runs `qwen_server.py`. Three of its defaults are corrected through the variables it already reads:
+  - **Memory guards:** its guards kill it past 16 GB of VRAM (counting the whole card) and 16 GB of cgroup memory (page cache included). The limits are set from the card and the host, or from `vram_limit_gb` / `ram_limit_gb`.
+  - **Reader threads:** they are pinned to CPUs 2-11 by default, and are fitted to the CPUs the process is actually given.
+  - **Arch list:** set to match what was compiled.
+  - **Store path:** the packed store must exist and sit on a filesystem that accepts `O_DIRECT` reads; overlayfs may not. Build it once with `src/qwen38-flash-offload/scripts/pack_qwen38_store.py pack --model <exl3 dir> --out-dir <dir> --name qwen`. It is not GPU-specific, so it can live on a network volume.
+- **Magnitude** runs `magnitude-inference serve`.
+  - The model folder is offered as a local root.
+  - Its `/health` answers before any model is loaded, so coderai loads the model (`POST /api/v1/instances`) before calling it ready, and sends requests under Magnitude's own model id.
+  - A model's first load tunes kernels for the card. The results live under `cache_root`, so keep that on a volume to spare a pod retuning on every boot.
+
+## On RunPod
+
+A RunPod-only model names the engine on its `runpod` block:
+
+```json
+"backend": "runpod",
+"runpod": { "engine": "coderai-strata", "volume_path": "/workspace/models/Qwen3.8-Flash-Next/IQ3_S" }
+```
+
+`coderai-strata`, `coderai-qwenflash` and `coderai-magnitude` select the images of the same
+names. The pod gets the engine switched on, plus this install's *run* settings for it. It
+never gets the build settings, because the image carries its own build and no compiler.
+
+The weights are 40-130 GB. Put them on a network volume, or every cold pod downloads them.
+
+Build an image with `packaging/runpod/build_capability_image.sh strata` (or `qwenflash`,
+`magnitude`).
