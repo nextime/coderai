@@ -5773,7 +5773,7 @@ async def api_runpod_pod_logs(pod_id: str, tail: int = 200,
 
 
 @router.post("/admin/api/runpod/pod-release",
-             summary="Terminate one RunPod pod by id, now")
+             summary="Terminate one RunPod pod by id, now (or after draining it)")
 async def api_runpod_pod_release(payload: dict = Body(...),
                                  username: str = Depends(require_admin)):
     """Stop ONE pod from the admin page, whatever pool holds it and whether or
@@ -5803,8 +5803,23 @@ async def api_runpod_pod_release(payload: dict = Body(...),
                  or f"terminated from the admin page by {username}")
     from codai.api import runpod_worker
     from codai.api.thread_pool import run_on_control_pool
+    # `drain`: stop routing to the pod, let its requests finish, then release
+    # it (or at drain_timeout_s). The forced release stays the default -- it is
+    # the button for a wedged pod -- but a rotation wants this one.
+    drain = bool((payload or {}).get("drain"))
     try:
-        out = await run_on_control_pool(runpod_worker.release_pod, pod_id, reason)
+        if drain:
+            try:
+                timeout = float((payload or {}).get("drain_timeout_s")
+                                or runpod_worker.DRAIN_TIMEOUT_S)
+            except (TypeError, ValueError):
+                timeout = runpod_worker.DRAIN_TIMEOUT_S
+            out = await run_on_control_pool(runpod_worker.drain_and_release_pod,
+                                            pod_id, reason, max(10.0, timeout))
+            if out.get("draining"):
+                return {"success": True, **out}
+        else:
+            out = await run_on_control_pool(runpod_worker.release_pod, pod_id, reason)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:                   # noqa: BLE001 - reported as-is

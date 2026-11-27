@@ -6452,9 +6452,14 @@ class RunpodPodPool:
                     # terminate outside the lock
                     threading.Thread(target=self._terminate, args=(to_kill, "idle"),
                                      daemon=True).start()
-        # Keep min_pods warm.
+        # Keep min_pods warm. A DRAINING pod is on its way out and takes no new
+        # work, so it does not count toward the floor: a pod released with
+        # `drain` is replaced as soon as it is marked, not after it empties --
+        # which is what lets a rotation keep the fleet at its size throughout.
+        # (A pod drained by scale-down is surplus above the floor already, so
+        # nothing extra is rented for it.)
         with self._cv:
-            healthy_n = len([p for p in self.pods if p.healthy])
+            healthy_n = len([p for p in self.pods if p.healthy and not p.draining])
             if self._release_pending and healthy_n <= keep_min:
                 self._release_pending = False          # satisfied
         if healthy_n < keep_min and not self._closed:
@@ -7369,6 +7374,74 @@ def _already_gone(exc: BaseException) -> bool:
         "does not exist", "no such pod", "already terminated",
         "already been terminated", "pod not found", "unknown pod",
         "invalid pod id", "has been removed"))
+
+
+#: How long a drained release waits for a pod's requests to finish before it
+#: terminates the pod anyway. A request can be long (a 500K-token prefill), but
+#: a pod that never empties must not bill forever on a button that said "go".
+DRAIN_TIMEOUT_S = 900.0
+
+
+def drain_and_release_pod(pod_id: str, reason: str = "released by client",
+                          timeout_s: float = DRAIN_TIMEOUT_S) -> dict:
+    """Stop sending ``pod_id`` work, let what it holds finish, then release it.
+
+    The graceful counterpart to :func:`release_pod`. Releasing a full pod
+    outright sends every request in flight on it back to retry at once: a
+    rotation that released six pods together put ~45 retries on the remaining
+    pods in the same second, and several refused connections and were set
+    aside (2026-11-27). Draining marks the pod so `_pick` skips it and the warm
+    floor rents its replacement immediately; a watcher terminates it through
+    :func:`release_pod` when it is empty, or at ``timeout_s`` regardless.
+
+    Returns at once. A pod no pool here manages, or one already empty, is
+    released straight away -- there is nothing to drain.
+    """
+    pid = str(pod_id or "").strip()
+    if not pid:
+        raise LookupError("no pod id given")
+    found = None
+    with _pools_lock:
+        pools = list(_pools.items())
+    for key, pool in pools:
+        with pool._cv:
+            victim = next((p for p in pool.pods if p.pod_id == pid), None)
+            if victim is None:
+                continue
+            load = _load(victim)
+            if load == 0 or not victim.healthy:
+                break
+            victim.draining = True
+            pool._cv.notify_all()
+            found = (key, pool, victim, load)
+        break
+    if found is None:
+        out = release_pod(pid, reason)
+        out["drained"] = True
+        return out
+    key, pool, victim, load = found
+    print(f"[runpod] pod {pid} DRAINING in {key!r} ({load} request(s) in flight) "
+          f"— no new work; released when empty or after {timeout_s:.0f}s", flush=True)
+
+    def _watch():
+        deadline = time.time() + float(timeout_s)
+        while time.time() < deadline:
+            with pool._cv:
+                if victim not in pool.pods:
+                    return                       # someone else already released it
+                if _load(victim) == 0:
+                    break
+            time.sleep(2.0)
+        left = _load(victim)
+        try:
+            release_pod(pid, reason + (f" (drained)" if left == 0 else
+                                       f" (drain timed out with {left} in flight)"))
+        except Exception as exc:
+            print(f"[runpod] drained release of {pid} failed: {exc}", flush=True)
+
+    threading.Thread(target=_watch, daemon=True, name=f"drain-{pid}").start()
+    return {"pod_id": pid, "found_in_pool": key, "inflight": int(load),
+            "draining": True, "terminated": False, "drain_timeout_s": float(timeout_s)}
 
 
 def release_pod(pod_id: str, reason: str = "released by client") -> dict:
