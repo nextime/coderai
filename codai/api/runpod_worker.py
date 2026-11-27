@@ -27,6 +27,7 @@ The account settings (API key, endpoints, global caps) live in
 from codai.api import pod_http
 import json
 import os
+import re
 import threading
 from collections import OrderedDict as _OrderedDict
 from dataclasses import dataclass, field
@@ -252,6 +253,13 @@ class RunpodModelConfig:
     # for data that may not leave the EU. Ignored when a NETWORK volume is
     # attached — that volume exists in one region and nothing else can reach it.
     data_centers: list = field(default_factory=list)
+    # The CUDA versions a host's DRIVER must support for this model's pods, as
+    # RunPod names them ("13.0", "12.8", ...): sent as `allowedCudaVersions`, so
+    # RunPod only places the pod on a machine whose driver can run the image.
+    # Empty = any host. An image built against CUDA 13 (Strata's engine) needs a
+    # driver >= 580: without this a pod lands on an older host, fails at boot,
+    # and bills for the boot.
+    allowed_cuda_versions: list = field(default_factory=list)
     # --- how hard the pod's own server may be driven ---
     # A rented pod carries no config file, so these ride as env. The defaults
     # (2 in flight, 6 queued) are sized for a shared workstation engine and
@@ -2450,6 +2458,8 @@ def parse_model_runpod(block: Optional[dict]) -> RunpodModelConfig:
     cfg.global_volume_id = (b.get("global_volume_id") or "").strip()
     cfg.data_centers = _parse_dc_list(b.get("data_centers"))
     cfg.gpu_types = _parse_name_list(b.get("gpu_types"))
+    cfg.allowed_cuda_versions = [v for v in _parse_name_list(b.get("allowed_cuda_versions"))
+                                 if re.fullmatch(r"\d+\.\d+", v)]
     cfg.allow_other_gpus = _as_bool(b.get("allow_other_gpus"), cfg.allow_other_gpus)
     cfg.network_volumes = _parse_volume_map(b.get("network_volumes"))
     if cfg.network_volume_id or cfg.network_volumes:
@@ -3652,7 +3662,8 @@ class RunpodPodPool:
                     registry_auth_id=(self.mcfg.registry_auth_id
                                       or getattr(self.account, "registry_auth_id", "") or ""),
                     entrypoint=plan.get("entrypoint"), start_cmd=plan.get("start_cmd"),
-                    direct_tcp=bool(getattr(self, "_direct", False)))
+                    direct_tcp=bool(getattr(self, "_direct", False)),
+                    allowed_cuda_versions=list(getattr(self.mcfg, "allowed_cuda_versions", None) or []))
                 _forget_unavailable(sel.get("gpu_type_id"), _dc)
                 return pod_id, sel, i + 1
             except RunpodError as exc:

@@ -10,11 +10,12 @@
 # Build:   packaging/runpod/build_capability_image.sh strata
 # Args:    STRATA_REF  the commit (must equal StrataConfig.git_ref; a test pins them)
 #          CUDA_ARCHS  80;86;89;90 by default (A100, Ampere workstation, Ada, Hopper)
-#          CUDA_DEVEL  12.9 (driver >= 575): Strata's CI builds 12.9 and 13.0, and 13.0
-#                      needs driver 580, which fewer rentable hosts have.
+#          CUDA_DEVEL  13.0 (pods need driver >= 580.65). Not 12.x: Strata's packager reserves
+#                      its CUDA 12 engine for Pascal/Volta and refuses to package one built
+#                      without sm_60/61/70 -- its engine for current cards is CUDA 13 only.
 
 ARG CORE_BASE=coderai-capability-base-light:latest
-ARG CUDA_DEVEL=nvidia/cuda:12.9.1-devel-ubuntu24.04
+ARG CUDA_DEVEL=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG STRATA_REF=c234774038d1c9249cb33637d27b895d47b39786
 ARG CUDA_ARCHS=80;86;89;90
 

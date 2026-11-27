@@ -929,8 +929,13 @@ class RunpodClient:
                    registry_auth_id: str = "",
                    entrypoint: Optional[list] = None,
                    start_cmd: Optional[list] = None,
-                   network_volume_id: str = "", direct_tcp: bool = False) -> str:
+                   network_volume_id: str = "", direct_tcp: bool = False,
+                   allowed_cuda_versions: Optional[list] = None) -> str:
         """Provision a pod (on-demand or interruptible/spot). Returns the pod id.
+
+        ``allowed_cuda_versions`` (e.g. ``["13.0", "13.1"]``) restricts placement
+        to hosts whose driver supports one of them -- RunPod's
+        ``allowedCudaVersions``, on both the GraphQL and the REST input.
 
         ``direct_tcp`` exposes the port as `<port>/tcp` (public ip + random
         public port, no proxy, no Cloudflare) instead of `<port>/http`.
@@ -966,7 +971,8 @@ class RunpodClient:
                 volume_mount_path=volume_mount_path, env=env,
                 is_spot=is_spot, bid_per_gpu=bid_per_gpu,
                 data_center_id=data_center_id, registry_auth_id=registry_auth_id,
-                entrypoint=entrypoint, start_cmd=start_cmd, direct_tcp=direct_tcp)
+                entrypoint=entrypoint, start_cmd=start_cmd, direct_tcp=direct_tcp,
+                allowed_cuda_versions=allowed_cuda_versions)
         env_list = [{"key": str(k), "value": str(v)} for k, v in (env or {}).items()]
         ports = f"{int(port)}/{'tcp' if direct_tcp else 'http'}"
         common = {
@@ -984,6 +990,8 @@ class RunpodClient:
         }
         if data_center_id:
             common["dataCenterId"] = data_center_id
+        if allowed_cuda_versions:
+            common["allowedCudaVersions"] = [str(v) for v in allowed_cuda_versions]
         # A private image needs credentials RunPod holds for you: create them under
         # Settings -> Container Registry Credentials and paste the id here. Public
         # images (vLLM, llama.cpp, a public coderai) need none.
@@ -1064,7 +1072,8 @@ class RunpodClient:
                          env, is_spot, bid_per_gpu, data_center_id,
                          registry_auth_id, entrypoint, start_cmd,
                          network_volume_id: str = "", direct_tcp: bool = False,
-                         global_volume_id: str = "", docker_args: str = "") -> str:
+                         global_volume_id: str = "", docker_args: str = "",
+                         allowed_cuda_versions: Optional[list] = None) -> str:
         """Create a pod through REST API v2 (POST /v2/pods).
 
         Used for entrypoint/cmd overrides (GraphQL has none) and whenever
@@ -1115,6 +1124,8 @@ class RunpodClient:
             body["dockerStartCmd"] = list(start_cmd)
         if data_center_id:
             body["dataCenterIds"] = [data_center_id]
+        if allowed_cuda_versions:
+            body["allowedCudaVersions"] = [str(v) for v in allowed_cuda_versions]
         if registry_auth_id:
             body["containerRegistryAuthId"] = registry_auth_id
         if network_volume_id:

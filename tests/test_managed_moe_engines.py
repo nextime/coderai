@@ -413,3 +413,42 @@ def test_an_engine_that_dies_before_ready_reports_its_last_output(tmp_path, monk
 def test_the_install_dir_comes_from_the_image_when_it_bakes_one(monkeypatch):
     monkeypatch.setenv("CODERAI_QWENFLASH_DIR", "/opt/coderai/qwenflash")
     assert str(w.install_dir(C.QwenFlashConfig())) == "/opt/coderai/qwenflash"
+
+
+# ------------------------------------------------------ allowedCudaVersions #
+
+def test_allowed_cuda_versions_parse_from_the_runpod_block():
+    m = rw.parse_model_runpod({"allowed_cuda_versions": "13.0, 13.1,bogus"})
+    assert m.allowed_cuda_versions == ["13.0", "13.1"]
+    assert rw.parse_model_runpod({"allowed_cuda_versions": ["12.8"]}).allowed_cuda_versions == ["12.8"]
+    assert rw.parse_model_runpod({}).allowed_cuda_versions == []
+
+
+def _client():
+    from codai.api.runpod_client import RunpodClient
+    c = RunpodClient.__new__(RunpodClient)
+    sent = {}
+    c._gql = lambda q, v, timeout=0: sent.setdefault("gql", v["input"]) and {
+        "podFindAndDeployOnDemand": {"id": "p1"}}
+    c._rest = lambda method, path, body=None, timeout=0: sent.setdefault("rest", body) and {"id": "p2"}
+    return c, sent
+
+
+def test_graphql_create_sends_allowed_cuda_versions():
+    c, sent = _client()
+    c.create_pod(name="n", image="i", gpu_type_id="NVIDIA A40", port=8000,
+                 allowed_cuda_versions=["13.0", "13.1"])
+    assert sent["gql"]["allowedCudaVersions"] == ["13.0", "13.1"]
+
+
+def test_rest_create_sends_allowed_cuda_versions():
+    c, sent = _client()
+    c.create_pod(name="n", image="i", gpu_type_id="NVIDIA A40", port=8000,
+                 start_cmd=["x"], allowed_cuda_versions=["13.0"])
+    assert sent["rest"]["allowedCudaVersions"] == ["13.0"]
+
+
+def test_no_cuda_filter_means_none_is_sent():
+    c, sent = _client()
+    c.create_pod(name="n", image="i", gpu_type_id="NVIDIA A40", port=8000)
+    assert "allowedCudaVersions" not in sent["gql"]

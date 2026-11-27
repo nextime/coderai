@@ -3330,6 +3330,16 @@ async def api_model_configure(request: Request, username: str = Depends(require_
             gts = [g.strip() for g in gts.split(",") if g.strip()]
         if isinstance(gts, list) and gts:
             rpo["gpu_types"] = [str(g).strip() for g in gts if str(g).strip()]
+        # The CUDA versions a host's driver must support (RunPod's allowedCudaVersions).
+        acv = src.get("allowed_cuda_versions")
+        if isinstance(acv, str):
+            acv = [v.strip() for v in acv.split(",") if v.strip()]
+        if isinstance(acv, list):
+            acv = [str(v).strip() for v in acv if str(v).strip()]
+            if acv:
+                rpo["allowed_cuda_versions"] = acv
+            else:
+                rpo.pop("allowed_cuda_versions", None)
         # schedule_days: list of 0=Mon…6=Sun, or a comma string of those/names
         sd = src.get("schedule_days")
         if isinstance(sd, str):

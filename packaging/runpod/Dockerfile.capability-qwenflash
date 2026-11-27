@@ -16,7 +16,9 @@
 #          CUDA_ARCHS     80;86;89;90
 
 ARG CORE_BASE=coderai-capability-base-light:latest
-ARG PY_BASE=python:3.12-slim
+# bookworm, pinned: NVIDIA's apt repo is published for Debian 12, and Debian 13's sqv policy
+# rejects its signing key. The venv runs fine on the (newer) runtime core.
+ARG PY_BASE=python:3.12-slim-bookworm
 ARG QWENFLASH_REF=fa9a772d9aa9b94a5653a2c6880eeb97af0d2e9d
 ARG CUDA_ARCHS=80;86;89;90
 

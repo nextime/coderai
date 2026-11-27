@@ -88,7 +88,17 @@ A RunPod-only model names the engine on its `runpod` block:
 ```
 
 `coderai-strata`, `coderai-qwenflash` and `coderai-magnitude` select the images of the same
-names. The pod gets the engine switched on, plus this install's *run* settings for it. It
+names. The **Strata image is built against CUDA 13**, so its pods need a host driver of 580 or newer.
+Strata's packager reserves its CUDA 12 engine for Pascal and Volta cards. Restrict
+placement with `allowed_cuda_versions`, which is sent to RunPod as `allowedCudaVersions`:
+
+```json
+"runpod": { "engine": "coderai-strata", "allowed_cuda_versions": ["13.0", "13.1", "13.2"] }
+```
+
+Without it, a pod can land on an older host, fail at boot and bill for the boot. The field
+works on any model's RunPod block. The lean-qwenflash and Magnitude images need no
+filter: the first is CUDA 12.8, and Magnitude loads the driver at run. The pod gets the engine switched on, plus this install's *run* settings for it. It
 never gets the build settings, because the image carries its own build and no compiler.
 
 The weights are 40-130 GB. Put them on a network volume, or every cold pod downloads them.
