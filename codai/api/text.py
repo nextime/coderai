@@ -2526,9 +2526,10 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                 if get_global_debug():
                     print(f"RAW: Extracted {len(extracted_tool_calls)} tool calls from final_text (after reasoning)")
         
-        # Estimate token counts
-        prompt_tokens = len(raw_prompt_for_generation.split())
-        completion_tokens = len(clean_text.split()) if clean_text else 0
+        # Token counts: the engine's own when the call reported them below; an
+        # estimate (~4 chars/token, not words) until then.
+        prompt_tokens = _estimate_text_tokens(raw_prompt_for_generation)
+        completion_tokens = _estimate_text_tokens(clean_text)
         
         # Get context size
         context_size = current_manager.get_context_size()
@@ -2591,7 +2592,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     choice["message"]["reasoning"] = reasoning_text.strip()
                     # Also update usage with actual reasoning tokens
                     if "usage" in formatted_response:
-                        reasoning_tokens = len(reasoning_text.strip().split())
+                        reasoning_tokens = _estimate_text_tokens(reasoning_text.strip())
                         formatted_response["usage"]["completion_tokens_details"] = {
                             "reasoning_tokens": reasoning_tokens
                         }
@@ -3020,6 +3021,38 @@ def _context_overflow_detail(e, model: str = "", compacted: bool = False) -> Opt
         return None
     info = _co.learn_from(model, raw)
     return _co.message(info, model=model, compacted=compacted, raw=raw)
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """A token count for text no engine counted: about 4 characters per token.
+
+    Used only when the engine reported no usage -- a stream cut short (the
+    anti-loop guard, a client disconnect) or a backend that never sends any.
+    It replaces a WORD count, which on a 485K-token prompt of code and docs
+    reported 229K: Qwen's own tokenizer measured 3.8 characters per token on
+    that text, so 4 is ~5% low where words were 2.1x low.
+    """
+    return (len(text) + 3) // 4 if text else 0
+
+
+def _usage_or_estimate(current_manager, prompt_text: str, completion_text: str) -> dict:
+    """The engine's own usage when it reported one, else an estimate marked as such."""
+    last = {}
+    try:
+        if hasattr(current_manager, "get_last_usage"):
+            last = current_manager.get_last_usage() or {}
+    except Exception:
+        last = {}
+    out = {"prompt_tokens": int(last.get("prompt_tokens") or 0),
+           "completion_tokens": int(last.get("completion_tokens") or 0),
+           "cached_tokens": int(last.get("cached_tokens") or 0)}
+    estimated = False
+    if not out["prompt_tokens"]:
+        out["prompt_tokens"] = _estimate_text_tokens(prompt_text); estimated = True
+    if not out["completion_tokens"]:
+        out["completion_tokens"] = _estimate_text_tokens(completion_text); estimated = True
+    out["estimated"] = estimated
+    return out
 
 
 def _detect_runaway_repetition(text: str) -> bool:
@@ -3554,10 +3587,10 @@ async def stream_chat_response(
                 log_response_payload(data, streamed=True)
                 yield f"data: {json.dumps(data)}\n\n"
             else:
-                # Calculate token counts for usage in final chunk
+                # Token counts for the final chunk: the engine's own, else an estimate.
                 prompt_text = "\n".join(_content_to_text(m.get("content")) for m in messages)
-                prompt_tokens = len(prompt_text.split())
-                completion_tokens = len(generated_text.split()) if generated_text else 0
+                _u = _usage_or_estimate(current_manager, prompt_text, generated_text)
+                prompt_tokens, completion_tokens = _u["prompt_tokens"], _u["completion_tokens"]
                 
                 # Get context size
                 context_size = current_manager.get_context_size()
@@ -3569,6 +3602,8 @@ async def stream_chat_response(
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 }
+                if _u["estimated"]:
+                    usage_details["estimated"] = True
                 _fr = _finish_reason(current_manager, completion_tokens, max_tokens)
                 log_response_exchange(generated_text, finish_reason=_fr,
                                       streamed=True, stage="pre-format extracted")
@@ -3578,20 +3613,13 @@ async def stream_chat_response(
                 log_response_payload(final_chunk, streamed=True)
                 yield f"data: {json.dumps(final_chunk)}\n\n"
         else:
-            # Calculate token counts for usage in final chunk
+            # Token counts for the final chunk: the engine's own (including
+            # cached_tokens), else an estimate marked as one.
             prompt_text = "\n".join(_content_to_text(m.get("content")) for m in messages)
-            prompt_tokens = len(prompt_text.split())
-            completion_tokens = len(generated_text.split()) if generated_text else 0
-
-            # Read accurate usage (including cached_tokens) from the backend
             _model_key_for_cache = getattr(current_manager, 'model_name', None) or model_name
-            last_usage = (current_manager.get_last_usage()
-                          if hasattr(current_manager, 'get_last_usage') else {})
-            if last_usage.get('prompt_tokens'):
-                prompt_tokens = last_usage['prompt_tokens']
-            if last_usage.get('completion_tokens'):
-                completion_tokens = last_usage['completion_tokens']
-            cached_tokens = last_usage.get('cached_tokens', 0)
+            _u = _usage_or_estimate(current_manager, prompt_text, generated_text)
+            prompt_tokens, completion_tokens = _u["prompt_tokens"], _u["completion_tokens"]
+            cached_tokens = _u["cached_tokens"]
 
             # Store in prompt cache manager for future prefix matching
             prompt_cache_manager.store(messages, _model_key_for_cache,
@@ -3630,6 +3658,7 @@ async def stream_chat_response(
                         "reasoning_tokens": 0,
                         "audio_tokens": 0,
                     },
+                    **({"estimated": True} if _u["estimated"] else {}),
                 },
                 "provider": {
                     "provider_name": "coderai",
@@ -3845,9 +3874,8 @@ async def generate_chat_response(
         last_usage = (current_manager.get_last_usage()
                       if hasattr(current_manager, 'get_last_usage') else {})
         prompt_text = "\n".join(_content_to_text(m.get("content")) for m in messages)
-        prompt_tokens = last_usage.get('prompt_tokens') or len(prompt_text.split())
-        completion_tokens = last_usage.get('completion_tokens') or (
-            len(generated_text.split()) if generated_text else 0)
+        prompt_tokens = last_usage.get('prompt_tokens') or _estimate_text_tokens(prompt_text)
+        completion_tokens = last_usage.get('completion_tokens') or _estimate_text_tokens(generated_text)
         cached_tokens = last_usage.get('cached_tokens', 0)
         if finish_reason != "tool_calls":
             finish_reason = _finish_reason(current_manager, completion_tokens,
@@ -4164,8 +4192,8 @@ async def stream_completion_response(
             prompt_tokens = len(current_manager.tokenizer.encode(prompt))
             completion_tokens = len(current_manager.tokenizer.encode(generated_text))
         else:
-            prompt_tokens = len(prompt.split())
-            completion_tokens = len(generated_text.split())
+            prompt_tokens = _estimate_text_tokens(prompt)
+            completion_tokens = _estimate_text_tokens(generated_text)
         
         # Get context size
         context_size = current_manager.get_context_size()
@@ -4227,8 +4255,8 @@ async def generate_completion_response(
             prompt_tokens = len(current_manager.tokenizer.encode(prompt))
             completion_tokens = len(current_manager.tokenizer.encode(generated_text))
         else:
-            prompt_tokens = len(prompt.split())
-            completion_tokens = len(generated_text.split())
+            prompt_tokens = _estimate_text_tokens(prompt)
+            completion_tokens = _estimate_text_tokens(generated_text)
         
         # Get context size
         context_size = current_manager.get_context_size()
