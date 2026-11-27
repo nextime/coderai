@@ -490,3 +490,18 @@ def test_the_engine_block_can_name_the_hub_files(monkeypatch, tmp_path):
     monkeypatch.setattr(b, "_entry_for", lambda n: {"path": "*"})
     assert b._resolve_model("q38") == str(tmp_path / "a.gguf")
     assert seen[0] == "ISTA-DASLab/X-GGUF:IQ3_S/*"
+
+
+def test_strata_passes_the_kv_cache_format(tmp_path):
+    root = tmp_path / "strata"
+    _fake_strata(root)
+    m = tmp_path / "m.gguf"
+    m.write_bytes(b"GGUF")
+    L = adapter_for("strata").launch(C.StrataConfig(kv="q4_0"), root, model=str(m),
+                                     host="127.0.0.1", port=1, key="k", ctx=524288,
+                                     model_name="q38", entry={})
+    assert L.argv[L.argv.index("--kv") + 1] == "q4_0"
+    assert L.argv[L.argv.index("--context") + 1] == "524288"
+    L2 = adapter_for("strata").launch(C.StrataConfig(), root, model=str(m), host="127.0.0.1",
+                                      port=1, key="k", ctx=None, model_name="q38", entry={})
+    assert "--kv" not in L2.argv

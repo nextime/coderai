@@ -1252,6 +1252,10 @@ class StrataConfig(ManagedEngineConfig):
     # off | mtp | dflash2 -- the speculative drafter. Anything but off needs its
     # files on disk (or a download Strata makes on first start).
     drafting: str = "off"
+    # The KV cache format: int8 (Strata's default) | k8v4 | q4_0 | fp16 (| fp8 | k8v8).
+    # Blank = Strata's default. Past the model's trained context Strata adds rope
+    # scaling itself (e.g. --context 512k on Qwen3.8-Flash-Next's 256K).
+    kv: str = ""
     # Where Strata keeps models, packs and drafter files. Blank = <install>/Strata-data.
     data_dir: str = ""
 

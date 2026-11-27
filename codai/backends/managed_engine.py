@@ -37,7 +37,7 @@ from codai.backends.llamasrv import LlamaSrvBackend
 _FIELDS = (
     "ctx", "parallel", "extra_args", "extra_env", "ready_timeout_s",
     # strata
-    "drafting", "data_dir",
+    "drafting", "data_dir", "kv",
     # qwenflash
     "store_path", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
     # magnitude

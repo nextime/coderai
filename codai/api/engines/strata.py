@@ -77,6 +77,9 @@ class StrataAdapter(EngineAdapter):
                 "--parallel", str(max(1, int(cfg.parallel or 1))),
                 "--vision", "off", "--drafting", (cfg.drafting or "off"),
                 "--api-key-env", "STRATA_LAUNCH_KEY"]
+        kv = (getattr(cfg, "kv", "") or "").strip().lower()
+        if kv:
+            argv += ["--kv", kv]
         return Launch(argv=argv, env=self._env(cfg, root, state, key), cwd=state,
                       detached=True, extra={"state": str(state)})
 

@@ -1224,7 +1224,7 @@ _ENGINE_FORWARDED_FIELDS = {
                    "model_id", "ready_timeout_s"),
     # The managed MoE engines: how to RUN, never how to build (the source
     # revision, release and CUDA archs are the image's).
-    "strata": ("ctx", "parallel", "drafting", "extra_args", "extra_env",
+    "strata": ("ctx", "parallel", "drafting", "kv", "extra_args", "extra_env",
                "model_id", "ready_timeout_s"),
     "qwenflash": ("ctx", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
                   "extra_args", "extra_env", "model_id", "ready_timeout_s"),
