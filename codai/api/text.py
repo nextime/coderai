@@ -3036,12 +3036,34 @@ def _detect_runaway_repetition(text: str) -> bool:
     skel = _re.sub(r'"[^"]*"', '""', tail)        # collapse quoted strings/args
     skel = _re.sub(r'/[^\s"<>]+', '/', skel)        # collapse filesystem paths
     skel = _re.sub(r'\s+', ' ', skel)
+    raw = _re.sub(r'\s+', ' ', tail)
+    # A unit that repeats only once paths and strings are collapsed counts as a
+    # loop only when it carries call SYNTAX -- braces, brackets, tags, `=`, `:`
+    # or quotes, the shape of a tool call or its arguments. Collapsing is what
+    # lets a flood whose only change is its argument read as periodic, but it
+    # also turns an ordinary list of DIFFERENT paths ("codai/admin/auth.py,
+    # codai/admin/routes.py, ...") into "codai/, codai/, codai/", which stopped a
+    # model listing the files of a 480K-token prompt at token 160 (2026-11-27).
+    # A list like that has no syntax in its unit, so it must repeat verbatim.
+    return _periodic(skel, 6, accept=_has_call_syntax) or _periodic(raw, 6)
+
+
+_CALL_SYNTAX = set('{}[]<>=:"')
+
+
+def _has_call_syntax(unit: str) -> bool:
+    return any(c in _CALL_SYNTAX for c in unit)
+
+
+def _periodic(skel: str, lo: int, hi: int = 140, accept=None) -> bool:
+    """True when the tail of ``skel`` is one unit of length lo..hi-1 repeated >= 5
+    times (and, given ``accept``, a unit it accepts)."""
     n = len(skel)
-    for period in range(6, 140):
+    for period in range(lo, hi):
         if n < period * 5:
             break
         unit = skel[-period:]
-        if not unit.strip():
+        if not unit.strip() or (accept is not None and not accept(unit)):
             continue
         reps = 1
         i = n - 2 * period
