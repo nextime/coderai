@@ -993,6 +993,16 @@ class ModelManager:
         # llama.cpp's common/, not in libllama) and real slots with continuous
         # batching. Pin-selected only, so the default GGUF path is untouched.
         _managed = resolve_engine_backend(model_name)
+        # The caller may already KNOW the engine: an engine node loads the model
+        # the front assigned it, passing that entry's `backend`. If the name it
+        # holds no longer matches an entry -- the config was reloaded and the
+        # model's path or alias changed under a running engine -- the pin lookup
+        # above finds nothing, and this used to fall through to the generic
+        # loader and fail every retry with "Unknown backend: strata" (zeiss,
+        # 2026-11-27). A managed engine named by the caller is a pin too.
+        _bt = normalise_engine_key(backend_type)
+        if _managed is None and _bt in MANAGED_ENGINES and _engine_enabled(_bt):
+            _managed = _bt
         if _managed in MANAGED_ENGINES:
             from codai.backends.managed_engine import ManagedEngineBackend
             print(f"Routing '{model_name}' to the managed {_managed} engine")

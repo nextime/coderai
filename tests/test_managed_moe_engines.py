@@ -505,3 +505,26 @@ def test_strata_passes_the_kv_cache_format(tmp_path):
     L2 = adapter_for("strata").launch(C.StrataConfig(), root, model=str(m), host="127.0.0.1",
                                       port=1, key="k", ctx=None, model_name="q38", entry={})
     assert "--kv" not in L2.argv
+
+
+def test_a_managed_engine_named_by_the_caller_routes_even_when_the_name_is_stale(monkeypatch, tmp_path):
+    """An engine node loading its assigned model by an OLD path (the config was
+    reloaded and the entry's path changed) must still reach its engine, not the
+    generic loader's "Unknown backend: strata"."""
+    from codai.models import manager as M
+    _models(monkeypatch, [{"alias": "qwen-3.8-flash-next", "path": "/AI/guffcache/new/x-00001-of-00002.gguf",
+                           "backend": "strata"}])
+    seen = {}
+
+    class FakeBackend:
+        def __init__(self, cfg):
+            seen["cfg"] = cfg
+
+        def load_model(self, name, **kw):
+            seen["name"] = name
+
+    import codai.backends.managed_engine as me
+    monkeypatch.setattr(me, "ManagedEngineBackend", FakeBackend)
+    mm = M.ModelManager()
+    mm.load_model("/AI/offloads/old/x-00001-of-00002.gguf", backend_type="strata")
+    assert mm.backend_type == "strata" and seen["name"].endswith("old/x-00001-of-00002.gguf")
