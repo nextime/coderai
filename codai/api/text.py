@@ -3365,6 +3365,17 @@ async def stream_chat_response(
             # text into the reasoning channel (delta.reasoning / reasoning_content)
             # instead of content — or drop it when suppress_reasoning is set. On the
             # closing </think> we flip to content and keep streaming normally.
+            # A stream that OPENS with a <think> block is thinking, whatever the
+            # model is called. The gate's switch reads the request and the model's
+            # name -- `qwen3` matches qwen3.8-flash-next but not qwen-38-next-chat
+            # -- while a remote that separates the thought (Strata on a pod) has it
+            # put back as <think>... by the proxy backend precisely so this gate can
+            # split it out live. With the switch off, that thought went to the
+            # client as answer text, tags and all (Aruba, 2026-11-27). Only before
+            # any content has been sent, so a <think> quoted mid-answer stays text.
+            if (not _reason_active and not _reason_closed and not client_sent_content
+                    and not content_buffer and _THINK_OPEN_RE.match(filtered_chunk.lstrip())):
+                _reason_active = True
             if _reason_active and not _reason_closed:
                 _reason_buf += filtered_chunk
                 _r_out, _c_out, _reason_buf, _closed = _gate_reasoning(_reason_buf)
