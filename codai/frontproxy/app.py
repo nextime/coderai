@@ -105,6 +105,14 @@ _SYSTEM_PATHS = (
 )
 
 
+#: Non-streaming inference: how often, how long apart, and on which engine
+#: statuses the front retries (the engine declined before doing any work). The
+#: streaming path has the same budget, behind keepalives: 6 tries, 5 s apart.
+_NONSTREAM_RETRIES = 5
+_NONSTREAM_RETRY_S = 5.0
+_NONSTREAM_RETRY_STATUS = {425, 429, 503}
+
+
 class FrontProxy:
     def __init__(self, config, config_dir=None):
         self.config = config
@@ -2668,6 +2676,28 @@ class FrontProxy:
         _started = _t.time()
         try:
             rp_resp = await self._lc(engine, path).send(rp_req, stream=True)
+            # A NON-streaming inference request gets the same wait the streaming
+            # path has: the engine answers 503 while the model is not resident
+            # yet (loading, or freeing host RAM / VRAM for it), and the streaming
+            # path retries that behind keepalives -- so a cold model answered
+            # stream:true and 503'd stream:false (zeiss, 2026-11-27). Only the
+            # "not ready / declined before starting" statuses are retried: the
+            # engine did no work, so a retry cannot run a generation twice.
+            if (method == "POST" and _router.is_inference_path(path)
+                    and body_bytes is not None):
+                for _try in range(_NONSTREAM_RETRIES):
+                    if rp_resp.status_code not in _NONSTREAM_RETRY_STATUS:
+                        break
+                    try:
+                        await rp_resp.aclose()
+                    except Exception:
+                        pass
+                    import asyncio as _asyncio
+                    await _asyncio.sleep(_NONSTREAM_RETRY_S)
+                    rp_req = self._lc(engine, path).build_request(
+                        method, url, headers=self._eh(engine, headers),
+                        params=request.query_params, content=body_bytes)
+                    rp_resp = await self._lc(engine, path).send(rp_req, stream=True)
         except Exception as exc:
             engine.exit_request(_rid)
             if _qkey is not None:
