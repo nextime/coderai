@@ -1501,6 +1501,14 @@ class RunpodReleaseRequest(BaseModel):
                                          "/v1/runpod/status.")
     reason: str = Field("released by client",
                         description="Recorded in the log and the spend ledger.")
+    drain: bool = Field(True, description="Stop routing new work to the pod, let "
+                        "the requests on it finish, then terminate it (or at "
+                        "drain_timeout_s). The default: a client releasing a pod "
+                        "almost never means to throw away the work on it.")
+    drain_timeout_s: Optional[float] = Field(None, description="How long a drain "
+                        "may take before the pod is terminated anyway. Default 900.")
+    force: bool = Field(False, description="Terminate now, discarding any requests "
+                        "in flight -- the button for a wedged pod. Overrides drain.")
     model_config = ConfigDict(extra="allow")
 
 
@@ -1526,6 +1534,19 @@ async def runpod_release(body: RunpodReleaseRequest, request: Request):
     from codai.api import runpod_worker
     try:
         from codai.api.thread_pool import run_on_control_pool
+        # Drained by default. Releasing a full pod outright sent every request
+        # on it back to retry at once: a rotation that released six pods
+        # together put ~45 retries on the rest in the same second (Aruba,
+        # 2026-11-27). The automatic paths (scale-down, fleet release) already
+        # drained; this by-id release was the one that did not.
+        if body.drain and not body.force:
+            try:
+                timeout = float(body.drain_timeout_s or runpod_worker.DRAIN_TIMEOUT_S)
+            except (TypeError, ValueError):
+                timeout = runpod_worker.DRAIN_TIMEOUT_S
+            return await run_on_control_pool(runpod_worker.drain_and_release_pod,
+                                             body.pod_id, body.reason,
+                                             max(10.0, timeout))
         return await run_on_control_pool(runpod_worker.release_pod,
                                          body.pod_id, body.reason)
     except LookupError as exc:

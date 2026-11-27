@@ -75,3 +75,35 @@ def test_a_draining_pod_gets_no_new_work():
 def test_the_warm_floor_does_not_count_a_draining_pod():
     src = open(rw.__file__).read()
     assert "healthy_n = len([p for p in self.pods if p.healthy and not p.draining])" in src
+
+
+# ------------------------------------- /v1/runpod/release drains by default #
+
+def _client_release(monkeypatch, **body):
+    import asyncio
+    from codai.api import app as A
+    calls = []
+    monkeypatch.setattr(A, "_admin_scoped_token", lambda request: True)
+    monkeypatch.setattr(rw, "drain_and_release_pod",
+                        lambda pid, reason="", timeout_s=0: calls.append(("drain", pid, timeout_s))
+                        or {"pod_id": pid, "draining": True})
+    monkeypatch.setattr(rw, "release_pod",
+                        lambda pid, reason="": calls.append(("force", pid)) or {"pod_id": pid})
+    req = A.RunpodReleaseRequest(pod_id="p9", **body)
+    asyncio.run(A.runpod_release(req, request=None))
+    return calls
+
+
+def test_the_client_release_drains_unless_told_otherwise(monkeypatch):
+    """THE GAP: scale-down and fleet release drained, but releasing one pod by
+    id through /v1/runpod/release terminated it with its requests on it."""
+    assert _client_release(monkeypatch) == [("drain", "p9", rw.DRAIN_TIMEOUT_S)]
+
+
+def test_force_still_terminates_at_once(monkeypatch):
+    assert _client_release(monkeypatch, force=True) == [("force", "p9")]
+    assert _client_release(monkeypatch, drain=False) == [("force", "p9")]
+
+
+def test_the_drain_timeout_is_the_callers(monkeypatch):
+    assert _client_release(monkeypatch, drain_timeout_s=120) == [("drain", "p9", 120.0)]
