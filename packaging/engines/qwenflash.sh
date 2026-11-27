@@ -20,7 +20,11 @@ if [ ! -d "$SRC/.git" ]; then git init -q "$SRC"; git -C "$SRC" remote add origi
 git -C "$SRC" fetch -q --depth 1 origin "$REF"
 git -C "$SRC" checkout -q --force FETCH_HEAD
 # "80;86;89;90" -> "8.0;8.6;8.9;9.0", the form torch's extension builder reads
+# QWENFLASH_STAGE=venv builds the venv (torch + ExLlamaV3, the long part) and stops;
+# QWENFLASH_STAGE=ext builds only the offload extensions into an existing venv.
 TARCH=$(echo "$ARCHS" | tr ',' ';' | awk -F';' '{for(i=1;i<=NF;i++){a=$i; printf "%s%s.%s", (i>1?";":""), substr(a,1,length(a)-1), substr(a,length(a))}}')
+V="$PREFIX/venv/bin"
+if [ "${QWENFLASH_STAGE:-all}" != "ext" ]; then
 # A distro interpreter may ship without ensurepip (Debian's python3.X-venv split): fall back
 # to uv, which seeds pip itself.
 rm -rf "$PREFIX/venv"
@@ -29,17 +33,38 @@ if ! "$PY" -m venv "$PREFIX/venv" 2>/dev/null; then
   command -v uv >/dev/null 2>&1 || { echo "$PY has no ensurepip and uv is not installed"; exit 1; }
   uv venv -q --seed -p "$PY" "$PREFIX/venv"
 fi
-V="$PREFIX/venv/bin"
 "$V/pip" install -q --no-cache-dir --upgrade pip wheel setuptools ninja
 "$V/pip" install -q --no-cache-dir "torch==$TORCH_VERSION" --index-url "$TORCH_INDEX"
-"$V/pip" install -q --no-cache-dir fastapi uvicorn safetensors jinja2 huggingface_hub
+"$V/pip" install -q --no-cache-dir fastapi uvicorn safetensors jinja2 huggingface_hub numpy
 TORCH_CUDA_ARCH_LIST="$TARCH" MAX_JOBS="${MAX_JOBS:-8}" "$V/pip" install -q --no-cache-dir --no-build-isolation -e "$SRC/exllamav3"
+fi
+if [ "${QWENFLASH_STAGE:-all}" = "venv" ]; then echo "QWENFLASH_VENV_BUILT $PREFIX"; exit 0; fi
+# The three offload extensions, compiled here rather than by the repo's compile_local.py:
+# that script first prints torch.cuda.get_device_name(), which needs a GPU, and an image
+# build has none. The builders themselves (torch.utils.cpp_extension.load) only need nvcc.
+# Loading the built module may need a driver; when it cannot, the .so still exists and is
+# what the server's QWEN_PREBUILT_EXT=1 imports on a pod.
 EXT="$SRC/qwen38-flash-offload/build"
 mkdir -p "$EXT/nv" "$EXT/ec" "$EXT/nv2"
 cd "$SRC"
 TORCH_CUDA_ARCH_LIST="$TARCH" MAX_JOBS="${MAX_JOBS:-8}" \
 QWEN38_NV_BUILD="$EXT/nv" QWEN38_EC_BUILD="$EXT/ec" QWEN38_NV2_BUILD="$EXT/nv2" \
-  "$V/python" compile_local.py
+  "$V/python" - <<'PY'
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), "qwen38-flash-offload", "qwen38"))
+import nv_tier, expert_cache, nv2
+for name, fn, so in (("nv", nv_tier._ext, "nv/qwen38_nv.so"),
+                     ("ec", expert_cache._ext, "ec/qwen38_ec.so"),
+                     ("nv2", nv2.ext, "nv2/qwen38_nv2.so")):
+    path = os.path.join("qwen38-flash-offload", "build", so)
+    try:
+        fn()
+    except Exception as exc:
+        if not os.path.isfile(path):
+            raise
+        print(f"built {name} but could not load it here (no driver?): {exc}", flush=True)
+    print("COMPILED", name, path, os.path.getsize(path), flush=True)
+PY
 for n in nv/qwen38_nv ec/qwen38_ec nv2/qwen38_nv2; do
   test -f "$EXT/$n.so" || { echo "missing extension $EXT/$n.so"; exit 1; }
 done

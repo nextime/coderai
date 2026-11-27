@@ -36,7 +36,11 @@ RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/* /tmp/keyring.deb
 ENV CUDA_HOME=/usr/local/cuda-12.8 PATH=/usr/local/cuda-12.8/bin:$PATH
 COPY packaging/engines/qwenflash.sh /qwenflash.sh
-RUN sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
+# Two layers: the venv (torch + ExLlamaV3, ~2 h of nvcc) is cached on its own, so a failure
+# in the extension step does not throw it away.
+RUN QWENFLASH_STAGE=venv sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
+    && rm -rf /root/.cache
+RUN QWENFLASH_STAGE=ext sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
     && rm -rf /opt/coderai/qwenflash/src/.git /root/.cache
 
 FROM ${CORE_BASE}
