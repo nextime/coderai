@@ -40,6 +40,8 @@ COPY packaging/engines/qwenflash.sh /qwenflash.sh
 # in the extension step does not throw it away.
 RUN QWENFLASH_STAGE=venv sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
     && rm -rf /root/.cache
+# torch's extension builder runs `ninja` from PATH, and ninja lives in the venv.
+ENV PATH=/opt/coderai/qwenflash/venv/bin:$PATH
 RUN QWENFLASH_STAGE=ext sh /qwenflash.sh /opt/coderai/qwenflash "${QWENFLASH_REF}" "${CUDA_ARCHS}" /usr/local/bin/python3 \
     && rm -rf /opt/coderai/qwenflash/src/.git /root/.cache
 

@@ -47,6 +47,8 @@ if [ "${QWENFLASH_STAGE:-all}" = "venv" ]; then echo "QWENFLASH_VENV_BUILT $PREF
 EXT="$SRC/qwen38-flash-offload/build"
 mkdir -p "$EXT/nv" "$EXT/ec" "$EXT/nv2"
 cd "$SRC"
+# torch's extension builder runs `ninja` from PATH; it is installed in the venv.
+PATH="$V:$PATH"; export PATH
 TORCH_CUDA_ARCH_LIST="$TARCH" MAX_JOBS="${MAX_JOBS:-8}" \
 QWEN38_NV_BUILD="$EXT/nv" QWEN38_EC_BUILD="$EXT/ec" QWEN38_NV2_BUILD="$EXT/nv2" \
   "$V/python" - <<'PY'
