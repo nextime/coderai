@@ -1780,6 +1780,33 @@ def _do_clear_cache(cache_type: str) -> dict:
     return {"success": True, "freed_bytes": freed}
 
 
+def _remove_repo_dir(path: str) -> int:
+    """Remove one HF cache repo directory and return the bytes freed.
+
+    A repo dir that is a SYMLINK (weights moved to a faster disk and linked
+    back) is removed with what it points at -- the link alone frees nothing --
+    but only when no other entry of the cache still links to that target.
+    """
+    import os, shutil
+    from codai.models import weight_stores
+    if not path or not os.path.lexists(path):
+        return 0
+    if os.path.islink(path):
+        target = os.path.realpath(path)
+        parent = os.path.dirname(path)
+        others = [os.path.join(parent, n) for n in os.listdir(parent)
+                  if os.path.join(parent, n) != path]
+        shared = any(os.path.islink(o) and os.path.realpath(o) == target for o in others)
+        freed = 0 if shared else weight_stores.dir_size(target)
+        os.unlink(path)
+        if not shared and os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+        return freed
+    freed = weight_stores.dir_size(path)
+    shutil.rmtree(path, ignore_errors=True)
+    return freed
+
+
 def _do_delete_model(model_id: str, cache_type: str) -> dict:
     """Delete a model's files and report how many BYTES that freed.
 
@@ -1828,9 +1855,13 @@ def _do_delete_model(model_id: str, cache_type: str) -> dict:
                 info = scan_cache_dir(hf_dir)
                 repo = next((r for r in info.repos if r.repo_id == model_id), None)
                 if repo:
-                    hashes = [r.commit_hash for r in repo.revisions]
-                    freed = int(getattr(repo, "size_on_disk", 0) or 0)
-                    info.delete_revisions(*hashes).execute()
+                    # Delete THIS repo's directory, never by commit hash: the hub's
+                    # delete_revisions() matches hashes across the WHOLE cache, so two
+                    # entries holding the same download -- a copy renamed aside as
+                    # `models--org--Name.on-sdc1` next to the live `models--org--Name`
+                    # -- share every hash, and deleting the copy removed the live
+                    # entry instead (2026-11-27, LongCat-Video on zeiss).
+                    freed = _remove_repo_dir(str(repo.repo_path))
                     return _finish({"success": True}, freed)
             except Exception:
                 pass
