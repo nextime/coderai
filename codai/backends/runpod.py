@@ -433,14 +433,26 @@ class RunpodBackend(ModelBackend):
         if pod is not None and self._pool is not None:
             self._pool.discard(pod, "connection refused")
 
-    def _store_usage(self, usage: dict) -> None:
+    def _store_usage(self, usage: dict, sink=None) -> None:
+        """Record the remote's token counts for this call.
+
+        ``sink``: the call's store, for a caller on the stream's reader thread.
+        A thread inherits no context variables, so ``sink_put`` there wrote
+        nowhere and the store kept the ``None`` it was reset to: every streamed
+        answer reported ESTIMATED usage, and a stream cut off at max_tokens
+        read as finished, because the estimate (visible text only) never
+        reached the budget.
+        """
         if usage:
             self._last_usage = {
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
                 "total_tokens": usage.get("total_tokens", 0),
             }
-            sink_put("usage", dict(self._last_usage))
+            if sink is not None:
+                sink["usage"] = dict(self._last_usage)
+            else:
+                sink_put("usage", dict(self._last_usage))
 
     def _collect_logprobs(self, piece) -> None:
         """Accumulate a streamed chunk's logprobs into one response-shaped object."""
@@ -735,7 +747,7 @@ class RunpodBackend(ModelBackend):
             if _calls != _acc["tool_calls"]:
                 _publish("tool_calls", _calls)
             if obj.get("usage"):
-                self._store_usage(obj["usage"])
+                self._store_usage(obj["usage"], _sink)
             _lp = choice.get("logprobs")
             if isinstance(_lp, dict) and _lp.get("content"):
                 _cur = _acc["logprobs"] if isinstance(_acc["logprobs"], dict) else {}

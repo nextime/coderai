@@ -1167,6 +1167,22 @@ class ModelManager:
         except Exception:
             return None
 
+    def get_last_finish_reason(self):
+        """Why the backend's REMOTE stopped generating, or None.
+
+        Without this the remote's own reason never reached the caller, which
+        then guessed from the token budget: a stream cut off at max_tokens --
+        say, inside a long tool call -- was reported as "stop", and the client
+        could not tell a finished answer from a truncated one.
+        """
+        fn = getattr(self.backend, "get_last_finish_reason", None)
+        if fn is None:
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
+
     def get_last_reasoning(self):
         """Reasoning the backend separated out for the last call, or None.
 
