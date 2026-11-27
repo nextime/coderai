@@ -452,3 +452,41 @@ def test_no_cuda_filter_means_none_is_sent():
     c, sent = _client()
     c.create_pod(name="n", image="i", gpu_type_id="NVIDIA A40", port=8000)
     assert "allowedCudaVersions" not in sent["gql"]
+
+
+def test_a_split_gguf_on_the_hub_is_fetched_whole(tmp_path, monkeypatch):
+    from codai.backends import managed_engine as me
+    d = tmp_path / "snap" / "IQ3_S"
+    d.mkdir(parents=True)
+    for n in ("Q-IQ3_S-00002-of-00002.gguf", "Q-IQ3_S-00001-of-00002.gguf"):
+        (d / n).write_bytes(b"GGUF")
+    seen = {}
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda repo_id, allow_patterns: seen.update(r=repo_id, p=allow_patterns)
+                        or str(tmp_path / "snap"))
+    got = me._hub_shards("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S/*")
+    assert seen == {"r": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "p": ["IQ3_S/*"]}
+    assert got == str(d / "Q-IQ3_S-00001-of-00002.gguf")       # the FIRST shard
+    assert me._hub_shards("/local/x.gguf") is None
+    assert me._hub_shards("org/repo") is None
+
+
+def test_a_hub_shard_spec_survives_seeding_whole():
+    """It was cut to its basename -- "*" -- because it is not a bare repo id."""
+    spec = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S/*"
+    entry = {"alias": "q38", "path": spec, "backend": "runpod",
+             "runpod": {"engine": "coderai-strata"}}
+    seeded = json.loads(rw.seed_model_env(entry, served="q38", source="", engine="strata"))
+    assert seeded[0]["path"] == spec
+
+
+def test_the_engine_block_can_name_the_hub_files(monkeypatch, tmp_path):
+    from codai.backends import managed_engine as me
+    seen = []
+    monkeypatch.setattr(me, "_hub_shards", lambda s: seen.append(s) or (str(tmp_path / "a.gguf") if s else None))
+    b = me.ManagedEngineBackend(C.StrataConfig())
+    b._blk = {"hf_files": "ISTA-DASLab/X-GGUF:IQ3_S/*"}
+    monkeypatch.setattr(b, "_entry_for", lambda n: {"path": "*"})
+    assert b._resolve_model("q38") == str(tmp_path / "a.gguf")
+    assert seen[0] == "ISTA-DASLab/X-GGUF:IQ3_S/*"

@@ -631,6 +631,15 @@ def default_capability_image(capability: str) -> str:
     return f"{CAPABILITY_IMAGE_REPO}-{name}:{CAPABILITY_IMAGE_TAG}"
 
 
+def _looks_like_hub_files(name: str) -> bool:
+    """'Org/Model:PATTERN' -- files of a Hub repo (a split GGUF's shard set).
+
+    Not a local file and not a bare repo id, and cutting it to a basename turns
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S/*" into "*".
+    """
+    return bool(re.fullmatch(r"[\w.-]+/[\w.-]+:\S+", (name or "").strip()))
+
+
 def _looks_like_repo_id(name: str) -> bool:
     """'Org/Model' — something HuggingFace can resolve, not a filesystem path."""
     n = (name or "").strip()
@@ -2022,7 +2031,7 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
     elif volume_path:
         path = volume_path
     elif (engine or engine_pod_backend(entry)) and path \
-            and not _looks_like_repo_id(path):
+            and not _looks_like_repo_id(path) and not _looks_like_hub_files(path):
         # An engine model named by a local FILE: the basename travels. ds4
         # resolves it against the pod's GGUF cache — where its own download
         # lands, or where a volume already holds it — and colibri/k3 say

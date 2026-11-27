@@ -45,6 +45,29 @@ _FIELDS = (
 )
 
 
+def _hub_shards(src: str) -> Optional[str]:
+    """Fetch ``org/repo:PATTERN`` from the Hub; the first matching .gguf, else the folder.
+
+    Into the shared HF cache, resumable, once: a second load finds the files and
+    downloads nothing. None when ``src`` is not of that form.
+    """
+    import re
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+):(.+)", src or "")
+    if not m or src.startswith(("/", "~", ".")):
+        return None
+    repo, pattern = m.group(1), m.group(2).strip()
+    from huggingface_hub import snapshot_download
+    print(f"[engine] fetching {repo} files {pattern!r} (resumable)", flush=True)
+    root = snapshot_download(repo_id=repo, allow_patterns=[pattern])
+    import glob
+    files = sorted(f for f in glob.glob(os.path.join(root, pattern), recursive=True)
+                   if os.path.isfile(f))
+    if not files:
+        raise RuntimeError(f"{repo}: no file matches {pattern!r}")
+    ggufs = [f for f in files if f.lower().endswith(".gguf")]
+    return ggufs[0] if ggufs else os.path.dirname(files[0])
+
+
 class ManagedEngineBackend(LlamaSrvBackend):
     """Proxy to one :class:`codai.config.ManagedEngineConfig` engine."""
 
@@ -79,6 +102,7 @@ class ManagedEngineBackend(LlamaSrvBackend):
             blk = model_block(model_name, old) or {}
         if blk:
             self._cfg = apply(self._cfg, blk, _FIELDS, self._engine)
+        self._blk = blk or {}
         try:
             blk_ctx = int((blk or {}).get("ctx") or 0)
         except (TypeError, ValueError):
@@ -97,6 +121,18 @@ class ManagedEngineBackend(LlamaSrvBackend):
             self._served_name = own
 
     def _resolve_model(self, model_name: str) -> Optional[str]:
+        # A split GGUF on the Hub, named as "org/repo:PATTERN" (e.g.
+        # "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S/*"): every file the
+        # pattern matches is fetched, because these engines take the whole shard
+        # set and a single-file fetch would hand them half a model.
+        # Named in the engine's own block (`hf_files`), which reaches a pod exactly
+        # as written, or as the entry's path.
+        entry = self._entry_for(model_name) or {}
+        for src in (str((getattr(self, "_blk", None) or {}).get("hf_files") or "").strip(),
+                    str(entry.get("path") or "").strip()):
+            got = _hub_shards(src)
+            if got:
+                return got
         if self._engine != "qwenflash":
             return self._resolve_gguf(model_name)
         # lean-qwenflash serves an EXL3 checkpoint DIRECTORY and never downloads.
