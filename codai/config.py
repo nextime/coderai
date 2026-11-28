@@ -1180,7 +1180,8 @@ class LlamAmpereConfig(LlamaSrvConfig):
 class ManagedEngineConfig:
     """An external inference engine that serves its own OpenAI-compatible HTTP API.
 
-    The base of three engines -- ``strata``, ``qwenflash`` and ``magnitude`` --
+    The base of the engines -- ``strata``, ``qwenflash``, ``magnitude``, ``maya``
+    and ``glmflashlite`` --
     that all stream a large MoE model's experts from RAM and NVMe instead of
     holding them in VRAM. Each has its own build, its own launch command and its
     own readiness signal, which live in :mod:`codai.api.engines`; what they share
@@ -1326,6 +1327,89 @@ class MagnitudeConfig(ManagedEngineConfig):
     parallel: int = 8
     model_store: str = ""                 # blank = <install>/models
     cache_root: str = ""                  # blank = <install>/cache (kernel tuning lives here)
+
+
+@dataclass
+class MayaConfig(ManagedEngineConfig):
+    """Project Maya (github.com/mw00/project-maya, MIT) -- engine key ``maya``.
+
+    A C++/CUDA engine per model family with its own Python server
+    (``serve/server.py``: OpenAI ``/v1/chat/completions``, ``/v1/responses``
+    and Anthropic ``/v1/messages``), up to 8 slots. coderai builds the ``maya``
+    target -- the GLM-5.3-Flash engine -- from the pinned source with the
+    llama.cpp commit Maya pins, and writes the run config Maya's interactive
+    setup would write, so nothing is ever downloaded by the engine.
+
+    The model is Maya's own GGUF quant of GLM-5.3-Flash (Maya-XS 73.4 GB,
+    Maya-S 96.5 GB; peasantsmith/GLM-5.3-Flash-Maya-GGUF). The experts the GPU
+    and RAM do not hold are read from those GGUF files in place, so the shards
+    belong on NVMe; a ~1 GB pack is written next to them on first launch.
+    """
+
+    ENGINE_KEY = "maya"
+    ENGINE_LABEL = "Project Maya"
+    LEGACY_ENGINE_KEYS = ("project-maya", "project_maya")
+
+    repo_url: str = "https://github.com/mw00/project-maya"
+    git_ref: str = "810e54edb20b0e547173b6cfbc40ad0c04fb59e0"     # v1.1.83
+    # The llama.cpp source Maya's setup.py pins (LLAMA_CPP_COMMIT): ggml's CPU
+    # backend and gguf-py. Moves with git_ref.
+    llama_cpp_commit: str = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+    # ggml's CPU code for an AVX2 baseline (Maya's image does this), so a pod
+    # image runs on any host CPU; False builds for this machine's own flags.
+    portable: bool = True
+    ctx: int = 131072
+    parallel: int = 4                     # --parallel, 1..8
+    # --kv: fp16 | int8 | q4_0 | k8v4. Blank = the engine's default for GLM
+    # (int8, which is also what Maya-XS is set up with).
+    kv: str = ""
+    expert_cache: str = "auto"            # --expert-cache auto | N experts
+    expert_profile: bool = True           # pass the shipped data/expert-profile-glm.bin
+    # A DFlash2 drafter GGUF (Anbeeld/GLM-5.3-Flash-DFlash2-GGUF, CC BY-NC-ND 4.0
+    # -- non-commercial). Blank = MTP drafting from the pack, the engine's default.
+    dflash: str = ""
+    # The engine pins all free RAM but this many GB (MAYA_GLM_RAM_HEADROOM_GB;
+    # 0 = Maya's own 6). Raise it on a host that runs other models too.
+    ram_headroom_gb: int = 0
+    python: str = ""                      # interpreter for its venv; blank = python3
+
+
+@dataclass
+class GlmFlashLiteConfig(ManagedEngineConfig):
+    """glm-flash-lite (github.com/sybil-solutions/glm-flash-lite, MIT) -- key ``glmflashlite``.
+
+    GLM-5.3-Flash on ExLlamaV3 (EXL3 3.05 bpw, turboderp/GLM-5.3-Flash-exl3),
+    the routed experts in a packed store on NVMe read with O_DIRECT, a RAM
+    tier, a GPU expert cache and an AVX2 CPU lane. Measured on one 24 GB RTX
+    3090: 19.5 tok/s decode under a 55 GiB RAM cap (``mode: nvme``).
+
+    The weights are two things, like lean-qwenflash's: the EXL3 checkpoint (the
+    model's ``path``, ~125 GB) and the expert store (``store_path``, ~117 GB),
+    made from the checkpoint once by the repo's ``pack_glm53_store.py`` -- a
+    byte repack, not GPU-specific, so it can be built once and kept on a volume
+    on an O_DIRECT filesystem (xfs, ext4).
+    """
+
+    ENGINE_KEY = "glmflashlite"
+    ENGINE_LABEL = "glm-flash-lite"
+    LEGACY_ENGINE_KEYS = ("glm-flash-lite", "glm_flash_lite")
+
+    repo_url: str = "https://github.com/sybil-solutions/glm-flash-lite"
+    git_ref: str = "6fe077da79a4d6fc842cf9f50cb703e4409924ca"
+    # ExLlamaV3 v1.5.1, the commit the engine's image builds and its numbers were measured on.
+    exllamav3_ref: str = "958ec933361b24eb8426ec7222e5b0062a679dcd"
+    ctx: int = 131072
+    parallel: int = 8                     # --max-batch-size
+    # nvme (CPU lane, near-exact) | nvme-exact (bit-exact, slower) | fast (all
+    # experts in ~238 GB of RAM) | exact.
+    mode: str = "nvme"
+    store_path: str = ""                  # blank = <model>/../store/glm53_flash_exl3_3.05bpw_experts.bin
+    # The RAM tier in GB (GLM53_NV_RAM_GB). 0 = sized from the cgroup memory
+    # cap when there is one, else from MemAvailable less 8 GB.
+    ram_gb: int = 0
+    ec_max_slots: int = 0                 # GPU expert-cache slots (GLM53_EC_MAX_SLOTS); 0 = unlimited
+    kv: str = ""                          # -cq, the KV cache format; blank = fp16
+    python: str = ""                      # interpreter for its venv; blank = python3
 
 
 @dataclass
@@ -2226,6 +2310,8 @@ class Config:
     strata: StrataConfig = field(default_factory=StrataConfig)
     qwenflash: QwenFlashConfig = field(default_factory=QwenFlashConfig)
     magnitude: MagnitudeConfig = field(default_factory=MagnitudeConfig)
+    maya: MayaConfig = field(default_factory=MayaConfig)
+    glmflashlite: GlmFlashLiteConfig = field(default_factory=GlmFlashLiteConfig)
     colibri: ColibriConfig = field(default_factory=ColibriConfig)
     k3: K3Config = field(default_factory=K3Config)
     ktransformers: KtransformersConfig = field(default_factory=KtransformersConfig)
@@ -2476,6 +2562,8 @@ class ConfigManager:
                 strata=_dc(StrataConfig, _engine_block(config_data, StrataConfig)),
                 qwenflash=_dc(QwenFlashConfig, _engine_block(config_data, QwenFlashConfig)),
                 magnitude=_dc(MagnitudeConfig, _engine_block(config_data, MagnitudeConfig)),
+                maya=_dc(MayaConfig, _engine_block(config_data, MayaConfig)),
+                glmflashlite=_dc(GlmFlashLiteConfig, _engine_block(config_data, GlmFlashLiteConfig)),
                 colibri=_dc(ColibriConfig, config_data.get("colibri", {})),
                 k3=_dc(K3Config, config_data.get("k3", {})),
                 ktransformers=_dc(KtransformersConfig, config_data.get("ktransformers", {})),
@@ -2744,6 +2832,8 @@ class ConfigManager:
             "strata": _dc_dict(self.config.strata),
             "qwenflash": _dc_dict(self.config.qwenflash),
             "magnitude": _dc_dict(self.config.magnitude),
+            "maya": _dc_dict(self.config.maya),
+            "glmflashlite": _dc_dict(self.config.glmflashlite),
             "colibri": {
                 "enabled": self.config.colibri.enabled,
                 "service_url": self.config.colibri.service_url,
@@ -3275,7 +3365,8 @@ class ConfigManager:
                            ("kt", "ktransformers"), ("vllm", "vllm"),
                            ("llamasrv", "llamasrv"), ("llamampere", "llamampere"),
                            ("strata", "strata"), ("qwenflash", "qwenflash"),
-                           ("magnitude", "magnitude")):
+                           ("magnitude", "magnitude"), ("maya", "maya"),
+                           ("glmflashlite", "glmflashlite")):
             if not _flag(f"CODERAI_{name.upper()}_ENABLED"):
                 continue
             eng = getattr(self.config, attr, None)

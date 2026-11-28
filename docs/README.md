@@ -16,6 +16,7 @@ reference; these are the deep dives.
 | [vllm.md](vllm.md) | vLLM as a first-class engine node (isolated venv, CUDA-only) |
 | [llama-server.md](llama-server.md) | `llama-server` as a backend: the alternative front end for a GGUF — speculative decoding and real slots, which the in-process bindings cannot reach |
 | [managed-moe-engines.md](managed-moe-engines.md) | Strata, lean-qwenflash and Magnitude: MoE engines that stream experts from RAM/NVMe (Qwen3.8-Flash-Next), locally and on RunPod |
+| [glm53-flash-engines.md](glm53-flash-engines.md) | Project Maya and glm-flash-lite: GLM-5.3-Flash engines, locally and on RunPod |
 | [deepseek-ds4.md](deepseek-ds4.md) | DeepSeek-V4 via antirez's ds4 / DwarfStar |
 | [glm-colibri.md](glm-colibri.md) | GLM-5.2 (and DeepSeek-V4 / Kimi-K3) via the colibri C engine |
 | [kimi-k3.md](kimi-k3.md) | Kimi-K3 on CPU via kimi-k3-in-c |

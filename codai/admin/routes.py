@@ -4352,6 +4352,8 @@ def build_settings_dict(c, gpu_cards):
         "strata": _engine_block(c.strata),
         "qwenflash": _engine_block(c.qwenflash),
         "magnitude": _engine_block(c.magnitude),
+        "maya": _engine_block(c.maya),
+        "glmflashlite": _engine_block(c.glmflashlite),
         "vllm": {
             "enabled": c.vllm.enabled,
             "service_url": c.vllm.service_url,
@@ -5110,7 +5112,8 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
     # added to the config cannot load, run, and then be dropped by this save.
     import dataclasses as _dcm
     for _ekey, v in (("strata", c.strata), ("qwenflash", c.qwenflash),
-                     ("magnitude", c.magnitude)):
+                     ("magnitude", c.magnitude), ("maya", c.maya),
+                     ("glmflashlite", c.glmflashlite)):
         d = data.get(_ekey)
         if not isinstance(d, dict):
             continue

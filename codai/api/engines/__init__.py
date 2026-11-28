@@ -15,4 +15,10 @@ def adapter_for(key: str):
     if key == "magnitude":
         from codai.api.engines.magnitude import MagnitudeAdapter
         return MagnitudeAdapter()
+    if key in ("maya", "project-maya", "project_maya"):
+        from codai.api.engines.maya import MayaAdapter
+        return MayaAdapter()
+    if key in ("glmflashlite", "glm-flash-lite", "glm_flash_lite"):
+        from codai.api.engines.glmflashlite import GlmFlashLiteAdapter
+        return GlmFlashLiteAdapter()
     raise KeyError(f"no engine adapter for {key!r}")

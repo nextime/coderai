@@ -25,6 +25,7 @@ BACKEND_CAP = {
     "vulkan": "gguf", "opencl": "gguf",
     "colibri": "colibri", "ds4": "ds4", "k3": "k3", "kt": "kt", "vllm": "vllm",
     "strata": "strata", "qwenflash": "qwenflash", "magnitude": "magnitude",
+    "maya": "maya", "glmflashlite": "glmflashlite",
     "runpod": "runpod", "host": "",
     "wav2vec2": "transformers", "whisper-hf": "transformers", "nemo": "transformers",
     "vosk": "", "whisper-server": "whisper",

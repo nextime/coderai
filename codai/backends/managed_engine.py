@@ -14,7 +14,8 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""OpenAI proxy to a managed external engine: Strata, lean-qwenflash, Magnitude.
+"""OpenAI proxy to a managed external engine: Strata, lean-qwenflash, Magnitude,
+Project Maya, glm-flash-lite.
 
 A subclass of the ``llama-server`` proxy, not a new one: the wire is the same
 OpenAI shape and the hard parts of it -- structured tool calls, the separated
@@ -42,6 +43,10 @@ _FIELDS = (
     "store_path", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
     # magnitude
     "model_store", "cache_root",
+    # maya (kv is shared with strata)
+    "expert_cache", "expert_profile", "dflash", "ram_headroom_gb",
+    # glmflashlite (store_path, ram_gb shared with qwenflash)
+    "mode", "ec_max_slots",
 )
 
 
@@ -133,9 +138,10 @@ class ManagedEngineBackend(LlamaSrvBackend):
             got = _hub_shards(src)
             if got:
                 return got
-        if self._engine != "qwenflash":
+        if self._engine not in ("qwenflash", "glmflashlite"):
             return self._resolve_gguf(model_name)
-        # lean-qwenflash serves an EXL3 checkpoint DIRECTORY and never downloads.
+        # lean-qwenflash and glm-flash-lite serve an EXL3 checkpoint DIRECTORY
+        # and never download it.
         for cand in (model_name, str((self._entry_for(model_name) or {}).get("path") or "")):
             p = os.path.expanduser((cand or "").strip())
             if p and os.path.isdir(p):

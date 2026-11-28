@@ -76,11 +76,13 @@ model can be served with far higher concurrency.
 | `strata` | [Strata](https://github.com/Niko1221/Strata) | MoE models whose experts stream from RAM/NVMe (Qwen3.8-Flash-Next GGUF), up to 16 batched slots. Built from a pinned commit; runs offline. Pin-only, `backend: strata` |
 | `qwenflash` | [lean-qwenflash](https://github.com/MaxDevv/lean-qwenflash) | Qwen3.8-Flash-Next on ExLlamaV3 (EXL3 + a packed O_DIRECT expert store) on a 16 GB card, one request at a time. Pin-only, `backend: qwenflash` |
 | `magnitude` | [Magnitude](https://github.com/magnitudedev/magnitude) | kernels tuned on the card, experts tiered over VRAM/RAM/NVMe, continuous batching (GGUF). A pinned, checksummed release. Pin-only, `backend: magnitude` |
+| `maya` | [Project Maya](https://github.com/mw00/project-maya) | GLM-5.3-Flash from Maya's own GGUF quants, experts tiered over VRAM/RAM/the GGUF files on NVMe, up to 8 slots. Built from a pinned commit; never downloads. Pin-only, `backend: maya` — see [docs/glm53-flash-engines.md](docs/glm53-flash-engines.md) |
+| `glmflashlite` | [glm-flash-lite](https://github.com/sybil-solutions/glm-flash-lite) | GLM-5.3-Flash on ExLlamaV3 (EXL3 + a packed O_DIRECT expert store), a 24 GB card and an AVX2 CPU lane. Pin-only, `backend: glmflashlite` |
 | `runpod` | RunPod | a **remote rented GPU** — see below |
 | `host` | a machine you have | a capability image on **your own box** — always-on, or started by command |
 
 CoderAI owns the full lifecycle of each: build, weight download, process supervision,
-health, VRAM co-tenancy and teardown. `ds4`, `kt`, `vllm`, `llamasrv`, `strata`, `qwenflash`, `magnitude`, `runpod` and
+health, VRAM co-tenancy and teardown. `ds4`, `kt`, `vllm`, `llamasrv`, `strata`, `qwenflash`, `magnitude`, `maya`, `glmflashlite`, `runpod` and
 `host` are HTTP-proxy backends; `colibri` and `k3` are driven over a native wire protocol. `vllm`
 and `llamasrv` also appear as **first-class engine nodes** on the engines/tasks pages,
 alongside `nvidia` and `radeon`.

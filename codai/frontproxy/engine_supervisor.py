@@ -394,7 +394,8 @@ class EngineSupervisor:
         for _attr, _name in (("llamasrv", "llamasrv"),
                              ("llamampere", "llamampere"),
                              ("strata", "strata"), ("qwenflash", "qwenflash"),
-                             ("magnitude", "magnitude")):
+                             ("magnitude", "magnitude"), ("maya", "maya"),
+                             ("glmflashlite", "glmflashlite")):
             _cfg = getattr(self.config, _attr, None)
             if _cfg is None or not getattr(_cfg, "enabled", False) \
                     or not nvidia_gpus():

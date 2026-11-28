@@ -561,6 +561,8 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
             <option value="strata">Strata (MoE experts from RAM/NVMe, GGUF, CUDA)</option>
             <option value="qwenflash">lean-qwenflash (Qwen3.8-Flash-Next EXL3, one request at a time)</option>
             <option value="magnitude">Magnitude (tuned kernels, experts tiered to NVMe, GGUF)</option>
+            <option value="maya">Project Maya (GLM-5.3-Flash Maya GGUF, experts tiered to NVMe, CUDA)</option>
+            <option value="glmflashlite">glm-flash-lite (GLM-5.3-Flash EXL3 + O_DIRECT expert store, CUDA)</option>
             <option value="longcat">LongCat-Video (isolated py3.10 venv, CUDA)</option>
             <option value="runpod">RunPod (remote cloud GPU — not stored locally)</option>
             <option value="host">Host (a machine of yours, set in Placement below)</option>
@@ -1044,6 +1046,8 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
                 <option value="coderai-strata">Strata — MoE experts from RAM/NVMe (coderai-strata image)</option>
                 <option value="coderai-qwenflash">lean-qwenflash — Qwen3.8-Flash-Next EXL3 (coderai-qwenflash image)</option>
                 <option value="coderai-magnitude">Magnitude — tuned kernels, tiered experts (coderai-magnitude image)</option>
+                <option value="coderai-maya">Project Maya — GLM-5.3-Flash Maya GGUF (coderai-maya image)</option>
+                <option value="coderai-glmflashlite">glm-flash-lite — GLM-5.3-Flash EXL3 (coderai-glmflashlite image)</option>
                 <option value="custom">Custom image</option>
               </select>
               <span class="form-hint" id="cfg-rp-engine-hint" style="font-size:11px"></span>
@@ -5109,6 +5113,7 @@ async function _populateEnginePin(desired){
 const _BACKEND_CAP = {auto:null, nvidia:null, cpu:null, vulkan:'gguf', opencl:'gguf',
   colibri:'colibri', ds4:'ds4', k3:'k3', kt:'kt', vllm:'vllm', runpod:'runpod', host:'',
   strata:'strata', qwenflash:'qwenflash', magnitude:'magnitude',
+  maya:'maya', glmflashlite:'glmflashlite',
   wav2vec2:'transformers', 'whisper-hf':'transformers', nemo:'transformers', vosk:'',
   'whisper-server':'whisper'};
 const _VENDOR_BACKENDS = {nvidia:['nvidia','cuda','auto'], vulkan:['vulkan','auto'], opencl:['opencl','auto']};
@@ -5639,6 +5644,8 @@ function _updateRunpodEngineHint(){
     colibri: 'colibri on the engines image (GLM-5.2 on CUDA; DeepSeek-V4 and Kimi-K3 on CPU). Never downloads: the container dir must be on the volume.',
     'coderai-strata': 'Strata, compiled into its own image for A100/Ampere/Ada/Hopper. Runs offline on the GGUF shards it is given (a folder): put them on the volume.',
     'coderai-qwenflash': 'lean-qwenflash in its own image: an EXL3 checkpoint plus its packed expert store, read with O_DIRECT from the volume. One request at a time.',
+    'coderai-maya': 'Project Maya, compiled into its own image for A100/Ampere/Ada/Hopper. Serves Maya\'s GLM-5.3-Flash GGUF shards (a folder) from the volume, writing a ~1 GB pack next to them on first start: the folder must be writable. Never downloads.',
+    'coderai-glmflashlite': 'glm-flash-lite in its own image: the GLM-5.3-Flash EXL3 checkpoint plus its ~117 GB packed expert store, read with O_DIRECT from the volume. Needs a 24 GB+ card and an AVX2 CPU.',
     'coderai-magnitude': 'Magnitude from its pinned release. The first load tunes kernels for the card; keep its cache_root on the volume so a pod does not retune every boot.',
     k3: 'kimi-k3-in-c on the engines image (CPU). Never downloads: the checkpoint must be on the volume.',
     kt: 'SGLang + kt-kernel on the engines-kt image: attention on the GPU, experts on the CPU (fastest on AMX hosts). Downloads an HF repo id into the volume\'s cache.',
@@ -5646,7 +5653,7 @@ function _updateRunpodEngineHint(){
   };
   hint.textContent = HINTS[el.value] || '';
   const warn = document.getElementById('cfg-rp-engine-warn');
-  if (warn) warn.style.display = (['ds4','colibri','k3','kt','coderai-strata','coderai-qwenflash','coderai-magnitude'].includes(el.value)) ? '' : 'none';
+  if (warn) warn.style.display = (['ds4','colibri','k3','kt','coderai-strata','coderai-qwenflash','coderai-magnitude','coderai-maya','coderai-glmflashlite'].includes(el.value)) ? '' : 'none';
 }
 
 // Build the per-model spillover block. Undefined when disabled, so the entry

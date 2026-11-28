@@ -129,8 +129,18 @@ def get_active_magnitude_config():
     return _get_active_engine("magnitude")
 
 
+def get_active_maya_config():
+    """Return the active MayaConfig (Project Maya), or None."""
+    return _get_active_engine("maya")
+
+
+def get_active_glmflashlite_config():
+    """Return the active GlmFlashLiteConfig (glm-flash-lite), or None."""
+    return _get_active_engine("glmflashlite")
+
+
 #: The engines driven by :mod:`codai.api.managed_engine_worker`.
-MANAGED_ENGINES = ("strata", "qwenflash", "magnitude")
+MANAGED_ENGINES = ("strata", "qwenflash", "magnitude", "maya", "glmflashlite")
 
 
 def get_active_llamampere_config():
@@ -316,7 +326,8 @@ _EVICT_HEADROOM_FRACTION_KEY = "evict_headroom_fraction"
 _WAIT_IDLE_SAY_EVERY_S = 15.0
 
 _ENGINE_BACKENDS = ("ds4", "colibri", "k3", "kt", "vllm", "llamasrv",
-                    "llamampere", "strata", "qwenflash", "magnitude", "runpod")
+                    "llamampere", "strata", "qwenflash", "magnitude", "maya",
+                    "glmflashlite", "runpod")
 
 
 def _engine_config(engine: str):
@@ -332,6 +343,8 @@ def _engine_config(engine: str):
         "strata": get_active_strata_config,
         "qwenflash": get_active_qwenflash_config,
         "magnitude": get_active_magnitude_config,
+        "maya": get_active_maya_config,
+        "glmflashlite": get_active_glmflashlite_config,
         "runpod": get_active_runpod_config,
     }.get(engine)
     return getter() if getter else None
@@ -472,7 +485,9 @@ def _model_entry_for(model_name: str):
 #: only symptom is that a model configured for one engine is quietly answered
 #: by another. Both spellings resolve; nothing has to be migrated.
 _ENGINE_KEY_ALIASES = {"llamasrv_fork": "llamampere",
-                       "lean-qwenflash": "qwenflash", "lean_qwenflash": "qwenflash"}
+                       "lean-qwenflash": "qwenflash", "lean_qwenflash": "qwenflash",
+                       "project-maya": "maya", "project_maya": "maya",
+                       "glm-flash-lite": "glmflashlite", "glm_flash_lite": "glmflashlite"}
 
 
 def normalise_engine_key(key: str) -> str:
@@ -592,6 +607,8 @@ _ENGINE_NAME_CLAIMS = {
     "strata": lambda _n: False,
     "qwenflash": lambda _n: False,
     "magnitude": lambda _n: False,
+    "maya": lambda _n: False,
+    "glmflashlite": lambda _n: False,
     "runpod": _runpod_name_claims,
 }
 

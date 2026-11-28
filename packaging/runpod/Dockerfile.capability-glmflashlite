@@ -1,0 +1,91 @@
+# CoderAI glm-flash-lite pod — glm-flash-lite (github.com/sybil-solutions/glm-flash-lite, MIT),
+# driven by coderai as a managed engine under the `glmflashlite` key: GLM-5.3-Flash on ExLlamaV3,
+# EXL3 3.05 bpw, routed experts streamed from a packed O_DIRECT store on the volume.
+#
+# Its venv (torch 2.13.0+cu130 -- the stack its numbers were measured on --, ExLlamaV3 v1.5.1 and
+# the engine's seven torch extensions) is built by packaging/engines/glmflashlite.sh -- the script
+# a host runs too -- in a stage that has the SAME interpreter path as the runtime
+# (python:3.12-slim + NVIDIA's CUDA 13.0 toolkit), so the venv is copied over intact and a pod
+# compiles nothing. Triton kernels compile on first use (their autotune picks are pinned by the
+# engine's data/triton_pin_exact.json); TRITON_CACHE_DIR on the volume keeps them across boots.
+#
+# The engine's own entrypoint (docker/entrypoint.sh) is what coderai runs: it checks the card
+# (>= 23 GB), AVX2+FMA+F16C, the store and O_DIRECT, and derives the thread layout. The store
+# must be on a filesystem that takes O_DIRECT reads (a pod's volume, not overlayfs).
+#
+# Build:   packaging/runpod/build_capability_image.sh glmflashlite
+# Args:    GLMFLASHLITE_REF  the commit (must equal GlmFlashLiteConfig.git_ref; a test pins them)
+#          EXLLAMAV3_REF     must equal GlmFlashLiteConfig.exllamav3_ref
+#          CUDA_ARCHS        80;86;89;90
+
+ARG CORE_BASE=coderai-capability-base-light:latest
+# bookworm, pinned: NVIDIA's apt repo is published for Debian 12, and Debian 13's sqv policy
+# rejects its signing key. The venv runs fine on the (newer) runtime core.
+ARG PY_BASE=python:3.12-slim-bookworm
+ARG GLMFLASHLITE_REF=6fe077da79a4d6fc842cf9f50cb703e4409924ca
+ARG EXLLAMAV3_REF=958ec933361b24eb8426ec7222e5b0062a679dcd
+ARG CUDA_ARCHS=80;86;89;90
+
+FROM ${PY_BASE} AS engine
+ARG GLMFLASHLITE_REF
+ARG EXLLAMAV3_REF
+ARG CUDA_ARCHS
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git gnupg; \
+    curl -fsSL -o /tmp/keyring.deb \
+        https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb; \
+    dpkg -i /tmp/keyring.deb; apt-get update; \
+    apt-get install -y --no-install-recommends cuda-nvcc-13-0 cuda-cudart-dev-13-0 \
+        libcublas-dev-13-0 libcusparse-dev-13-0 libcusolver-dev-13-0 libcurand-dev-13-0 cuda-nvrtc-dev-13-0 \
+        cuda-profiler-api-13-0 cuda-nvtx-13-0; \
+    rm -rf /var/lib/apt/lists/* /tmp/keyring.deb
+ENV CUDA_HOME=/usr/local/cuda-13.0 PATH=/usr/local/cuda-13.0/bin:$PATH
+COPY packaging/engines/glmflashlite.sh packaging/engines/coderai_prebuilt_ext.py /
+# Two layers: the venv (torch + ExLlamaV3, the long nvcc part) is cached on its own, so a failure
+# in the extension step does not throw it away.
+RUN GLMFLASHLITE_STAGE=venv sh /glmflashlite.sh /opt/coderai/glmflashlite "${GLMFLASHLITE_REF}" "${CUDA_ARCHS}" \
+        /usr/local/bin/python3 https://github.com/sybil-solutions/glm-flash-lite "${EXLLAMAV3_REF}" \
+    && rm -rf /root/.cache
+ENV PATH=/opt/coderai/glmflashlite/venv/bin:$PATH
+RUN GLMFLASHLITE_STAGE=ext sh /glmflashlite.sh /opt/coderai/glmflashlite "${GLMFLASHLITE_REF}" "${CUDA_ARCHS}" \
+        /usr/local/bin/python3 https://github.com/sybil-solutions/glm-flash-lite "${EXLLAMAV3_REF}" \
+    && rm -rf /opt/coderai/glmflashlite/src/.git /root/.cache
+
+FROM ${CORE_BASE}
+ARG PROFILE=glmflashlite
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
+ENV PROFILE=${PROFILE}
+ARG IMAGE_TAG=unknown
+ENV CODERAI_IMAGE_TAG=${IMAGE_TAG}
+# bash runs the engine's entrypoint; libgomp for the CPU lane.
+RUN apt-get update && apt-get install -y --no-install-recommends bash libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/coderai/app
+COPY packaging/runpod/profiles/ /tmp/profiles/
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    python -m pip install --extra-index-url ${TORCH_INDEX} -r /tmp/profiles/${PROFILE}.txt; \
+    if python -c "import torch" 2>/dev/null; then echo "ERROR: torch in the main venv" >&2; exit 1; fi; \
+    rm -rf /tmp/profiles
+COPY --from=engine /opt/coderai/glmflashlite /opt/coderai/glmflashlite
+RUN /opt/coderai/glmflashlite/venv/bin/python -c "import torch, exllamav3; print('glmflashlite venv: torch', torch.__version__)"
+ENV CODERAI_GLMFLASHLITE_DIR=/opt/coderai/glmflashlite
+COPY . /opt/coderai/app
+RUN python -c "import codai.api.app; print('coderai imports OK for profile ${PROFILE}')"
+RUN python -c "\
+import json;\
+from codai.api.engines.glmflashlite import GlmFlashLiteAdapter;\
+from codai.api import managed_engine_worker as w;\
+from codai.config import GlmFlashLiteConfig;\
+c = GlmFlashLiteConfig(); root = w.install_dir(c);\
+assert str(root) == '/opt/coderai/glmflashlite', root;\
+assert GlmFlashLiteAdapter().built(c, root), 'glmflashlite build not found';\
+b = json.load(open(root / 'CODERAI_BUILD.json'));\
+assert b['ref'] == c.git_ref, (b['ref'], c.git_ref);\
+assert b['exllamav3'] == c.exllamav3_ref, (b['exllamav3'], c.exllamav3_ref);\
+print('glmflashlite engine baked:', b)"
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || curl -fsSk https://127.0.0.1:8000/healthz || exit 1
+COPY packaging/runpod/boot.sh /opt/coderai/boot.sh
+RUN chmod +x /opt/coderai/boot.sh
+CMD ["/opt/coderai/boot.sh"]

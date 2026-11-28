@@ -1,0 +1,82 @@
+# CoderAI Maya pod — Project Maya (github.com/mw00/project-maya, MIT), compiled in, driven by
+# coderai as a managed engine under the `maya` key. First target: GLM-5.3-Flash (Maya's own GGUF
+# quants; experts tiered over VRAM, RAM and the GGUF files on the volume).
+#
+# The engine is built by packaging/engines/maya.sh -- the SAME script a host runs on first use --
+# in a CUDA devel stage: llama.cpp at the commit Maya pins, then the `maya` target for every pod
+# GPU generation in CUDA_ARCHS, MAYA_PORTABLE=ON (an AVX2 CPU baseline, as Maya's own image), and
+# a venv with the server's packages. The runtime core is python:3.12-slim, whose interpreter is not
+# the devel stage's, so the venv is made again there (pure-Python packages, no compiling). LIGHT core.
+#
+# Build:   packaging/runpod/build_capability_image.sh maya
+# Args:    MAYA_REF          the commit (must equal MayaConfig.git_ref; a test pins them)
+#          LLAMA_CPP_COMMIT  must equal MayaConfig.llama_cpp_commit
+#          CUDA_ARCHS        80;86;89;90 (A100, Ampere workstation, Ada, Hopper)
+
+ARG CORE_BASE=coderai-capability-base-light:latest
+ARG CUDA_DEVEL=nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG MAYA_REF=810e54edb20b0e547173b6cfbc40ad0c04fb59e0
+ARG LLAMA_CPP_COMMIT=3cf03257f219afbe7334045ff7c6a06ac68c627d
+ARG CUDA_ARCHS=80;86;89;90
+
+FROM ${CUDA_DEVEL} AS engine
+ARG MAYA_REF
+ARG LLAMA_CPP_COMMIT
+ARG CUDA_ARCHS
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git libgomp1 python3 python3-venv python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+COPY packaging/engines/maya.sh /maya.sh
+RUN MAYA_PORTABLE=ON sh /maya.sh /opt/coderai/maya "${MAYA_REF}" "${CUDA_ARCHS}" /usr/bin/python3 \
+        https://github.com/mw00/project-maya "${LLAMA_CPP_COMMIT}" \
+    && rm -rf /opt/coderai/maya/src/.git /opt/coderai/maya/src/build/CMakeFiles \
+              /opt/coderai/maya/src/tests /opt/coderai/maya/src/bench /opt/coderai/maya/src/ref \
+              /root/.cache
+
+FROM ${CORE_BASE}
+ARG PROFILE=maya
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
+ENV PROFILE=${PROFILE}
+ARG IMAGE_TAG=unknown
+ENV CODERAI_IMAGE_TAG=${IMAGE_TAG}
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/coderai/app
+COPY packaging/runpod/profiles/ /tmp/profiles/
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    python -m pip install --extra-index-url ${TORCH_INDEX} -r /tmp/profiles/${PROFILE}.txt; \
+    if python -c "import torch" 2>/dev/null; then echo "ERROR: torch in a light-core image" >&2; exit 1; fi; \
+    rm -rf /tmp/profiles
+COPY --from=engine /opt/coderai/maya /opt/coderai/maya
+# setup.py's PY_PACKAGES, less the two build tools.
+RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
+    rm -rf /opt/coderai/maya/venv; python3 -m venv /opt/coderai/maya/venv; \
+    /opt/coderai/maya/venv/bin/pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5"; \
+    /opt/coderai/maya/venv/bin/python -c "import numpy, jinja2, regex, yaml, jsonschema; print('maya venv OK')"
+# The CUDA runtime libraries the engine links come from the devel stage's toolkit; the driver is
+# injected at run. Anything still unresolved is a missing library in this image.
+COPY --from=engine /usr/local/cuda/lib64/libcudart.so* /usr/local/cuda/lib64/libcublas*.so* /opt/coderai/maya/lib/
+ENV LD_LIBRARY_PATH=/opt/coderai/maya/lib
+RUN set -e; miss=$(ldd /opt/coderai/maya/src/build/maya | grep 'not found' | grep -v -E 'libcuda\.so|libnvidia' || true); \
+    [ -z "$miss" ] || { echo "MISSING LIBRARIES for maya: $miss"; exit 1; }
+ENV CODERAI_MAYA_DIR=/opt/coderai/maya
+COPY . /opt/coderai/app
+RUN python -c "import codai.api.app; print('coderai imports OK for profile ${PROFILE}')"
+RUN python -c "\
+import json;\
+from codai.api.engines.maya import MayaAdapter;\
+from codai.api import managed_engine_worker as w;\
+from codai.config import MayaConfig;\
+c = MayaConfig(); root = w.install_dir(c);\
+assert str(root) == '/opt/coderai/maya', root;\
+assert MayaAdapter().built(c, root), 'maya build not found';\
+b = json.load(open(root / 'CODERAI_BUILD.json'));\
+assert b['ref'] == c.git_ref, (b['ref'], c.git_ref);\
+assert b['llama_cpp'] == c.llama_cpp_commit, (b['llama_cpp'], c.llama_cpp_commit);\
+print('maya engine baked:', b)"
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
+    CMD curl -fsS http://127.0.0.1:8000/healthz || curl -fsSk https://127.0.0.1:8000/healthz || exit 1
+COPY packaging/runpod/boot.sh /opt/coderai/boot.sh
+RUN chmod +x /opt/coderai/boot.sh
+CMD ["/opt/coderai/boot.sh"]
