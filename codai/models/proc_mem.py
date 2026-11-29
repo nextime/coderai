@@ -53,6 +53,18 @@ from __future__ import annotations
 
 import os
 
+#: Set in the environment of a process that sizes its own host RAM at start --
+#: Strata's expert tier, which leaves a fixed amount free for everything else
+#: (``STRATA_RAM_KEEP_GIB``). Such a process, and everything it starts, is left
+#: out of the fleet total: the cap is enforced by evicting the server's OWN
+#: models, and no eviction can shrink a tier another engine sized for itself.
+#: Measured: a Strata load still parented to coderai pushed the fleet to
+#: 40.2 GB against a 36.5 GB target, and the RAM watcher unloaded every idle
+#: embedder on the radeon engine for 0.3 GB recovered. The kernel's
+#: ``MemAvailable`` (host_ram.budget) still sees all of it, so nothing loads
+#: into memory the self-sized engine holds.
+RAM_SELF_SIZED_ENV = "CODERAI_RAM_SELF_SIZED"
+
 #: Fields of ``/proc/<pid>/smaps_rollup`` we care about, in kB.
 _WANTED = ("Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Rss")
 
@@ -103,8 +115,18 @@ def process_held_bytes(pid) -> int:
     return r.get("Rss", 0)
 
 
+def self_sized(pid) -> bool:
+    """Whether ``pid`` carries :data:`RAM_SELF_SIZED_ENV` (unreadable = no)."""
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as fh:
+            return (RAM_SELF_SIZED_ENV.encode() + b"=1") in fh.read().split(b"\0")
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def tree_pids(root_pid=None) -> list:
-    """The root process and all its descendants."""
+    """The root process and all its descendants, less any self-sized subtree
+    (:data:`RAM_SELF_SIZED_ENV`; its children inherit the marker)."""
     try:
         import psutil
     except Exception:
@@ -121,7 +143,7 @@ def tree_pids(root_pid=None) -> list:
         pids += [c.pid for c in proc.children(recursive=True)]
     except Exception:
         pass
-    return pids
+    return [p for p in pids if not self_sized(p)]
 
 
 def tree_held_gb(root_pid=None) -> float:

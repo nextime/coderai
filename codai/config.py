@@ -1298,6 +1298,15 @@ class StrataConfig(ManagedEngineConfig):
     kv: str = ""
     # Where Strata keeps models, packs and drafter files. Blank = <install>/Strata-data.
     data_dir: str = ""
+    # Host RAM Strata leaves free when it sizes its RAM expert tier at start
+    # (STRATA_RAM_KEEP_GIB). Strata takes everything available minus its own
+    # 4 GiB, which is exactly coderai's host-RAM floor -- so every other engine
+    # on the host is left unable to load anything afterwards. "auto" = coderai's
+    # floor + one load's staging + a margin (codai/models/host_ram.py
+    # sibling_keep_gb(), 7 GiB): about 3 GiB of experts fewer than Strata alone
+    # would take. A number = that many GiB; "engine" = Strata's own sizing,
+    # which "auto" also means on a RunPod pod (Strata is alone there).
+    ram_keep_gb: str = "auto"
 
 
 @dataclass

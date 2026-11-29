@@ -36,12 +36,36 @@ engine runs it is the operator's choice. Enable the engine in `config.json`, for
 The per-model block, which goes under the engine's key, may set the following fields:
 
 - **All three engines:** `ctx`, `parallel`, `extra_args`, `extra_env`, `ready_timeout_s`.
-- **Strata:** `drafting`, `data_dir`.
+- **Strata:** `drafting`, `data_dir`, `kv`, `ram_keep_gb`.
 - **qwenflash:** `store_path`, `ram_gb`, `chunk`, `vram_limit_gb`, `ram_limit_gb`.
 - **Magnitude:** `model_store`, `cache_root`.
 
 The source revision, the release and the CUDA archs are install-level, and a model cannot
 change them.
+
+### Strata and the other engines' RAM
+
+Strata sizes its RAM expert tier when it starts, from the RAM available at that moment,
+minus a headroom of its own (4 GiB). That headroom is the same as the floor coderai holds
+back from every model load, so a host running Strata used to leave the other engines no
+host-RAM budget at all: on a 54 GB host the radeon engine's 2 GB embedding loads were refused
+on every request for hours, while the card itself sat idle with 8.6 GB of VRAM free.
+
+`ram_keep_gb` (default `"auto"`) is what Strata leaves free (`STRATA_RAM_KEEP_GIB`):
+
+| value | Strata leaves free |
+|---|---|
+| `"auto"` | coderai's floor + one load's staging + 1 GB = 7 GiB (about 3 GiB of experts fewer than Strata alone); on a RunPod pod, where Strata runs alone, Strata's own sizing |
+| a number | that many GiB (never less than Strata's own 4) |
+| `"engine"` | Strata's own sizing |
+
+Strata's process is also left out of the fleet total the host-RAM cap enforces
+(`CODERAI_RAM_SELF_SIZED` in its environment, `codai/models/proc_mem.py`). While it loads it
+is still a child of coderai, and counting its expert arena made the RAM watcher unload the
+other engines' idle models for memory those evictions could never free. The kernel's
+`MemAvailable`, which every load is admitted against, still includes it.
+
+The amount is read when Strata starts, so a change applies at its next launch.
 
 ## Building
 

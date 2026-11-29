@@ -66,6 +66,28 @@ STAGING_GB = 2.0
 # keep breathing room even when a load is admitted right up to the line.
 DEFAULT_FLOOR_GB = 4.0
 
+# Beyond the floor and one staging allowance, room for what a sibling engine
+# holds once its model IS loaded (its own process memory, the loader's leftovers).
+SIBLING_MARGIN_GB = 1.0
+
+
+def sibling_keep_gb(floor_gb: float = DEFAULT_FLOOR_GB,
+                    staging_gb: float = STAGING_GB,
+                    margin_gb: float = SIBLING_MARGIN_GB) -> float:
+    """Host RAM an engine that sizes itself to the free memory must leave free.
+
+    Strata (and engines like it) size a RAM tier at start from what is
+    available, minus a headroom of their own. When that headroom equals the
+    floor :func:`budget` holds back, every other engine's budget becomes zero
+    for as long as the big engine runs: measured on a 54 GB host, Strata left
+    3.8 GB, the floor is 4.0, and a 2 GB embedding load was refused on every
+    request (35 a minute) for hours. Leaving the floor PLUS one load's staging
+    PLUS a margin is the least that keeps the next sibling load admissible.
+    """
+    return round(max(0.0, float(floor_gb)) + max(0.0, float(staging_gb))
+                 + max(0.0, float(margin_gb)), 2)
+
+
 # Strategies that put the weights on the HOST by design, rather than as overflow.
 # For these the host cost is the model's whole footprint, not the part that missed
 # the GPU: that is what the operator asked for.

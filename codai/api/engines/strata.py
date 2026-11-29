@@ -21,10 +21,34 @@ from pathlib import Path
 from typing import List, Optional
 
 from codai.api.engines.base import EngineAdapter, Launch, packaging_script, run
+from codai.models.proc_mem import RAM_SELF_SIZED_ENV
 
 
 def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text or "model").strip("-")[:64] or "model"
+
+
+def ram_keep_gib(cfg) -> Optional[float]:
+    """GiB Strata must leave free (``STRATA_RAM_KEEP_GIB``), None = its own sizing."""
+    raw = str(getattr(cfg, "ram_keep_gb", "auto") if cfg is not None else "auto")
+    raw = raw.strip().lower()
+    if raw in ("", "engine", "off", "none"):
+        return None
+    if raw == "auto":
+        # A RunPod pod is Strata's alone: there is no sibling to leave room for,
+        # and every GiB kept free there is a GiB of experts read from the volume.
+        if os.environ.get("RUNPOD_POD_ID"):
+            return None
+        from codai.models.host_ram import sibling_keep_gb
+        return sibling_keep_gb()
+    try:
+        v = float(raw)
+    except ValueError:
+        raise RuntimeError(f"strata: ram_keep_gb must be auto, engine or a number "
+                           f"of GiB (got {raw!r})") from None
+    if v < 0:
+        raise RuntimeError(f"strata: ram_keep_gb must be >= 0 (got {v:g})")
+    return v
 
 
 class StrataAdapter(EngineAdapter):
@@ -55,6 +79,15 @@ class StrataAdapter(EngineAdapter):
         }
         if (getattr(cfg, "drafting", "off") or "off").lower() == "off":
             env.update({"STRATA_OFFLINE": "1", "HF_HUB_OFFLINE": "1"})
+        keep = ram_keep_gib(cfg)
+        if keep is not None:
+            env["STRATA_RAM_KEEP_GIB"] = f"{keep:g}"
+        # Strata sizes its own RAM (it leaves `keep` free for the rest), so the
+        # fleet total the host-RAM cap chases must not include it: while it
+        # loads it is still a child of coderai, and counting its expert arena
+        # made every other engine evict its models to make room for memory
+        # those evictions could never free (codai/models/proc_mem.py).
+        env[RAM_SELF_SIZED_ENV] = "1"
         return env
 
     def launch(self, cfg, root: Path, *, model: str, host: str, port: int, key: str,
