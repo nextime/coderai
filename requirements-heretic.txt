@@ -1,0 +1,8 @@
+# Heretic (github.com/p-e-w/heretic, AGPL-3.0) -- the venv codai/api/heretic.py
+# builds for /v1/heretic/jobs (default ~/.coderai/heretic/venv). Never installed
+# into coderai's own environment: transformers ~5.18, optuna 5, lm-eval,
+# bitsandbytes. torch is left to pip (Heretic leaves it unpinned on purpose);
+# set heretic.torch_index for a ROCm/CPU/other-CUDA wheel.
+# codai/api/heretic.py FALLBACK_PINS mirrors this file (a test compares them).
+heretic-llm==2.1.0
+tomli-w~=1.2

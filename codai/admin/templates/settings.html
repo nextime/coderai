@@ -1754,6 +1754,109 @@
   </div>
 </div>
 
+<!-- Heretic (training-free model modification) -->
+<div class="card">
+  <div class="card-title">Heretic — model modification</div>
+  <p class="form-hint" style="margin-bottom:.6rem">Defaults for <code>POST /v1/heretic/jobs</code>: <a href="https://github.com/p-e-w/heretic" target="_blank" rel="noopener">Heretic</a> searches abliteration parameters that change a behaviour (refusals by default; slop, sycophancy, humour, length… through presets) while staying close to the original model, then serves the result as a LoRA on the base or as a merged model. It runs in its own venv, built on the first job, and works on Hugging Face checkpoints (not GGUF). Every field can be overridden per request. See <code>docs/heretic.md</code>.</p>
+  <div class="form-row">
+    <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+      <input type="checkbox" id="s-her-enabled">
+      <span style="font-size:13px;font-weight:500">Accept Heretic jobs</span>
+    </label>
+  </div>
+  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:.75rem">
+    <div class="form-row">
+      <label class="form-label">Preset</label>
+      <select id="s-her-preset" class="form-input">
+        <option value="decensor">decensor — suppress refusals</option>
+        <option value="noslop">noslop — reduce slop</option>
+        <option value="nohumor">nohumor — reduce humour</option>
+        <option value="nosyco">nosyco — reduce sycophancy</option>
+        <option value="emotions">emotions — emotional alignment</option>
+        <option value="terse">terse — shorter answers</option>
+        <option value="classifier">classifier — refusals by classifier</option>
+        <option value="piqa">piqa — refusals + PIQA accuracy</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label class="form-label">Trials</label>
+      <input type="number" id="s-her-trials" class="form-input" min="1" step="1" placeholder="100">
+      <span class="form-hint">Optuna trials per job (the first are random exploration).</span>
+    </div>
+    <div class="form-row">
+      <label class="form-label">Startup trials</label>
+      <input type="number" id="s-her-startup" class="form-input" min="0" step="1" placeholder="30">
+    </div>
+    <div class="form-row">
+      <label class="form-label">Result</label>
+      <select id="s-her-export" class="form-input">
+        <option value="adapter">LoRA adapter on the base (small)</option>
+        <option value="merge">Merged checkpoint (full copy)</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label class="form-label">Trial selection</label>
+      <select id="s-her-selection" class="form-input">
+        <option value="balanced">Balanced — nearest to the ideal point</option>
+        <option value="first">First — best on the first objective</option>
+      </select>
+      <span class="form-hint">A request can also ask for limits (<code>constrained</code>) or a given trial.</span>
+    </div>
+    <div class="form-row">
+      <label class="form-label">Loading</label>
+      <select id="s-her-quant" class="form-input">
+        <option value="none">Full precision</option>
+        <option value="bnb_4bit">4-bit (bitsandbytes) — less VRAM</option>
+      </select>
+    </div>
+  </div>
+  <div class="form-row">
+    <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+      <input type="checkbox" id="s-her-register">
+      <span style="font-size:13px;font-weight:500">Serve the result under the job's name</span>
+    </label>
+  </div>
+  <div class="form-row">
+    <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+      <input type="checkbox" id="s-her-evict">
+      <span style="font-size:13px;font-weight:500">Take the GPU for the job (unload models, reserve the card)</span>
+    </label>
+    <span class="form-hint">As local LoRA training does. Off: the job shares the card with what is loaded — then point it at a free card below.</span>
+  </div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem">
+    <div class="form-row">
+      <label class="form-label">CUDA devices <span class="muted">(empty = this engine's)</span></label>
+      <input type="text" id="s-her-devices" class="form-input" placeholder="e.g. 1">
+    </div>
+    <div class="form-row">
+      <label class="form-label">Heretic version</label>
+      <input type="text" id="s-her-version" class="form-input" placeholder="2.1.0">
+    </div>
+    <div class="form-row">
+      <label class="form-label">torch index <span class="muted">(empty = PyPI default)</span></label>
+      <input type="text" id="s-her-torch-index" class="form-input" placeholder="https://download.pytorch.org/whl/rocm6.4">
+    </div>
+    <div class="form-row">
+      <label class="form-label">Work directory <span class="muted">(empty = ~/.coderai/heretic)</span></label>
+      <input type="text" id="s-her-workdir" class="form-input">
+    </div>
+    <div class="form-row">
+      <label class="form-label">Venv <span class="muted">(empty = &lt;work dir&gt;/venv)</span></label>
+      <input type="text" id="s-her-venv" class="form-input">
+    </div>
+    <div class="form-row">
+      <label class="form-label">Merged models directory <span class="muted">(empty = &lt;work dir&gt;/models)</span></label>
+      <input type="text" id="s-her-outdir" class="form-input">
+    </div>
+  </div>
+  <div class="form-row">
+    <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
+      <input type="checkbox" id="s-her-autoinstall">
+      <span style="font-size:13px;font-weight:500">Build the venv automatically on the first job</span>
+    </label>
+  </div>
+</div>
+
 <!-- Credits & acknowledgements -->
 <div class="card">
   <div class="card-title">Credits &amp; acknowledgements</div>
@@ -1771,6 +1874,10 @@
     <div style="border-left:3px solid var(--border,#444);padding:.15rem 0 .15rem .7rem">
       <div style="font-weight:600">llama.cpp &amp; whisper.cpp <span class="muted" style="font-weight:400">— GGUF LLM inference &amp; Whisper STT</span></div>
       <div class="form-hint">The foundational C/C++ inference engines by <b>Georgi Gerganov</b> and contributors. <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">llama.cpp</a> · <a href="https://github.com/ggml-org/whisper.cpp" target="_blank" rel="noopener">whisper.cpp</a></div>
+    </div>
+    <div style="border-left:3px solid var(--border,#444);padding:.15rem 0 .15rem .7rem">
+      <div style="font-weight:600">Heretic <span class="muted" style="font-weight:400">— training-free model modification</span></div>
+      <div class="form-hint">Automatic abliteration with Optuna parameter search by <b>Philipp Emanuel Weidmann (p-e-w)</b>, AGPL-3.0, run unmodified in its own venv. <a href="https://github.com/p-e-w/heretic" target="_blank" rel="noopener">github.com/p-e-w/heretic</a></div>
     </div>
     <div style="border-left:3px solid var(--border,#444);padding:.15rem 0 .15rem .7rem">
       <div style="font-weight:600">Visual place recognition &amp; geolocation research</div>
@@ -2396,6 +2503,24 @@ async function loadSettings(){
     document.getElementById('s-compact-tail-tok').value = compact.tail_tokens ?? 0;
     document.getElementById('s-compact-retry').checked = compact.retry_on_overflow !== false;
     toggleCompactFields();
+    // Heretic
+    const her = d.heretic || {};
+    document.getElementById('s-her-enabled').checked = her.enabled !== false;
+    document.getElementById('s-her-preset').value = her.preset || 'decensor';
+    document.getElementById('s-her-trials').value = her.n_trials ?? 100;
+    document.getElementById('s-her-startup').value = her.n_startup_trials ?? 30;
+    document.getElementById('s-her-export').value = her.export || 'adapter';
+    document.getElementById('s-her-selection').value = (her.selection === 'first') ? 'first' : 'balanced';
+    document.getElementById('s-her-quant').value = her.quantization || 'none';
+    document.getElementById('s-her-register').checked = her.register !== false;
+    document.getElementById('s-her-evict').checked = her.evict !== false;
+    document.getElementById('s-her-autoinstall').checked = her.auto_install !== false;
+    document.getElementById('s-her-devices').value = her.cuda_visible_devices || '';
+    document.getElementById('s-her-version').value = her.version || '';
+    document.getElementById('s-her-torch-index').value = her.torch_index || '';
+    document.getElementById('s-her-workdir').value = her.work_dir || '';
+    document.getElementById('s-her-venv').value = her.venv_dir || '';
+    document.getElementById('s-her-outdir').value = her.output_dir || '';
     // Thermal protection
     const therm = d.thermal || {};
     document.getElementById('s-therm-gpu-enabled').checked = therm.gpu_enabled !== false;
@@ -3061,6 +3186,24 @@ async function saveSettings(silent){
       head_tokens: parseInt(document.getElementById('s-compact-head-tok').value) || 0,
       tail_tokens: parseInt(document.getElementById('s-compact-tail-tok').value) || 0,
       retry_on_overflow: document.getElementById('s-compact-retry').checked,
+    },
+    heretic:{
+      enabled: document.getElementById('s-her-enabled').checked,
+      preset: document.getElementById('s-her-preset').value,
+      n_trials: parseInt(document.getElementById('s-her-trials').value) || 100,
+      n_startup_trials: (function(v){ return isNaN(v) ? 30 : v; })(parseInt(document.getElementById('s-her-startup').value)),
+      export: document.getElementById('s-her-export').value,
+      selection: document.getElementById('s-her-selection').value,
+      quantization: document.getElementById('s-her-quant').value,
+      register: document.getElementById('s-her-register').checked,
+      evict: document.getElementById('s-her-evict').checked,
+      auto_install: document.getElementById('s-her-autoinstall').checked,
+      cuda_visible_devices: document.getElementById('s-her-devices').value.trim(),
+      version: document.getElementById('s-her-version').value.trim(),
+      torch_index: document.getElementById('s-her-torch-index').value.trim(),
+      work_dir: document.getElementById('s-her-workdir').value.trim(),
+      venv_dir: document.getElementById('s-her-venv').value.trim(),
+      output_dir: document.getElementById('s-her-outdir').value.trim(),
     },
     broker:{
       enabled: document.getElementById('s-broker-enabled').checked,

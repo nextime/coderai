@@ -264,6 +264,32 @@ def require_auth(request: Request) -> str:
     return username
 
 
+def _save_heretic_block(c, h: dict) -> None:
+    """Apply the Settings page's Heretic card. Unknown values are ignored, never
+    guessed: each enumerated field is checked against what the job accepts."""
+    from codai.api import heretic as _her
+    hc = c.heretic
+    for k in ("enabled", "auto_install", "register", "evict"):
+        if k in h:
+            setattr(hc, k, bool(h[k]))
+    for k in ("version", "venv_dir", "work_dir", "torch_index", "output_dir",
+              "cuda_visible_devices"):
+        if k in h:
+            setattr(hc, k, str(h.get(k) or "").strip())
+    for k, allowed in (("preset", tuple(_her.PRESETS)), ("quantization", _her.QUANTIZATIONS),
+                       ("export", _her.EXPORTS),
+                       ("selection", ("balanced", "first"))):
+        v = str(h.get(k) or "").strip().lower()
+        if v in allowed:
+            setattr(hc, k, v)
+    for k, lo, hi in (("n_trials", 1, 100000), ("n_startup_trials", 0, 100000)):
+        if k in h:
+            try:
+                setattr(hc, k, max(lo, min(hi, int(h[k]))))
+            except (TypeError, ValueError):
+                pass
+
+
 def require_admin(request: Request) -> str:
     """Dependency that requires admin role."""
     username = require_auth(request)
@@ -3988,6 +4014,10 @@ def _do_task_cancel(task_id: str) -> bool:
         return True
     if cancel_job(task_id):
         return True
+    if task_id.startswith("heretic-"):
+        from codai.api import heretic as _her
+        if _her.cancel(task_id):
+            return True
     return task_registry.cancel(task_id)
 
 
@@ -4547,6 +4577,7 @@ def build_settings_dict(c, gpu_cards):
             "target_pct": c.compaction.target_pct,
             "retry_on_overflow": c.compaction.retry_on_overflow,
         },
+        "heretic": __import__("dataclasses").asdict(c.heretic),
         "broker": {
             "enabled": c.broker.enabled,
             "base_url": c.broker.base_url,
@@ -5563,6 +5594,9 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
                     pass
         if "retry_on_overflow" in cp:
             c.compaction.retry_on_overflow = bool(cp["retry_on_overflow"])
+
+    if "heretic" in data:
+        _save_heretic_block(c, data["heretic"] or {})
 
     if "broker" in data:
         bro = data["broker"]

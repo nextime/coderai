@@ -356,6 +356,23 @@ Train a LoRA on your own GPU from the API or the web UI (`/v1/loras/train`):
 - Scheduled centrally (one training at a time) and holds the GPU reservation, so a
   concurrent model load can't OOM the trainer
 
+### Model Modification (Heretic)
+
+Change how a text model behaves without training it (`/v1/heretic/jobs`), with
+[Heretic](https://github.com/p-e-w/heretic): an Optuna search over abliteration parameters that
+co-minimises a behaviour score and the KL divergence from the original model.
+
+- **Presets** — refusal suppression (default), less slop, less sycophancy, less humour,
+  emotional alignment, shorter answers; or a full Heretic configuration per request
+- **Unattended** — the trial is chosen by a policy (balanced, first, limits such as "at most 5
+  refusals, then the lowest KL", or a given trial); the whole Pareto front is kept on the job
+- **Served when done** — as a LoRA adapter on the base (a few MB) or as a merged checkpoint,
+  under the job's name
+- **Resumable** — the Optuna checkpoint survives a cancel or a restart; any other trial of
+  the front can be exported later without re-optimising
+- Its own venv (built on the first job), the GPU taken like local LoRA training, every
+  default on the Settings page — see [docs/heretic.md](docs/heretic.md)
+
 ### Character Profiles
 Named collections of reference images used to condition character appearance via IP-Adapter across any image or video generation. Up to 6 profiles can be selected per generation.
 

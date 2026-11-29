@@ -292,6 +292,7 @@ from codai.api.voice_convert import router as voice_convert_router
 from codai.api.faceswap import router as faceswap_router
 from codai.api.characters import router as characters_router
 from codai.api.loras import router as loras_router
+from codai.api.heretic import router as heretic_router
 from codai.api.spatial import router as spatial_router
 from codai.api.environments import router as environments_router
 from codai.api.ocr import router as ocr_router
@@ -890,6 +891,7 @@ app.include_router(voice_convert_router, tags=["Audio"])
 app.include_router(faceswap_router, tags=["Images"])
 app.include_router(characters_router, tags=["Characters"])
 app.include_router(loras_router, tags=["LoRAs"])
+app.include_router(heretic_router, tags=["Heretic"])
 app.include_router(environments_router, tags=["Environments"])
 app.include_router(spatial_router, tags=["Spatial / 3D"])
 app.include_router(ocr_router, tags=["OCR"])

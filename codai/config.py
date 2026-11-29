@@ -534,6 +534,45 @@ class ChunkingConfig:
 
 
 @dataclass
+class HereticConfig:
+    """Heretic (github.com/p-e-w/heretic, AGPL-3.0) -- training-free model
+    modification as a coderai job (``POST /v1/heretic/jobs``).
+
+    Heretic searches abliteration (directional ablation) parameters with Optuna,
+    co-minimising a behaviour score (refusals by default) and the KL divergence
+    from the original model, and exports the chosen trial as a LoRA adapter or a
+    merged checkpoint. It runs UNMODIFIED in its own venv (``heretic-llm``
+    pinned below), driven by ``tools/heretic_driver.py``, so its dependency set
+    (transformers ~5.18, optuna 5, lm-eval, bitsandbytes) never meets the
+    server's. It works on full Hugging Face checkpoints (or 4-bit via
+    bitsandbytes), not on GGUF/EXL3 files.
+
+    The job takes the card the way local LoRA training does: idle models are
+    unloaded and the GPU is reserved for its duration, unless ``evict`` is off
+    (then it shares the card with whatever is loaded -- point
+    ``cuda_visible_devices`` at a free card).
+    """
+    enabled: bool = True
+    version: str = "2.1.0"               # heretic-llm release the presets are fetched for
+    venv_dir: str = ""                   # "" = <work_dir>/venv (or CODERAI_HERETIC_VENV)
+    work_dir: str = ""                   # "" = ~/.coderai/heretic (runs, checkpoints, presets)
+    torch_index: str = ""                # extra pip index for torch ("" = PyPI's default wheel)
+    auto_install: bool = True            # build the venv on the first job
+    output_dir: str = ""                 # merged checkpoints; "" = <work_dir>/models
+    # Run defaults, each overridable per request.
+    preset: str = "decensor"             # decensor|noslop|nohumor|nosyco|emotions|terse|classifier|piqa
+    n_trials: int = 100
+    n_startup_trials: int = 30
+    quantization: str = "none"           # none|bnb_4bit
+    export: str = "adapter"              # adapter|merge
+    selection: str = "balanced"          # balanced|first|constrained (see docs/heretic.md)
+    register: bool = True                # serve the result under the job's name
+    # GPU
+    evict: bool = True                   # unload models + reserve the card for the job
+    cuda_visible_devices: str = ""       # "" = this engine's devices
+
+
+@dataclass
 class CompactionConfig:
     """Global defaults for auto-compaction of an over-long chat history.
 
@@ -2321,6 +2360,7 @@ class Config:
     ocr: OcrConfig = field(default_factory=OcrConfig)
     compaction: CompactionConfig = field(default_factory=CompactionConfig)
     chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
+    heretic: HereticConfig = field(default_factory=HereticConfig)
     broker: BrokerConfig = field(default_factory=BrokerConfig)
     system_prompt: Optional[str] = None
     tools_closer_prompt: bool = False
@@ -2573,6 +2613,7 @@ class ConfigManager:
                 ocr=_dc(OcrConfig, config_data.get("ocr", {})),
                 compaction=_dc(CompactionConfig, config_data.get("compaction", {})),
                 chunking=_dc(ChunkingConfig, config_data.get("chunking", {})),
+                heretic=_dc(HereticConfig, config_data.get("heretic", {})),
                 broker=_dc(BrokerConfig, config_data.get("broker", {})),
                 system_prompt=config_data.get("system_prompt"),
                 tools_closer_prompt=config_data.get("tools_closer_prompt", False),
@@ -3075,6 +3116,7 @@ class ConfigManager:
                 "max_chars": self.config.chunking.max_chars,
                 "templates": self.config.chunking.templates,
             },
+            "heretic": __import__("dataclasses").asdict(self.config.heretic),
             "compaction": {
                 "enabled": self.config.compaction.enabled,
                 "pct": self.config.compaction.pct,
