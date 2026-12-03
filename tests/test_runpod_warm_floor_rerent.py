@@ -78,7 +78,7 @@ def _install(monkeypatch, pool, ledger=None, unregistered=None):
     # alone and fail in a full run.
     from codai.api import runpod_ledger as _real
 
-    def _record(key, cost, meta):
+    def _record(key, cost, meta, **kw):
         if ledger is not None:
             ledger.append((key, round(cost, 4), meta.get("pod_id")))
 

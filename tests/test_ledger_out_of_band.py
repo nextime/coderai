@@ -36,7 +36,7 @@ def _registry(monkeypatch, tmp_path, entries):
 def _spend_sink(monkeypatch):
     seen = []
     monkeypatch.setattr(ledger, "record_spend",
-                        lambda key, usd, meta=None: seen.append((key, usd, meta)))
+                        lambda key, usd, meta=None, **kw: seen.append((key, usd, meta)))
     return seen
 
 

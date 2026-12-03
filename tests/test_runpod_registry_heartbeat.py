@@ -158,7 +158,7 @@ def test_the_reaper_attributes_and_forgets_what_it_kills(monkeypatch, tmp_path):
 
     import codai.api.runpod_ledger as ledger
     monkeypatch.setattr(ledger, "record_spend",
-                        lambda key, cost, meta: spend.append((key, cost, meta)))
+                        lambda key, cost, meta, **kw: spend.append((key, cost, meta)))
 
     class _Acct:
         enabled = True

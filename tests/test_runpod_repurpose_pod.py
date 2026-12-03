@@ -265,7 +265,7 @@ def test_park_bills_the_hours_to_the_pool_that_rented_them(monkeypatch):
     spends = []
     import codai.api.runpod_ledger as ledger
     monkeypatch.setattr(ledger, "record_spend",
-                        lambda key, amt, meta: spends.append((key, amt, meta)))
+                        lambda key, amt, meta, **kw: spends.append((key, amt, meta)))
     out = rw.park_pod("pod1", reason="moving")
     assert spends and spends[0][0] == "digesta-qwen38"
     assert spends[0][1] == pytest.approx(0.59, rel=0.05)    # one hour at 0.59

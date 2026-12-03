@@ -3463,11 +3463,31 @@ class RunpodPodPool:
         self._sched_closed_logged = False
 
     # -- cost ------------------------------------------------------------- #
-    def live_cost_usd(self) -> float:
-        """Cost accrued by pods still running (not yet in the ledger)."""
+    def live_cost_usd(self, since: float = 0.0) -> float:
+        """Cost accrued by pods still running (not yet in the ledger).
+
+        ``since`` clips each pod's term to start no earlier than that instant,
+        for a caller that needs the cost inside a WINDOW rather than a pod's
+        whole life. Enforcement needs exactly that and used not to ask: the
+        ledger side of the comparison is a trailing window, and adding an
+        unclipped lifetime to it produced a figure that was not spend over any
+        period at all.
+
+        Measured on the Digesta orchestrator 2026-12-03: 22 pods, the oldest up
+        8.1 days, reported $2036.54 as the day's spend against a true rate of
+        $13.83/hr -- $332 for a full 24 h, so over SIX times. The $2000/day cap
+        refused three real model loads on
+        the strength of it, and no restart cleared it -- an adopted pod's
+        ``started_at`` is deliberately backdated to its creation, so the
+        lifetime survives every restart.
+
+        ``since=0`` keeps the whole-life figure, which is what the per-pod rows
+        and "uncommitted" totals want: that one IS a lifetime question.
+        """
         now = time.time()
         with self._cv:
-            return sum((now - p.started_at) / 3600.0 * p.hourly_usd for p in self.pods)
+            return sum((now - max(p.started_at, since)) / 3600.0 * p.hourly_usd
+                       for p in self.pods if now > max(p.started_at, since))
 
     def hourly_rate(self) -> float:
         with self._cv:
@@ -3483,17 +3503,34 @@ class RunpodPodPool:
             return f"global ${gmax}/hr rate cap"
         # Per-model cumulative spend cap (rolling period).
         from codai.api import runpod_ledger
+        # BOTH HALVES OVER THE SAME WINDOW. `spend_in_period` sums a trailing
+        # window; the live term must start no earlier than that window does, or
+        # the sum is a window plus a set of lifetimes, which is not spend over
+        # any period. See `live_cost_usd` for what that cost in production.
+        #
+        # RESOLVED, not taken as written: the period comes from config as free
+        # text, and a name this ledger cannot measure must fall back to the
+        # shortest sensible window, never to no window. Unresolved, both halves
+        # of the sum were 0 and a $1 cap passed everything -- fail-open on the
+        # only mechanism that bounds spending. (Found in review, before this
+        # ever ran.)
+        _now = time.time()
         m_lim = float(self.mcfg.cost_limit_usd or 0)
-        m_period = self.mcfg.cost_period or "unlimited"
+        m_period = runpod_ledger.resolve_period(self.mcfg.cost_period)
         if m_lim > 0 and m_period != "unlimited":
-            spent = runpod_ledger.spend_in_period(self.model_key, m_period) + self.live_cost_usd()
+            _m_from = _now - runpod_ledger.period_seconds(m_period)
+            spent = (runpod_ledger.spend_in_period(self.model_key, m_period)
+                     + self.live_cost_usd(since=_m_from))
             if spent >= m_lim:
                 return f"model spend ${spent:.2f} ≥ ${m_lim} / {m_period}"
         # Global cumulative spend cap.
         g_lim = float(getattr(acct, "global_cost_limit_usd", 0) or 0)
-        g_period = getattr(acct, "global_cost_period", "unlimited") or "unlimited"
+        g_period = runpod_ledger.resolve_period(
+            getattr(acct, "global_cost_period", "unlimited"))
         if g_lim > 0 and g_period != "unlimited":
-            g_spent = runpod_ledger.global_spend_in_period(g_period) + _all_pools_live_cost()
+            _g_from = _now - runpod_ledger.period_seconds(g_period)
+            g_spent = (runpod_ledger.global_spend_in_period(g_period)
+                       + _all_pools_live_cost(since=_g_from))
             if g_spent >= g_lim:
                 return f"global spend ${g_spent:.2f} ≥ ${g_lim} / {g_period}"
         return ""
@@ -4111,6 +4148,20 @@ class RunpodPodPool:
         _wk = self.pod_key(self._pod_by_id(pod_id))
         if _wk:
             headers["Authorization"] = f"Bearer {_wk}"
+        # SAY THAT THIS IS STARTING. The completion line below reports how long
+        # it took, but it is printed minutes later and nothing is printed
+        # meanwhile -- so a pod loading a large model and a pod that has hung
+        # are IDENTICAL in the log for the whole of the load. Observed
+        # 2026-12-03 on pool:qwen-38-next-chat: `serving after 0s more` at
+        # 21:04:39 (the pod's HTTP answers /v1/models before the weights are
+        # resident), then silence until `weights resident after 451s` at
+        # 21:12:11 -- and in between a client asked whether its request had
+        # been lost, and the answer needed an operator reading a log on the
+        # host. One line removes that question.
+        print(f"[runpod] pod {pod_id}: loading the model (warm-up inference, "
+              f"1 token against {name!r}) — up to {budget}s allowed, and a "
+              f"large model on a cold pod really can take minutes; the pod is "
+              f"NOT ready until the next line about it", flush=True)
         try:
             reply = pod_http.post(url.rstrip("/") + path,
                                   json=payload, headers=headers, timeout=budget)
@@ -5805,7 +5856,8 @@ class RunpodPodPool:
         try:
             runpod_ledger.record_spend(
                 self.model_key, cost,
-                {"pod_id": pod.pod_id, "gpu": pod.gpu, "is_spot": pod.is_spot})
+                {"pod_id": pod.pod_id, "gpu": pod.gpu, "is_spot": pod.is_spot},
+                started_at=pod.started_at)
         except Exception as exc:
             print(f"[runpod] ledger for gone pod {pod.pod_id}: {exc}", flush=True)
         print(f"[runpod] pod {pod.pod_id} for {self.model_key!r} is gone from "
@@ -5851,7 +5903,8 @@ class RunpodPodPool:
             print(f"[runpod] terminate {pod.pod_id} failed: {exc}", flush=True)
         unregister_pod(pod.pod_id)
         runpod_ledger.record_spend(self.model_key, cost,
-                                   {"pod_id": pod.pod_id, "gpu": pod.gpu, "is_spot": pod.is_spot})
+                                   {"pod_id": pod.pod_id, "gpu": pod.gpu, "is_spot": pod.is_spot},
+                                   started_at=pod.started_at)
         print(f"[runpod] pod {pod.pod_id} for {self.model_key!r} terminated ({reason}); "
               f"billed ~${cost:.3f}", flush=True)
 
@@ -7168,9 +7221,9 @@ def _all_pools_hourly_rate() -> float:
         return sum(p.hourly_rate() for p in _pools.values())
 
 
-def _all_pools_live_cost() -> float:
+def _all_pools_live_cost(since: float = 0.0) -> float:
     with _pools_lock:
-        return sum(p.live_cost_usd() for p in _pools.values())
+        return sum(p.live_cost_usd(since=since) for p in _pools.values())
 
 
 def fleet_summary(pods: list = None) -> dict:
@@ -7485,6 +7538,10 @@ def release_pod(pod_id: str, reason: str = "released by client") -> dict:
     out = {"pod_id": pid, "found_in_pool": None, "inflight": 0,
            "terminated": False}
     cost, gpu, spot = 0.0, "", False
+    # When the pod STARTED, for the ledger: a pod's charge is an interval, and
+    # an entry stamped only with the end puts a week of cost inside a one-day
+    # window. 0 = unknown, which the ledger reads as the old point charge.
+    born = 0.0
     # Drop it from its pool FIRST, so nothing routes a new request onto a pod
     # that is about to go away.
     with _pools_lock:
@@ -7498,6 +7555,7 @@ def release_pod(pod_id: str, reason: str = "released by client") -> dict:
             out["inflight"] = int(victim.inflight)
             # Attributed before it is dropped, or the money lands nowhere --
             # which is exactly how an untracked pod becomes an unexplained bill.
+            born = float(victim.started_at or 0.0)
             cost = ((time.time() - victim.started_at) / 3600.0
                     * float(victim.hourly_usd or 0.0))
             gpu, spot = str(victim.gpu or ""), bool(victim.is_spot)
@@ -7551,7 +7609,8 @@ def release_pod(pod_id: str, reason: str = "released by client") -> dict:
             from codai.api import runpod_ledger
             runpod_ledger.record_spend(out["found_in_pool"], cost,
                                        {"pod_id": pid, "gpu": gpu,
-                                        "is_spot": spot, "reason": reason})
+                                        "is_spot": spot, "reason": reason},
+                                       started_at=born)
             out["billed_usd"] = round(cost, 4)
         except Exception:
             pass
@@ -7607,6 +7666,10 @@ def park_pod(pod_id: str, reason: str = "parked", force: bool = False) -> dict:
     out = {"pod_id": pid, "was_pool": None, "gpu": "", "hourly_usd": 0.0,
            "inflight": 0, "parked": False, "billed_usd": 0.0}
     cost, gpu, spot, port, image = 0.0, "", False, 0, ""
+    # When the pod STARTED, for the ledger: its charge is an interval, and an
+    # entry stamped only with the end puts a week of cost inside a one-day
+    # window. 0 = unknown, which the ledger reads as the old point charge.
+    born = 0.0
     with _pools_lock:
         pools = list(_pools.items())
     for key, pool in pools:
@@ -7625,6 +7688,7 @@ def park_pod(pod_id: str, reason: str = "parked", force: bool = False) -> dict:
             # Attributed BEFORE the handle goes, exactly as release_pod does it:
             # the hours are the old pool's whatever happens next, and a cost
             # recorded nowhere is the one that shows up on the invoice.
+            born = float(victim.started_at or 0.0)
             cost = ((time.time() - victim.started_at) / 3600.0
                     * float(victim.hourly_usd or 0.0))
             gpu, spot = str(victim.gpu or ""), bool(victim.is_spot)
@@ -7680,7 +7744,8 @@ def park_pod(pod_id: str, reason: str = "parked", force: bool = False) -> dict:
             runpod_ledger.record_spend(out["was_pool"], cost,
                                        {"pod_id": pid, "gpu": gpu,
                                         "is_spot": spot,
-                                        "reason": f"parked: {reason}"})
+                                        "reason": f"parked: {reason}"},
+                                       started_at=born)
             out["billed_usd"] = round(cost, 4)
         except Exception:
             pass
@@ -9354,7 +9419,8 @@ def close_bill_from_registry(pod_id: str, reason: str) -> float:
         runpod_ledger.record_spend(
             str(info.get("pool") or "(orphan)"), cost,
             {"pod_id": str(pod_id), "gpu": str(info.get("gpu") or "(orphan)"),
-             "reaped": True, "reason": reason})
+             "reaped": True, "reason": reason},
+            started_at=began)
     except Exception as exc:
         print(f"[runpod] could not write {pod_id}'s spend to the ledger: {exc}",
               flush=True)

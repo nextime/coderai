@@ -920,9 +920,14 @@ class TrainerFleet:
         cost = pod.cost_so_far()
         try:
             from codai.api import runpod_ledger
+            # An interval charge: a training shard can run for days, and an
+            # entry stamped only with the end puts all of it inside whatever
+            # window the caps are enforced over.
             runpod_ledger.record_spend(self.ledger_key, cost,
                                        {"job": self.job_id, "shard": shard,
-                                        "pod_id": pod.pod_id, "reason": reason})
+                                        "pod_id": pod.pod_id, "reason": reason},
+                                       started_at=float(
+                                           getattr(pod, "started_at", 0.0) or 0.0))
         except Exception:
             pass
         # AFTER the terminate succeeded, and only then: a failed terminate
