@@ -392,6 +392,11 @@ fi
 # ---------------------------------------------------------------------------
 if [[ "$UPGRADE" -eq 1 ]]; then
   UP_NAME="${NAME}-upgrade-$$"
+  # The image declares VOLUME /config /models /cache. The upgrader uses none of
+  # them, yet each run created three anonymous volumes, and `rm -f` without -v
+  # left them behind: on podman every volume holds a lock, so an hourly upgrade
+  # check leaked 72 locks a day until `podman run` failed host-wide. -v on every
+  # removal below drops them (docker and podman both accept it).
   up_args=(run --name "$UP_NAME" --entrypoint /usr/local/bin/coderai-upgrade
            -e "CODERAI_UPGRADE_REF=$UPGRADE_REF"
            -e "CODERAI_UPGRADE_FORCE=$UPGRADE_FORCE"
@@ -412,7 +417,7 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   echo "  pip:     $([[ "$UPGRADE_SKIP_PIP" == "1" ]] && echo 'skipped (--no-pip)' || echo 'sync deps if changed')"
 
   # Make sure a stale upgrade container from an aborted run doesn't block us.
-  "$ENGINE" rm -f "$UP_NAME" >/dev/null 2>&1 || true
+  "$ENGINE" rm -f -v "$UP_NAME" >/dev/null 2>&1 || true
 
   set +e
   "$ENGINE" "${up_args[@]}"
@@ -448,17 +453,17 @@ if [[ "$UPGRADE" -eq 1 ]]; then
       echo "   Restart the server to pick it up (e.g. stop the container and re-run coderai-docker)."
     else
       echo "Error: commit failed; image left unchanged." >&2
-      "$ENGINE" rm -f "$UP_NAME" >/dev/null 2>&1 || true
+      "$ENGINE" rm -f -v "$UP_NAME" >/dev/null 2>&1 || true
       exit 1
     fi
   elif [[ "$rc" -eq 10 ]]; then
     echo "== no upgrade applied (already up to date); image unchanged. =="
   else
     echo "Error: upgrade failed (exit $rc); image left unchanged." >&2
-    "$ENGINE" rm -f "$UP_NAME" >/dev/null 2>&1 || true
+    "$ENGINE" rm -f -v "$UP_NAME" >/dev/null 2>&1 || true
     exit "$rc"
   fi
-  "$ENGINE" rm -f "$UP_NAME" >/dev/null 2>&1 || true
+  "$ENGINE" rm -f -v "$UP_NAME" >/dev/null 2>&1 || true
   exit 0
 fi
 

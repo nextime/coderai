@@ -99,6 +99,23 @@ def test_a_booking_is_due_once_its_time_has_passed(tmp_path):
     assert "DUE" in r.stdout
 
 
+def test_a_due_booking_fires_once_not_on_every_tick(tmp_path):
+    """Prod 2026-12-08: a booking due 05/12 met a run with nothing new to
+    install, stayed on disk, and every hourly tick after it logged FORCED
+    UPGRADE -- the next real release would have restarted with work in flight."""
+    (tmp_path / "force-upgrade-at").write_text(str(int(time.time()) - 5))
+    r = _harness(tmp_path, 'force_due && echo DUE1 || echo NOT1; '
+                           'force_due && echo DUE2 || echo NOT2')
+    assert "DUE1" in r.stdout and "NOT2" in r.stdout, r.stdout
+    assert not (tmp_path / "force-upgrade-at").exists()
+
+
+def test_a_booking_not_yet_due_is_kept(tmp_path):
+    (tmp_path / "force-upgrade-at").write_text(str(int(time.time()) + 3600))
+    _harness(tmp_path, 'force_due || true')
+    assert (tmp_path / "force-upgrade-at").exists()
+
+
 def test_no_booking_is_never_due(tmp_path):
     r = _harness(tmp_path, 'force_due && echo DUE || echo NOT_DUE')
     assert "NOT_DUE" in r.stdout

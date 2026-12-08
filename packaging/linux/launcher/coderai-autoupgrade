@@ -361,6 +361,11 @@ force_due(){
     case "$at" in ''|*[!0-9]*) rm -f "$FORCE_AT"; return 1 ;; esac
     now="$(date +%s)"
     [ "$now" -ge "$at" ] || return 1
+    # Consumed here. Left on disk, a booking that came due on a run with nothing
+    # new to install stayed due for ever: every later tick logged FORCED UPGRADE,
+    # and the next real upgrade -- days later, for a release the booking was
+    # never made for -- restarted the service with work in flight.
+    rm -f "$FORCE_AT"
     return 0
 }
 
