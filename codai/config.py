@@ -1306,7 +1306,25 @@ class StrataConfig(ManagedEngineConfig):
     # sibling_keep_gb(), 7 GiB): about 3 GiB of experts fewer than Strata alone
     # would take. A number = that many GiB; "engine" = Strata's own sizing,
     # which "auto" also means on a RunPod pod (Strata is alone there).
+    #
+    # It is what stays free WHILE Strata runs, not only at the moment it sizes
+    # its experts: Strata takes its headroom off the free RAM once, for the
+    # page-locked expert copy, and allocates its own buffers and parked
+    # conversations afterwards, out of that same headroom. So the engine is told
+    # ram_keep_gb + ram_self_gb, and parking stops at ram_keep_gb free.
     ram_keep_gb: str = "auto"
+    # Strata's own RAM beside the expert copy (prompt buffers, staging, shared
+    # segments). Measured on zeiss (Qwen3.8-Flash-Next IQ3_S, 512k, q4_0, MTP),
+    # 2026-12-07: 3.3-3.9 GiB anonymous above the pinned copy + 1.25 GiB shared.
+    ram_self_gb: float = 5.0
+    # Prompt-time expert reads straight from the drive (STRATA_PROMPT_DIRECT=1)
+    # instead of through the OS file cache. Strata's reserve sizes only its RAM
+    # copy; the file cache its prompt reads fill is not bounded by it, and on a
+    # long prompt those mapped pages outran reclaim and the OOM killer took the
+    # engine (zeiss, 2026-12-06..08, ~370K-token prompts). Decode keeps the cache.
+    # "auto": on wherever a reserve applies (a shared host), off where Strata
+    # sizes alone (a RunPod pod, ram_keep_gb "engine"); "on" / "off" force it.
+    prompt_direct: str = "auto"
 
 
 @dataclass

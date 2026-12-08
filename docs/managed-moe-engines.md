@@ -65,6 +65,20 @@ is still a child of coderai, and counting its expert arena made the RAM watcher 
 other engines' idle models for memory those evictions could never free. The kernel's
 `MemAvailable`, which every load is admitted against, still includes it.
 
+`ram_keep_gb` is what stays free **while Strata runs**. Strata takes its headroom off the free
+RAM once, to size the page-locked expert copy, and then allocates its own buffers and
+parked conversations out of that same headroom. Told only the reserve, Strata left it free
+for a moment and about 5 GiB less once it served. On a 54 GB host the kernel's OOM
+killer then took it mid-answer. So coderai passes two things:
+
+- **The engine headroom:** `ram_keep_gb` + `ram_self_gb`, where `ram_self_gb` (default 5) is Strata's own RAM beside the experts, measured on Qwen3.8-Flash-Next IQ3_S at 512k.
+- **The parking floor:** `--conversation-cache-min-free-mib` and `--session-min-free-mib` set to the reserve, so parking stops when only the reserve is left. The defaults are 2.5 and 4 GiB.
+
+Two things the reserve cannot reach are handled on their own:
+
+- **Prompt reads skip the file cache.** The experts outside the RAM copy are read from the model files. Through the OS file cache, a long prompt's reads fill RAM with mapped pages that no reserve bounds, faster than the kernel reclaims them. `prompt_direct` (default `"auto"`: on wherever a reserve applies) sets `STRATA_PROMPT_DIRECT=1`, so the prompt path reads them unbuffered; decode keeps the cache. `"on"` / `"off"` force it.
+- **A relaunch after a death is no bigger.** Strata sizes its copy from the RAM free at launch, and right after the OOM killer took it, that is the RAM the dead run held. coderai marks each launch and clears the mark when it stops the engine itself. A launch that finds the mark still set raises the headroom until the copy is no bigger than the dead run's (read from its engine log). It never lowers the reserve, and the next launch after a clean stop sizes as usual.
+
 The amount is read when Strata starts, so a change applies at its next launch.
 
 ## Building

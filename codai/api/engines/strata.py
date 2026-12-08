@@ -17,6 +17,7 @@ serves must be the files coderai was given.
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -51,6 +52,135 @@ def ram_keep_gib(cfg) -> Optional[float]:
     return v
 
 
+def ram_self_gib(cfg) -> float:
+    """Strata's own RAM beside its expert copy (``ram_self_gb``), never below 0."""
+    try:
+        return max(0.0, float(getattr(cfg, "ram_self_gb", 5.0) or 0.0))
+    except (TypeError, ValueError):
+        raise RuntimeError("strata: ram_self_gb must be a number of GiB") from None
+
+
+def engine_keep_gib(cfg) -> Optional[float]:
+    """What the engine is told to keep free when it sizes its experts.
+
+    Strata takes its headroom off the free RAM ONCE, for the page-locked expert
+    copy, and allocates everything else -- prompt buffers, staging, shared
+    segments -- afterwards, out of that same headroom. Told only ``ram_keep_gb``,
+    it left that much free for a moment and ~5 GiB less once it served: on zeiss
+    (2026-12-07) the 8 GiB reserve was down to ~3 when the kernel's OOM killer
+    took it, three times in five minutes. So it is told the reserve PLUS its own
+    working set, and the reserve is what stays free while it runs.
+    """
+    keep = ram_keep_gib(cfg)
+    if keep is None:
+        return None
+    return round(keep + ram_self_gib(cfg), 2)
+
+
+def _park_floor_args(cfg) -> List[str]:
+    """Parked conversations stop at the reserve, not at Strata's own 2.5 GiB floor.
+
+    The conversation cache is sized from the free RAM after the model loaded
+    and refuses a park only below ``--conversation-cache-min-free-mib`` (2560 by
+    default), so parking could take the reserve down to 2.5 GiB.
+    """
+    keep = ram_keep_gib(cfg)
+    if not keep:
+        return []
+    mib = int(keep * 1024)
+    out = []
+    if mib > 2560:
+        out += ["--set", f"conversation-cache-min-free-mib={mib}"]
+    if mib > 4096:
+        out += ["--set", f"session-min-free-mib={mib}"]
+    return out
+
+
+def prompt_direct(cfg) -> bool:
+    """Whether Strata's prompt path reads its file-tier experts unbuffered.
+
+    Strata's reserve (``STRATA_RAM_KEEP_GIB``) sizes only its page-locked expert
+    copy. The experts outside it are read through the OS file cache, which no
+    reserve bounds: on a long prompt those mapped pages filled the host faster
+    than the kernel could reclaim them, and the OOM killer took the engine at
+    the start of every prompt (zeiss, ~370K tokens). ``STRATA_PROMPT_DIRECT=1``
+    makes the prompt path's reads O_DIRECT; decode keeps the cache.
+    """
+    raw = str(getattr(cfg, "prompt_direct", "auto") if cfg is not None else "auto").strip().lower()
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw != "auto":
+        raise RuntimeError(f"strata: prompt_direct must be auto, on or off (got {raw!r})")
+    return ram_keep_gib(cfg) is not None
+
+
+#: coderai's own record of the last launch under a state directory: whether
+#: coderai stopped it. A run that ended without coderai stopping it died.
+RUN_MARK = "coderai-run.json"
+_RESIDENT = re.compile(r"complement ready: resident ([0-9.]+) GiB")
+
+
+def _engine_log(state: Path) -> Optional[Path]:
+    logs = sorted((state / "state" / "strata" / "launch").glob("*.engine.log"),
+                  key=lambda p: p.stat().st_mtime)
+    return logs[-1] if logs else None
+
+
+def last_resident_gib(state: Path) -> Optional[float]:
+    """The RAM expert copy the newest run pinned, from its engine log."""
+    log = _engine_log(state)
+    if log is None:
+        return None
+    try:
+        with open(log, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - (4 << 20)))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    start = text.rfind("engine started:")
+    found = _RESIDENT.findall(text[start:] if start >= 0 else text)
+    return float(found[-1]) if found else None
+
+
+def previous_run_died(state: Path) -> bool:
+    try:
+        mark = json.loads((state / RUN_MARK).read_text())
+    except (OSError, ValueError):
+        return False
+    return not mark.get("stopped", False)
+
+
+def _mem_available_gib() -> Optional[float]:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except OSError:
+        pass
+    return None
+
+
+def relaunch_keep_gib(cfg, state: Path, keep: Optional[float]) -> Optional[float]:
+    """The headroom for a relaunch after the previous run died.
+
+    Strata sizes its copy from the RAM free at launch. Right after the kernel
+    killed it, that RAM is the very RAM the dead run held, so every relaunch
+    pinned more than the run that was just killed (zeiss: 21.0 -> 25.2 GiB)
+    and died sooner. After a death the headroom is raised until the copy is
+    no bigger than the dead run's. Never lowered below ``keep``; no effect
+    after a run coderai stopped itself, nor where no reserve applies.
+    """
+    if keep is None or not previous_run_died(state):
+        return keep
+    prev, avail = last_resident_gib(state), _mem_available_gib()
+    if prev is None or avail is None:
+        return keep
+    return round(max(keep, avail - prev), 2)
+
+
 class StrataAdapter(EngineAdapter):
 
     def _cli(self, root: Path) -> Path:
@@ -79,9 +209,11 @@ class StrataAdapter(EngineAdapter):
         }
         if (getattr(cfg, "drafting", "off") or "off").lower() == "off":
             env.update({"STRATA_OFFLINE": "1", "HF_HUB_OFFLINE": "1"})
-        keep = ram_keep_gib(cfg)
+        keep = relaunch_keep_gib(cfg, state, engine_keep_gib(cfg))
         if keep is not None:
             env["STRATA_RAM_KEEP_GIB"] = f"{keep:g}"
+        if prompt_direct(cfg):
+            env["STRATA_PROMPT_DIRECT"] = "1"
         # Strata sizes its own RAM (it leaves `keep` free for the rest), so the
         # fleet total the host-RAM cap chases must not include it: while it
         # loads it is still a child of coderai, and counting its expert arena
@@ -113,10 +245,28 @@ class StrataAdapter(EngineAdapter):
         kv = (getattr(cfg, "kv", "") or "").strip().lower()
         if kv:
             argv += ["--kv", kv]
-        return Launch(argv=argv, env=self._env(cfg, root, state, key), cwd=state,
+        argv += _park_floor_args(cfg)
+        env = self._env(cfg, root, state, key)
+        guarded = env.get("STRATA_RAM_KEEP_GIB")
+        if guarded is not None and previous_run_died(state):
+            print(f"[strata] the previous run ended without a stop (killed): this "
+                  f"launch keeps {guarded} GiB free so its expert copy is no bigger "
+                  f"than that run's", flush=True)
+        try:
+            (state / RUN_MARK).write_text(json.dumps({"started": time.time(), "stopped": False}))
+        except OSError:
+            pass
+        return Launch(argv=argv, env=env, cwd=state,
                       detached=True, extra={"state": str(state)})
 
     def stop_argv(self, cfg, root: Path, launch: Launch) -> Optional[List[str]]:
+        # coderai stopping it is the one clean end: anything else was a death.
+        state = (launch.extra or {}).get("state")
+        if state:
+            try:
+                (Path(state) / RUN_MARK).write_text(json.dumps({"stopped": True, "at": time.time()}))
+            except OSError:
+                pass
         return [str(self._cli(root)), "launch", "--stop"]
 
     def ready_body(self, response) -> bool:

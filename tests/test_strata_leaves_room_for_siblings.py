@@ -57,7 +57,8 @@ def test_a_pod_keeps_strata_sizing(monkeypatch):
 def test_the_launch_carries_the_keep_and_the_marker(tmp_path, monkeypatch):
     monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
     env = StrataAdapter()._env(StrataConfig(), tmp_path, tmp_path, "k")
-    assert env["STRATA_RAM_KEEP_GIB"] == "7"
+    # the reserve (auto = 7) plus Strata's own working set beside the experts (5)
+    assert env["STRATA_RAM_KEEP_GIB"] == "12"
     assert env[proc_mem.RAM_SELF_SIZED_ENV] == "1"
     env = StrataAdapter()._env(StrataConfig(ram_keep_gb="engine"), tmp_path, tmp_path, "k")
     assert "STRATA_RAM_KEEP_GIB" not in env
