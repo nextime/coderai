@@ -19,6 +19,8 @@ class Launch:
     #: the adapter then owns stopping it (:meth:`EngineAdapter.stop_argv`).
     detached: bool = False
     extra: dict = field(default_factory=dict)
+    #: A memory cgroup the engine is started inside (codai/models/engine_cgroup.py).
+    cgroup: Optional[Path] = None
 
 
 class EngineAdapter:

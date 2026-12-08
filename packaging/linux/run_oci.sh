@@ -44,6 +44,12 @@ HOST_BIND="${CODERAI_HOST_BIND:-}"
 # for mDNS cluster discovery (link-local multicast never crosses the docker
 # bridge) and handy for RPC servers / Ray, whose ports then need no publishing.
 HOST_NETWORK="${CODERAI_HOST_NETWORK:-0}"
+# --engine-cgroup: a cgroup v2 directory on the host, delegated to the user the
+# container runs as (packaging/linux/coderai-engine-cgroup creates one). The
+# container is started under it, and engines that size their own RAM (Strata)
+# then run in a memory cgroup of their own beneath it, so the kernel enforces
+# the RAM they must leave free instead of the engine estimating it.
+ENGINE_CGROUP="${CODERAI_ENGINE_CGROUP_DIR:-}"
 # Extra CLI flags passed straight through to the coderai server inside the
 # container (via CODERAI_EXTRA_ARGS, appended by the in-image coderai launcher).
 # Built from --coderai-arg (repeatable, one token each) and --coderai-args "...".
@@ -157,6 +163,10 @@ Upgrade (refresh the in-image code instead of running the server):
   --host-network      Run on the host's network (docker --network host): the
                       server listens on PORT directly, and mDNS cluster
                       discovery, rpc-server and Ray ports work without mapping.
+  --engine-cgroup DIR A cgroup v2 directory delegated to the container's user
+                      (see packaging/linux/coderai-engine-cgroup). Engines that
+                      size their own RAM run in a memory cgroup beneath it, so
+                      the kernel holds their reserve. Docker, cgroupfs driver.
   --coderai-arg ARG   Pass one extra flag straight through to the coderai server
                       (e.g. --coderai-arg --some-flag). Repeatable; each ARG is a
                       single token (no embedded spaces).
@@ -266,6 +276,9 @@ while [[ $# -gt 0 ]]; do
       PORT="$2"; shift 2 ;;
     --host-network)
       HOST_NETWORK=1; shift ;;
+    --engine-cgroup)
+      [[ $# -ge 2 ]] || { echo "Error: --engine-cgroup requires a directory" >&2; exit 2; }
+      ENGINE_CGROUP="$2"; shift 2 ;;
     --host)
       [[ $# -ge 2 ]] || { echo "Error: --host requires an address" >&2; exit 2; }
       HOST_BIND="$2"; shift 2 ;;
@@ -580,6 +593,18 @@ for _hv in HF_TOKEN HUGGING_FACE_HUB_TOKEN; do
   if [[ -n "${!_hv:-}" ]]; then args+=(-e "$_hv=${!_hv}"); fi
 done
 # Pass-through coderai server flags (appended by the in-image launcher's argv).
+if [[ -n "$ENGINE_CGROUP" ]]; then
+  case "$ENGINE_CGROUP" in /sys/fs/cgroup/?*) ;; *)
+    echo "Error: --engine-cgroup must be a directory under /sys/fs/cgroup (got $ENGINE_CGROUP)" >&2; exit 2 ;; esac
+  [[ -w "$ENGINE_CGROUP/cgroup.procs" && -d "$ENGINE_CGROUP/engines" ]] || {
+    echo "Error: $ENGINE_CGROUP is not delegated to $(id -un): run packaging/linux/coderai-engine-cgroup as root first" >&2; exit 2; }
+  # The container's own group goes under it, and its namespace is the host's:
+  # moving an engine from the container's group to engines/<name> needs both
+  # under one delegated parent, and a private namespace would hide that parent.
+  args+=(--cgroupns=host --cgroup-parent="/${ENGINE_CGROUP#/sys/fs/cgroup/}"
+         -v "$ENGINE_CGROUP:/run/coderai/cgroup:rw"
+         -e "CODERAI_ENGINE_CGROUP=/run/coderai/cgroup/engines")
+fi
 if [[ -n "$CODERAI_EXTRA_ARGS" ]]; then
   args+=(-e "CODERAI_EXTRA_ARGS=$CODERAI_EXTRA_ARGS")
 fi

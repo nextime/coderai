@@ -1,0 +1,32 @@
+#!/bin/sh
+# Create a cgroup v2 directory for coderai and delegate it to the user the
+# container runs as. Run as root, before the container starts (an init script's
+# start, or once per boot): cgroups do not survive a reboot.
+#
+#   coderai-engine-cgroup [DIR] [USER]      default /sys/fs/cgroup/coderai, $SUDO_USER
+#
+# Then start the container with run_oci.sh --engine-cgroup DIR. The container's
+# own group is created under DIR by Docker; engines that size their own RAM
+# (Strata) are moved by coderai into DIR/engines/<name>, each with a memory
+# limit, so the kernel enforces what they must leave free for the host.
+set -eu
+DIR=${1:-/sys/fs/cgroup/coderai}
+USR=${2:-${SUDO_USER:-}}
+[ -n "$USR" ] || { echo "usage: $0 [DIR] USER" >&2; exit 2; }
+[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] || { echo "$0: /sys/fs/cgroup is not cgroup v2" >&2; exit 1; }
+case "$DIR" in /sys/fs/cgroup/?*) ;; *) echo "$0: DIR must be under /sys/fs/cgroup" >&2; exit 2 ;; esac
+parent=$(dirname "$DIR")
+grep -qw memory "$parent/cgroup.subtree_control" || echo +memory > "$parent/cgroup.subtree_control"
+mkdir -p "$DIR"
+# the controllers Docker's own limits use, and memory for the engines
+for c in memory cpu io pids; do
+  grep -qw "$c" "$DIR/cgroup.controllers" && ! grep -qw "$c" "$DIR/cgroup.subtree_control" && \
+    echo "+$c" > "$DIR/cgroup.subtree_control" || true
+done
+mkdir -p "$DIR/engines"
+grep -qw memory "$DIR/engines/cgroup.subtree_control" || echo +memory > "$DIR/engines/cgroup.subtree_control"
+# delegation (cgroup v2): the directories and their procs/subtree files
+for d in "$DIR" "$DIR/engines"; do
+  chown "$USR" "$d" "$d/cgroup.procs" "$d/cgroup.subtree_control" "$d/cgroup.threads"
+done
+echo "coderai-engine-cgroup: $DIR delegated to $USR (engines under $DIR/engines)"

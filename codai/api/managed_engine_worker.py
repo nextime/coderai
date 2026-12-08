@@ -101,6 +101,23 @@ def _die_with_parent():
         pass
 
 
+def _preexec(launch):
+    """The child's set-up before it execs: its cgroup, and dying with us unless detached."""
+    steps = []
+    if launch.cgroup is not None:
+        from codai.models.engine_cgroup import joiner
+        steps.append(joiner(launch.cgroup))
+    if not launch.detached:
+        steps.append(_die_with_parent)
+    if not steps:
+        return None
+
+    def _run():
+        for step in steps:
+            step()
+    return _run
+
+
 def _pump_logs(proc, tail, label):
     try:
         for line in proc.stdout:
@@ -182,7 +199,7 @@ def ensure_service(cfg, model: str, ctx: Optional[int] = None,
         proc = subprocess.Popen(argv, cwd=str(launch.cwd or root),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1, env=env,
-                                preexec_fn=None if launch.detached else _die_with_parent)
+                                preexec_fn=_preexec(launch))
         tail = collections.deque(maxlen=30)
         threading.Thread(target=_pump_logs, args=(proc, tail, label), daemon=True).start()
         svc = {"proc": proc, "url": url, "key": key, "adapter": adapter, "cfg": cfg,

@@ -18,3 +18,13 @@ def test_every_removal_of_the_upgrade_container_drops_its_volumes():
     assert removals, "no removal of the upgrade container found"
     for flags in removals:
         assert "-v" in flags.split(), f"rm {flags}\"$UP_NAME\" keeps the anonymous volumes"
+
+
+def test_engine_cgroup_option_puts_the_container_under_the_delegated_group():
+    import re
+    from pathlib import Path
+    text = Path(__file__).resolve().parents[1].joinpath("packaging/linux/run_oci.sh").read_text()
+    assert "--engine-cgroup)" in text
+    block = text[text.index('if [[ -n "$ENGINE_CGROUP" ]]; then'):]
+    assert "--cgroupns=host" in block and "--cgroup-parent=" in block
+    assert re.search(r'CODERAI_ENGINE_CGROUP=/run/coderai/cgroup/engines', block)

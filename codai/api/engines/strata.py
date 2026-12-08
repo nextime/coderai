@@ -163,7 +163,8 @@ def _mem_available_gib() -> Optional[float]:
     return None
 
 
-def relaunch_keep_gib(cfg, state: Path, keep: Optional[float]) -> Optional[float]:
+def relaunch_keep_gib(cfg, state: Path, keep: Optional[float],
+                      avail: Optional[float] = None) -> Optional[float]:
     """The headroom for a relaunch after the previous run died.
 
     Strata sizes its copy from the RAM free at launch. Right after the kernel
@@ -175,10 +176,48 @@ def relaunch_keep_gib(cfg, state: Path, keep: Optional[float]) -> Optional[float
     """
     if keep is None or not previous_run_died(state):
         return keep
-    prev, avail = last_resident_gib(state), _mem_available_gib()
+    prev = last_resident_gib(state)
+    if avail is None:
+        avail = _mem_available_gib()
     if prev is None or avail is None:
         return keep
     return round(max(keep, avail - prev), 2)
+
+
+def use_cgroup(cfg) -> bool:
+    """Whether Strata runs in a memory cgroup of its own (``ram_cgroup``).
+
+    "auto": wherever a reserve applies and coderai was given a delegated
+    cgroup (``CODERAI_ENGINE_CGROUP``); "on" refuses to launch without one;
+    "off" never.
+    """
+    raw = str(getattr(cfg, "ram_cgroup", "auto") if cfg is not None else "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return False
+    from codai.models import engine_cgroup
+    have = engine_cgroup.root() is not None
+    if raw in ("1", "on", "true", "yes"):
+        if not have:
+            raise RuntimeError("strata: ram_cgroup is on but CODERAI_ENGINE_CGROUP names no "
+                               "writable cgroup v2 directory")
+        return True
+    if raw != "auto":
+        raise RuntimeError(f"strata: ram_cgroup must be auto, on or off (got {raw!r})")
+    return have and ram_keep_gib(cfg) is not None
+
+
+def cgroup_limit_gib(cfg) -> Optional[float]:
+    """Strata's whole share: the RAM available now minus the reserve.
+
+    Taken while Strata is not running (a launch), so it is everything the rest of
+    the host leaves over, less ``ram_keep_gb``. Strata sizes its expert copy
+    inside it (it reads its group's memory.max), and its file cache is charged
+    to it, so the reserve is enforced by the kernel rather than estimated.
+    """
+    keep, avail = ram_keep_gib(cfg), _mem_available_gib()
+    if keep is None or avail is None:
+        return None
+    return round(avail - keep, 2)
 
 
 class StrataAdapter(EngineAdapter):
@@ -197,7 +236,8 @@ class StrataAdapter(EngineAdapter):
     def _state(self, cfg, root: Path, model_name: str) -> Path:
         return root / "state" / _slug(model_name)
 
-    def _env(self, cfg, root: Path, state: Path, key: str) -> dict:
+    def _env(self, cfg, root: Path, state: Path, key: str, keep: Optional[float] = None,
+             planned: bool = False) -> dict:
         env = {
             "STRATA_COMPONENTS_DIR": str(root / "components"),
             "STRATA_INSTALL_DIR": str(state / "install"),
@@ -209,7 +249,8 @@ class StrataAdapter(EngineAdapter):
         }
         if (getattr(cfg, "drafting", "off") or "off").lower() == "off":
             env.update({"STRATA_OFFLINE": "1", "HF_HUB_OFFLINE": "1"})
-        keep = relaunch_keep_gib(cfg, state, engine_keep_gib(cfg))
+        if not planned:
+            keep = relaunch_keep_gib(cfg, state, engine_keep_gib(cfg))
         if keep is not None:
             env["STRATA_RAM_KEEP_GIB"] = f"{keep:g}"
         if prompt_direct(cfg):
@@ -245,8 +286,27 @@ class StrataAdapter(EngineAdapter):
         kv = (getattr(cfg, "kv", "") or "").strip().lower()
         if kv:
             argv += ["--kv", kv]
-        argv += _park_floor_args(cfg)
-        env = self._env(cfg, root, state, key)
+        group = None
+        if use_cgroup(cfg):
+            # The kernel holds the reserve: Strata gets the RAM available now
+            # minus ram_keep_gb as a cgroup limit, its file cache included. Inside
+            # it, its own headroom only has to cover its working set, and parking
+            # stops at Strata's own floors (they are measured in the group).
+            from codai.models import engine_cgroup
+            limit = cgroup_limit_gib(cfg)
+            if limit is None or limit < 2:
+                raise RuntimeError(f"strata: only {limit} GiB would be left for it after the "
+                                   f"{ram_keep_gib(cfg)} GiB reserve")
+            group = engine_cgroup.prepare(f"strata-{_slug(model_name or path.name)}",
+                                          int(limit * engine_cgroup.GiB))
+            keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
+            env = self._env(cfg, root, state, key, keep=keep, planned=True)
+            print(f"[strata] memory cgroup {group}: limit {limit:g} GiB (available now minus "
+                  f"the {ram_keep_gib(cfg):g} GiB reserve), no swap; Strata keeps {keep:g} GiB "
+                  f"of it for its own working set", flush=True)
+        else:
+            argv += _park_floor_args(cfg)
+            env = self._env(cfg, root, state, key)
         guarded = env.get("STRATA_RAM_KEEP_GIB")
         if guarded is not None and previous_run_died(state):
             print(f"[strata] the previous run ended without a stop (killed): this "
@@ -256,8 +316,8 @@ class StrataAdapter(EngineAdapter):
             (state / RUN_MARK).write_text(json.dumps({"started": time.time(), "stopped": False}))
         except OSError:
             pass
-        return Launch(argv=argv, env=env, cwd=state,
-                      detached=True, extra={"state": str(state)})
+        return Launch(argv=argv, env=env, cwd=state, detached=True,
+                      extra={"state": str(state)}, cgroup=group)
 
     def stop_argv(self, cfg, root: Path, launch: Launch) -> Optional[List[str]]:
         # coderai stopping it is the one clean end: anything else was a death.

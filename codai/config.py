@@ -1325,6 +1325,13 @@ class StrataConfig(ManagedEngineConfig):
     # "auto": on wherever a reserve applies (a shared host), off where Strata
     # sizes alone (a RunPod pod, ram_keep_gb "engine"); "on" / "off" force it.
     prompt_direct: str = "auto"
+    # A memory cgroup of Strata's own, limited at each launch to the RAM then
+    # available minus ram_keep_gb, its file cache charged to it and no swap, so
+    # the kernel enforces the reserve instead of Strata estimating it. Needs a
+    # cgroup v2 directory delegated to coderai (CODERAI_ENGINE_CGROUP, set up by
+    # run_oci.sh --engine-cgroup). "auto": used when there is one; "on": refuse
+    # to launch without one; "off": never.
+    ram_cgroup: str = "auto"
 
 
 @dataclass

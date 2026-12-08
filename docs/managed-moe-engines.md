@@ -79,6 +79,23 @@ Two things the reserve cannot reach are handled on their own:
 - **Prompt reads skip the file cache.** The experts outside the RAM copy are read from the model files. Through the OS file cache, a long prompt's reads fill RAM with mapped pages that no reserve bounds, faster than the kernel reclaims them. `prompt_direct` (default `"auto"`: on wherever a reserve applies) sets `STRATA_PROMPT_DIRECT=1`, so the prompt path reads them unbuffered; decode keeps the cache. `"on"` / `"off"` force it.
 - **A relaunch after a death is no bigger.** Strata sizes its copy from the RAM free at launch, and right after the OOM killer took it, that is the RAM the dead run held. coderai marks each launch and clears the mark when it stops the engine itself. A launch that finds the mark still set raises the headroom until the copy is no bigger than the dead run's (read from its engine log). It never lowers the reserve, and the next launch after a clean stop sizes as usual.
 
+Neither holds on its own on a host where the file cache misleads the free-RAM figure every
+reserve is computed from. On a 54 GB host the kernel's OOM killer took Strata (and other
+processes with it) while `MemAvailable` still read 17 GB and 18 GB of file cache sat on the
+books. So Strata can run in a **memory cgroup of its own**:
+
+- At each launch its group's `memory.max` is the RAM available then minus `ram_keep_gb`, `memory.high` half a GiB below, and `memory.swap.max` 0.
+- Its file cache is charged to the group, so the kernel reclaims Strata's own pages, or kills Strata alone, before the host runs dry.
+- Strata sizes its expert copy inside the limit (it reads its group's `memory.max`), keeping `ram_self_gb` of it for its own working set. The relaunch guard still applies.
+
+This needs a cgroup v2 directory delegated to the user the container runs as. Run
+`packaging/linux/coderai-engine-cgroup /sys/fs/cgroup/coderai USER` as root at every boot,
+for example from the init script, then start the container with
+`run_oci.sh --engine-cgroup /sys/fs/cgroup/coderai`. That option needs Docker with the
+cgroupfs driver. The container then runs in the host's cgroup namespace under that
+directory. `ram_cgroup` (default `"auto"`) uses the cgroup whenever one is there, `"on"`
+refuses to launch without one, and `"off"` never uses it.
+
 The amount is read when Strata starts, so a change applies at its next launch.
 
 ## Building
