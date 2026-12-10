@@ -67,7 +67,8 @@ def register_admin_data(app: FastAPI, config_dir, config=None,
             out.append({"id": t["id"], "name": t["name"], "token": t["token"],
                         "provider": t["provider"], "created_at": t["created_at"],
                         "last_used": t.get("last_used"),
-                        "admin": bool(t.get("admin"))})
+                        "admin": bool(t.get("admin")),
+                        "paths": t.get("paths")})
         return JSONResponse(out)
 
     @app.post("/admin/api/tokens", include_in_schema=False)
@@ -85,6 +86,15 @@ def register_admin_data(app: FastAPI, config_dir, config=None,
         is_admin = bool(data.get("admin"))
         if not name:
             return JSONResponse({"detail": "Token name is required"}, status_code=400)
+        # A scoped key may make only the calls listed ("GET /v1/runpod/status").
+        from codai.admin.auth import normalise_token_paths
+        paths = None
+        if data.get("paths") not in (None, "", []):
+            try:
+                paths = normalise_token_paths(data.get("paths"))
+            except ValueError as e:
+                return JSONResponse({"detail": str(e)}, status_code=400)
+            is_admin = False
         import secrets
         from datetime import datetime, timezone
 
@@ -99,13 +109,16 @@ def register_admin_data(app: FastAPI, config_dir, config=None,
                 "last_used": None,
                 "admin": is_admin,
             }
+            if paths:
+                new_token["paths"] = paths
             tokens.append(new_token)
             return True, new_token
 
         nt = sm.update_auth_data(_mut)
         return JSONResponse({"token": nt["token"], "id": nt["id"],
                              "name": nt["name"], "provider": nt["provider"],
-                             "admin": bool(nt.get("admin"))})
+                             "admin": bool(nt.get("admin")),
+                             "paths": nt.get("paths")})
 
     @app.patch("/admin/api/tokens/{token_id}", include_in_schema=False)
     async def _update_token(token_id: int, request: Request):

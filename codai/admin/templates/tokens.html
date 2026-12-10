@@ -50,6 +50,11 @@
         </label>
         <span class="form-hint">Lets this key read spend and pod status from <code>GET /v1/runpod/spend</code>. Off by default — an ordinary key can call the models but not see what the install costs.</span>
       </div>
+      <div class="form-row">
+        <label class="form-label" for="t-paths">Limit to these calls (optional)</label>
+        <textarea id="t-paths" class="form-input" rows="2" placeholder="GET /v1/runpod/status"></textarea>
+        <span class="form-hint">One per line, <code>METHOD /exact/path</code> (a bare path means GET). A key with a list may make only those calls — no models, no other routes, never admin. Leave empty for an ordinary key.</span>
+      </div>
       <div class="form-actions">
         <button class="btn btn-primary" onclick="createToken()">Generate</button>
         <button class="btn btn-ghost" onclick="closeModal('create-modal')">Cancel</button>
@@ -110,7 +115,7 @@ async function loadTokens() {
       <tr>
         <td class="td-name">${esc(t.name)}</td>
         <td><code>${esc(t.token.substring(0,28))}…</code></td>
-        <td><span class="badge badge-user">${esc(t.provider)}</span></td>
+        <td><span class="badge badge-user">${esc(t.provider)}</span>${t.paths ? `<div class="small dim" title="This key may make only these calls">only: ${esc(t.paths.join(', '))}</div>` : ''}</td>
         <td><label style="display:flex;align-items:center;gap:.3rem;cursor:pointer" title="Read spend over the served API">
           <input type="checkbox" style="width:auto" ${t.admin ? 'checked' : ''} onchange="setTokenAdmin(${t.id}, this.checked)">
         </label></td>
@@ -139,7 +144,8 @@ async function createToken() {
     const r = await fetch(ROOT_PATH + '/admin/api/tokens', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({name, provider: document.getElementById('t-provider').value,
-                            admin: document.getElementById('t-admin').checked})
+                            admin: document.getElementById('t-admin').checked,
+                            paths: document.getElementById('t-paths').value.trim() || null})
     });
     if (r.ok) {
       const d = await r.json();

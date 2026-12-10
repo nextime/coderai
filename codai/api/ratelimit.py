@@ -168,6 +168,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             token = auth_header[7:].strip()
             if sm.verify_token(token):
                 return await call_next(request)
+            # A path-scoped key: only the exact calls it lists.
+            if sm.token_allows(token, request.method, request.url.path):
+                return await call_next(request)
 
         # Accept a valid web session cookie (logged-in browser user)
         cookie = request.cookies.get("session", "")

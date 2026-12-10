@@ -3000,6 +3000,9 @@ def build_app(config, config_dir=None) -> FastAPI:
             sm = _SM(_Path(config_dir))
             if tok and sm.verify_token(tok):
                 return True
+            # A path-scoped key: only the exact calls it lists.
+            if tok and sm.token_allows(tok, request.method, request.url.path):
+                return True
             cookie = request.cookies.get("session", "") or ""
             if cookie.endswith(".MUST_CHANGE"):
                 cookie = cookie[:-12]

@@ -120,6 +120,58 @@ def verify_password(password: str, password_hash: str) -> bool:
     return hmac.compare_digest(legacy, password_hash)
 
 
+_SCOPED_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+
+
+def normalise_token_paths(raw) -> list:
+    """``"paths"`` for a scoped token, normalised to ``"METHOD /path"``.
+
+    Accepts a list of ``"/path"`` (meaning GET) or ``"METHOD /path"``. Raises
+    ValueError on anything else: a typo here would otherwise mint a key that
+    opens nothing, or worse, one that reads as general.
+    """
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace(",", "\n").splitlines()]
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("paths must be a list")
+    out = []
+    for item in raw:
+        item = str(item or "").strip()
+        if not item:
+            continue
+        parts = item.split()
+        if len(parts) == 1:
+            method, path = "GET", parts[0]
+        elif len(parts) == 2:
+            method, path = parts[0].upper(), parts[1]
+        else:
+            raise ValueError(f"bad path entry: {item!r}")
+        if method not in _SCOPED_METHODS:
+            raise ValueError(f"bad method in {item!r}")
+        if not path.startswith("/") or "*" in path or "?" in path:
+            raise ValueError(f"bad path in {item!r} (an exact path, no wildcard)")
+        entry = f"{method} {path.rstrip('/') or '/'}"
+        if entry not in out:
+            out.append(entry)
+    if not out:
+        raise ValueError("a scoped token needs at least one path")
+    return out
+
+
+def token_paths(t: dict):
+    """The paths a token is limited to, or None for a general key.
+
+    A malformed ``paths`` field reads as "limited to nothing", never as
+    general: failing closed is the point of the field.
+    """
+    if not isinstance(t, dict) or "paths" not in t or t.get("paths") is None:
+        return None
+    try:
+        return normalise_token_paths(t.get("paths"))
+    except ValueError:
+        return []
+
+
 class SessionManager:
     """Manages user sessions."""
     
@@ -367,14 +419,40 @@ class SessionManager:
         return self.update_auth_data(_mut)
     
     def verify_token(self, token: str) -> bool:
-        """Verify an API bearer token."""
+        """Verify an API bearer token as a general key.
+
+        A path-scoped token (see :meth:`token_allows`) is NOT a general key and
+        is refused here, so every check that only asks "is this a valid key"
+        keeps refusing it; it is accepted only where :meth:`token_allows` is
+        asked about the exact request.
+        """
         if not token:
             return False
         auth_data = self._load_auth_data()
         for t in auth_data.get("tokens", []):
             stored = t.get("token", "")
             if stored and hmac.compare_digest(stored, token):
-                return True
+                return token_paths(t) is None
+        return False
+
+    def token_allows(self, token: str, method: str, path: str) -> bool:
+        """True when ``token`` is a path-scoped key that lists this request.
+
+        A scoped key carries ``"paths": ["GET /v1/runpod/status", ...]``: it may
+        make exactly those calls -- method and path both, path matched whole,
+        never as a prefix -- and nothing else. It exists so a monitor can read
+        one status document without holding a key that can call a model or
+        scale a pool.
+        """
+        if not token:
+            return False
+        want = f"{(method or '').upper()} {path or ''}"
+        auth_data = self._load_auth_data()
+        for t in auth_data.get("tokens", []):
+            stored = t.get("token", "")
+            if stored and hmac.compare_digest(stored, token):
+                allowed = token_paths(t)
+                return bool(allowed) and want in allowed
         return False
 
     def token_is_admin(self, token: str) -> bool:
@@ -390,7 +468,8 @@ class SessionManager:
         for t in auth_data.get("tokens", []):
             stored = t.get("token", "")
             if stored and hmac.compare_digest(stored, token):
-                return bool(t.get("admin"))
+                # A scoped key is never admin, whatever its flag says.
+                return bool(t.get("admin")) and token_paths(t) is None
         return False
 
     def delete_user(self, username: str) -> bool:

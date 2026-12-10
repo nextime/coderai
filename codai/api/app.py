@@ -1201,7 +1201,13 @@ def _admin_scoped_token(request) -> str:
         from codai.admin.routes import session_manager
         if session_manager is None:
             return ""
-        return token if session_manager.token_is_admin(token) else ""
+        if session_manager.token_is_admin(token):
+            return token
+        # A key scoped to exactly this call was granted it on purpose: the
+        # operator listed this path when minting it.
+        if session_manager.token_allows(token, request.method, request.url.path):
+            return token
+        return ""
     except Exception:
         return ""
 
