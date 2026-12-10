@@ -307,8 +307,8 @@ def test_the_controller_counts_the_workers_pages(registry, monkeypatch):
 def test_a_busy_pod_is_not_reaped_as_idle(registry, monkeypatch):
     """The failure this whole mechanism exists to prevent."""
     src = __import__("inspect").getsource(rw.RunpodPodPool.maintain)
-    assert "if _load(p) == 0 and idle_to > 0" in src
-    assert src.index("_merge_worker_reports") < src.index("if _load(p) == 0 and idle_to")
+    assert "if _load(p) == 0 and pod_idle_to > 0" in src
+    assert src.index("_merge_worker_reports") < src.index("if _load(p) == 0 and pod_idle_to")
 
 
 def test_a_suspect_report_puts_the_pod_up_for_the_controllers_own_probe(registry, monkeypatch):

@@ -3461,6 +3461,10 @@ class RunpodPodPool:
         self._release_pending = False
         # One log line per window transition, not one every scaler tick.
         self._sched_closed_logged = False
+        #: When the warm-pod window was last seen closing. A pod that served a
+        #: request AFTER this was rented (or kept) for that work, not to be
+        #: warm, and keeps the full idle_timeout_s; see maintain().
+        self._window_closed_at = 0.0
 
     # -- cost ------------------------------------------------------------- #
     def live_cost_usd(self, since: float = 0.0) -> float:
@@ -6491,17 +6495,29 @@ class RunpodPodPool:
             pods = list(self.pods)
         # Idle teardown (down to min_pods), only pods with no in-flight work.
         idle_to = self.mcfg.idle_timeout_s
+        #: Pods last used after this moment keep the full idle_timeout_s even
+        #: while idle_to is cut short (0 = no such exemption).
+        on_demand_after = 0.0
         keep_min = self.effective_min_pods()
         if keep_min < self.mcfg.min_pods:   # _reaps_on_arrival() says so too
             # The window just closed. Do not wait out idle_timeout_s before
             # releasing the pod that only existed to be warm — that is the whole
             # point of scheduling it — but still never kill one mid-request.
-            idle_to = min(idle_to, 1) if idle_to else 1
+            #
+            # A pod that answered a request after the window closed is not
+            # that pod: it was started (or kept) on demand, and is reaped like
+            # any other, idle_timeout_s after its last request. Cutting it to
+            # one second killed night pods seconds after a nine-minute cold
+            # start (2026-12-08: 7 s and 4 s after their last answer), so the
+            # next question paid the whole cold start again.
             if not self._sched_closed_logged:
                 print(f"[runpod] {self.model_key!r}: outside its warm-pod window "
                       f"({schedule_state(self.mcfg).get('window')}) — warm floor 0",
                       flush=True)
                 self._sched_closed_logged = True
+                self._window_closed_at = now
+            on_demand_after = self._window_closed_at
+            idle_to = min(idle_to, 1) if idle_to else 1
         elif self._release_pending:
             # A client asked for the fleet back while it was busy. Hold nothing
             # once the work drains — the same "do not wait out the timeout"
@@ -6514,7 +6530,12 @@ class RunpodPodPool:
             for p in sorted(alive, key=lambda x: x.last_used):
                 if len([q for q in self.pods if q.healthy]) <= keep_min:
                     break
-                if _load(p) == 0 and idle_to > 0 and (now - p.last_used) > idle_to:
+                pod_idle_to = idle_to
+                if on_demand_after and p.last_used > on_demand_after \
+                        and not self._release_pending:
+                    pod_idle_to = self.mcfg.idle_timeout_s or idle_to
+                if _load(p) == 0 and pod_idle_to > 0 \
+                        and (now - p.last_used) > pod_idle_to:
                     p.healthy = False
                     self.pods.remove(p)
                     self._bump_cards()
