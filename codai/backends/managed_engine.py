@@ -39,6 +39,7 @@ _FIELDS = (
     "ctx", "parallel", "extra_args", "extra_env", "ready_timeout_s",
     # strata
     "drafting", "data_dir", "kv", "ram_keep_gb", "ram_self_gb", "prompt_direct", "ram_cgroup",
+    "draft_tokens",
     # qwenflash
     "store_path", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
     # magnitude

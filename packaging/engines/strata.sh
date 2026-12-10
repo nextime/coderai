@@ -1,18 +1,23 @@
 #!/bin/sh
-# Build Strata (github.com/Niko1221/Strata) for coderai: engine + its Terminal front end.
+# Build Strata (github.com/Niko1221/Strata) for coderai: engines + its Terminal front end.
 #
 #   strata.sh PREFIX GIT_REF CUDA_ARCHS [REPO_URL]
 #
 # The SAME script runs on a host (codai/api/engines/strata.py, on first use) and in the
-# coderai-strata pod image, so a model behaves the same on either. It follows Strata's own
-# tools/docker/Dockerfile.src, minus the families coderai does not serve (Hy4, Inkling) and
-# the vision reader: the engine is compiled for the listed archs as a fat binary (plus PTX for
-# the last), packaged as an engine component, and the Terminal archive is built from the same
-# checkout. Result:
-#   PREFIX/terminal/bin/strata     the launcher coderai runs
-#   PREFIX/components/engine/...   the engine component it starts
-#   PREFIX/venv                    build-time tools only (cmake, ninja); the Terminal bundles its own CPython
-#   PREFIX/CODERAI_BUILD.json      what was built, from which commit, for which archs
+# coderai-strata pod image, so a model behaves the same on either. It runs Strata's own
+# release script (tools/packaging/build_cuda_linux.sh) twice from one checkout:
+#   * the Strata engine (Qwen3.8-Flash-Next and the other GGUF families), and
+#   * the q4_lite shape engine (SHAPE=q4_lite: Qwen4-35B-A3B, `qwen4exp`), a component of its
+#     own that Strata looks up under components/shapes/q4_lite/.
+# Both are compiled for the listed archs (plus PTX for the last); the q4_lite package's second
+# program (strata-q4-lite) uses Strata's own fixed arch list. The CUDA variant follows nvcc:
+# CUDA 13 -> cuda13, CUDA 12 -> cuda12 (which Strata only packages WITH sm_60/61/70 in the list).
+# Result:
+#   PREFIX/terminal/bin/strata                         the launcher coderai runs
+#   PREFIX/components/engine/<ver>-...                 the Strata engine component
+#   PREFIX/components/shapes/q4_lite/engine/<ver>-...  the q4_lite engine component
+#   PREFIX/venv                                        build-time tools only; the Terminal bundles its own CPython
+#   PREFIX/CODERAI_BUILD.json                          what was built, from which commit, for which archs
 set -eu
 PREFIX=$1; REF=$2; ARCHS=$3; REPO=${4:-https://github.com/Niko1221/Strata}
 SRC="$PREFIX/src"
@@ -22,38 +27,32 @@ git -C "$SRC" fetch -q --depth 1 origin "$REF"
 git -C "$SRC" checkout -q --force FETCH_HEAD
 cd "$SRC"
 python3 -m venv "$PREFIX/venv"
-"$PREFIX/venv/bin/pip" install -q --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt
-CMAKE="$PREFIX/venv/bin/cmake"
-real=""; for a in $(echo "$ARCHS" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
-last=$(echo "$ARCHS" | tr ';,' '  ' | awk '{print $NF}')
-PATH="$PREFIX/venv/bin:$PATH" "$CMAKE" -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_HY4=OFF -DSTRATA_BUILD_INKLING=OFF \
-  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
-  "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"
-. tools/packaging/engine_targets.sh
-targets=$(engine_targets "$CMAKE" build)
-PATH="$PREFIX/venv/bin:$PATH" "$CMAKE" --build build --target $targets -j "$(nproc)"
-rm -rf "$PREFIX/stage" "$PREFIX/components/engine"; mkdir -p "$PREFIX/stage" "$PREFIX/components/engine"
-cp build/strata "$PREFIX/stage/"
-[ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so "$PREFIX/stage/" || true
+"$PREFIX/venv/bin/pip" install -q --no-cache-dir -r terminal/requirements.txt -r terminal/requirements-build.txt cmake ninja
+cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
+variant="cuda${cudafull%%.*}"
+export PATH="$PREFIX/venv/bin:$PATH" PYTHON="$PREFIX/venv/bin/python" ARCHS VARIANT="$variant"
+export CUDA_HOME="${CUDA_HOME:-$(dirname "$(dirname "$(command -v nvcc)")")}"
+# The release script packages only programs that find their libraries beside them ($ORIGIN): a
+# RUNPATH into the build machine's CUDA is refused (tools/packaging/elf_check.py).
+rpath='-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF -DCMAKE_INSTALL_RPATH=$ORIGIN'
+rm -rf "$PREFIX/out-engine" "$PREFIX/out-q4lite"
+STRATA_CMAKE_EXTRA="$rpath" OUT="$PREFIX/out-engine" BUILD="$PREFIX/build-engine" \
+  sh tools/packaging/build_cuda_linux.sh
+SHAPE=q4_lite OUT="$PREFIX/out-q4lite" BUILD="$PREFIX/build-q4lite" Q4LITE_BUILD="$PREFIX/build-q4lite-host" \
+  BUILD_VISION_DIR="$PREFIX/build-vision-q4lite" sh tools/packaging/build_cuda_linux.sh
+rm -rf "$PREFIX/components/engine" "$PREFIX/components/shapes/q4_lite/engine"
+mkdir -p "$PREFIX/components/engine" "$PREFIX/components/shapes/q4_lite/engine"
+cp -a "$PREFIX"/out-engine/*/ "$PREFIX/components/engine/"
+cp -a "$PREFIX"/out-q4lite/*/ "$PREFIX/components/shapes/q4_lite/engine/"
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
-cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1); cudamajor=${cudafull%%.*}
-if [ "$cudamajor" = 13 ]; then mindriver=580.65; else mindriver=575.51; fi
-echo "{\"version\": \"$ver\", \"source\": \"coderai build\", \"archs\": \"$ARCHS\", \"cuda\": \"$cudafull\", \"portable\": true}" > "$PREFIX/stage/BUILD.json"
-cudalib=$(dirname "$(dirname "$(command -v nvcc)")")/lib64
-"$PREFIX/venv/bin/python" tools/packaging/collect_libs.py --binary build/strata --search "$cudalib" --out "$PREFIX/stage" --also 'libcublasLt.so*'
-arch_args=""; for a in $(echo "$ARCHS" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
-"$PREFIX/venv/bin/python" tools/packaging/package_engine.py --src "$PREFIX/stage" --backend cuda --version "$ver" \
-  --out "$PREFIX/components/engine" $arch_args --arch "compute_$last" --min-driver nvidia=$mindriver \
-  --variant "cuda$cudamajor" --platform linux-x86_64 --build-id "coderai-${REF}-cuda${cudafull}" \
-  --include SYSTEM-LIBS.txt --include 'libstrata_kq*'
-for d in "$PREFIX"/components/engine/*/; do "$PREFIX/venv/bin/python" tools/packaging/package_engine.py --verify "$d"; done
 rm -rf "$PREFIX/out" "$PREFIX/terminal"
-STRATA_BUILD_COMMIT="$REF" python3 tools/packaging/package_terminal.py --out "$PREFIX/out" --cache "$PREFIX/cache"
+STRATA_BUILD_COMMIT="$REF" "$PYTHON" tools/packaging/package_terminal.py --out "$PREFIX/out" --cache "$PREFIX/cache"
 mkdir -p "$PREFIX/terminal.tmp"
 tar -xzf "$PREFIX"/out/strata-terminal-*-linux-x86_64.tar.gz -C "$PREFIX/terminal.tmp"
 mv "$PREFIX"/terminal.tmp/strata-terminal-* "$PREFIX/terminal"; rmdir "$PREFIX/terminal.tmp"
 "$PREFIX/terminal/bin/strata" --version
-rm -rf "$PREFIX/stage" "$PREFIX/out" "$SRC/build"
-echo "{\"engine\": \"strata\", \"repo\": \"$REPO\", \"ref\": \"$REF\", \"archs\": \"$ARCHS\", \"cuda\": \"$cudafull\", \"version\": \"$ver\"}" > "$PREFIX/CODERAI_BUILD.json"
+rm -rf "$PREFIX/out" "$PREFIX/out-engine" "$PREFIX/out-q4lite" "$PREFIX/cache" \
+  "$PREFIX/build-engine" "$PREFIX/build-q4lite" "$PREFIX/build-q4lite-host" "$PREFIX/build-vision-q4lite" \
+  "$SRC"/build-vision-* "$SRC/symbols"
+echo "{\"engine\": \"strata\", \"repo\": \"$REPO\", \"ref\": \"$REF\", \"archs\": \"$ARCHS\", \"cuda\": \"$cudafull\", \"version\": \"$ver\", \"shapes\": [\"q4_lite\"]}" > "$PREFIX/CODERAI_BUILD.json"
 echo "STRATA_BUILT $PREFIX"

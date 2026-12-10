@@ -180,6 +180,11 @@ def ensure_service(cfg, model: str, ctx: Optional[int] = None,
             return svc["url"], svc["key"]
         if svc:
             _services.pop(svc_key, None)
+        if getattr(adapter, "exclusive", False):
+            for other in [k for k, s in _services.items()
+                          if k != svc_key and engine_key(s["cfg"]) == label]:
+                print(f"[{label}] stopping {other.split('::', 1)[-1]} to make room", flush=True)
+                stop_service(other)
 
         root = ensure_built(cfg)
         host = (getattr(cfg, "host", "127.0.0.1") or "127.0.0.1").strip()

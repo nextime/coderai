@@ -401,6 +401,44 @@ def test_the_worker_starts_waits_warms_and_stops_an_engine(tmp_path, monkeypatch
     assert proc.poll() is not None           # GONE, not just signalled
 
 
+def _two_models(tmp_path, monkeypatch, exclusive):
+    script = tmp_path / "srv.py"
+    script.write_text(SERVER)
+    fake = _FakeAdapter(script)
+    fake.exclusive = exclusive
+    monkeypatch.setattr(w, "adapter_for", lambda cfg: fake)
+    cfg = C.StrataConfig(install_dir=str(tmp_path), ready_timeout_s=30)
+    a, b = str(tmp_path / "a.gguf"), str(tmp_path / "b.gguf")
+    w.ensure_service(cfg, a, model_name="a")
+    first = w._services[w.service_key(cfg, a)]["proc"]
+    w.ensure_service(cfg, b, model_name="b")
+    return cfg, a, b, first
+
+
+def test_an_exclusive_engine_stops_the_last_model_before_starting_the_next(tmp_path, monkeypatch):
+    # zeiss 2026-12-09: Qwen4 (foreground server) still held the card when
+    # Flash-Next (strata launch) started, and Flash-Next died out of VRAM.
+    cfg, a, b, first = _two_models(tmp_path, monkeypatch, exclusive=True)
+    try:
+        assert first.poll() is not None
+        assert w.service_key(cfg, a) not in w._services
+    finally:
+        w.stop_all()
+
+
+def test_an_engine_that_shares_the_card_keeps_both_models(tmp_path, monkeypatch):
+    cfg, a, b, first = _two_models(tmp_path, monkeypatch, exclusive=False)
+    try:
+        assert first.poll() is None
+        assert w.service_key(cfg, a) in w._services
+    finally:
+        w.stop_all()
+
+
+def test_strata_is_exclusive():
+    assert adapter_for("strata").exclusive
+
+
 def test_an_engine_that_dies_before_ready_reports_its_last_output(tmp_path, monkeypatch):
     script = tmp_path / "die.py"
     script.write_text("print('cannot open the model store'); raise SystemExit(3)\n")

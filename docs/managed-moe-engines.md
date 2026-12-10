@@ -104,9 +104,10 @@ One script per engine, in `packaging/engines/`. A host runs it on first use, and
 image runs the same script at build time:
 
 - **`strata.sh`**
-  - Follows Strata's own `tools/docker/Dockerfile.src`.
-  - Compiles the engine for the listed archs as a fat binary, plus PTX for the last arch.
-  - Packages the engine as a component and builds the Terminal (the launcher) with a venv.
+  - Runs Strata's own release script (`tools/packaging/build_cuda_linux.sh`) twice from one checkout: the Strata engine, and the **q4_lite shape engine** (`SHAPE=q4_lite`) that runs Qwen4-35B-A3B. The shape engine is a component of its own under `components/shapes/q4_lite/`.
+  - Compiles each engine for the listed archs as a fat binary, plus PTX for the last arch. The CUDA variant follows `nvcc` (CUDA 13 → `cuda13`).
+  - Links with `$ORIGIN` as the library path: Strata's packager refuses a program that looks for libraries in the build machine's CUDA folder.
+  - Builds the Terminal (the launcher) from the same checkout.
 - **`qwenflash.sh`**
   - Creates a venv with torch, the vendored ExLlamaV3 and the three offload extensions.
   - Compiles the extensions into the place the server's own `QWEN_PREBUILT_EXT=1` loads them from, so the runtime needs no compiler.
@@ -123,6 +124,11 @@ The pod images build for `80;86;89;90` (A100, Ampere workstation cards, Ada, Hop
   - The launcher prepares the model (packs, tokenizer, run config), starts the server in the background and returns. coderai stops it with `strata launch --stop`.
   - Every launch is **offline** (`STRATA_OFFLINE=1`) unless a drafter is configured. Otherwise Strata would fetch a signed engine, the model and a drafter by itself.
   - A split GGUF is named by its first shard; Strata is given the folder.
+- **Qwen4-35B-A3B on Strata** (any GGUF whose `general.architecture` is `qwen4exp`) takes another path, because `strata launch --model-path` refuses every Qwen4 quant Strata has not fingerprinted (a Q4_K_M, a fine-tune, an abliterated build).
+  - The first launch runs `strata install --family qwen4-35b-a3b --model UD-Q4_K_XL` with the model's files named by role (`--gguf-file shard1=…`, `shard2=…`: shard 2 holds the PLE n-gram table; a single file is both) and `--prepared-beside-files`. That is Strata's own "use my files" path. It writes a run config, a pack (under `data_dir`) and the 40-block trunk view, **about 23 GB, next to the model's files**: plan the disk for it.
+  - The server (`terminal/serve/server.py --config <run config>`) then runs in the foreground. It ties its engine to itself, so stopping it stops the engine. Later launches skip the set-up unless the context changed.
+  - The model folder should hold that one model: give each model its own folder (hardlinks to shared files are fine).
+  - Drafting and pictures are off. Measured on a 3090 with 54 GB RAM (Q4_K_M): about 7 minutes to start, 23.5 GB of VRAM, decode 63 tok/s once the expert cache is warm (the first requests are much slower).
 - **lean-qwenflash** runs `qwen_server.py`. Three of its defaults are corrected through the variables it already reads:
   - **Memory guards:** its guards kill it past 16 GB of VRAM (counting the whole card) and 16 GB of cgroup memory (page cache included). The limits are set from the card and the host, or from `vram_limit_gb` / `ram_limit_gb`.
   - **Reader threads:** they are pinned to CPUs 2-11 by default, and are fitted to the CPUs the process is actually given.

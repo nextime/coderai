@@ -28,6 +28,11 @@ class EngineAdapter:
 
     health_path = "/health"
 
+    #: One model on the card at a time: starting a model stops every other
+    #: service of this engine first. Set by engines whose models each want the
+    #: whole GPU and whose launches do not replace one another by themselves.
+    exclusive = False
+
     def built(self, cfg, root: Path) -> bool:
         raise NotImplementedError
 

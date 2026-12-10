@@ -1287,11 +1287,15 @@ class StrataConfig(ManagedEngineConfig):
     ENGINE_LABEL = "Strata"
 
     repo_url: str = "https://github.com/Niko1221/Strata"
-    git_ref: str = "c234774038d1c9249cb33637d27b895d47b39786"
+    # v0.2.29 (engine 0.1.77): the q4_lite shape engine for Qwen4-35B-A3B is built beside the main one.
+    git_ref: str = "3f72fa282604d2405e00a73c928c5076bc0c0df0"
     parallel: int = 4
     # off | mtp | dflash2 -- the speculative drafter. Anything but off needs its
     # files on disk (or a download Strata makes on first start).
     drafting: str = "off"
+    # Qwen4 (q4_lite) with drafting "mtp": the draft tokens per verify window
+    # (`--spec K`). 0 = Strata's default (3).
+    draft_tokens: int = 0
     # The KV cache format: int8 (Strata's default) | k8v4 | q4_0 | fp16 (| fp8 | k8v8).
     # Blank = Strata's default. Past the model's trained context Strata adds rope
     # scaling itself (e.g. --context 512k on Qwen3.8-Flash-Next's 256K).

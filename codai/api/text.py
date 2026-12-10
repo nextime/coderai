@@ -2862,6 +2862,14 @@ def _chat_passthrough(request, want_think=None) -> Optional[Dict]:
             want_think = getattr(request, "enable_thinking", None)
         if want_think is not None and "chat_template_kwargs" not in out:
             out["chat_template_kwargs"] = {"enable_thinking": bool(want_think)}
+        # The caller's reasoning LEVEL travels too. coderai reads the field
+        # ("none"/"off" also hides the reasoning channel), but only the engine
+        # can act on low/high/xhigh: Strata's server reads `reasoning_effort`
+        # per request, and so does vLLM. Consumed and never forwarded, a request
+        # could not change how much a served model thinks.
+        effort = getattr(request, "reasoning_effort", None)
+        if isinstance(effort, str) and effort.strip() and "reasoning_effort" not in out:
+            out["reasoning_effort"] = effort.strip().lower()
         return out or None
     except Exception:
         # A request that cannot be inspected is still a request to serve.

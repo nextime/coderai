@@ -208,3 +208,13 @@ def test_a_success_raises_nothing():
         status_code = 200
 
     VllmBackend._raise_for_status(_R())
+
+
+def test_the_reasoning_level_reaches_the_engine():
+    """zeiss 2026-12-09: Strata's server takes `reasoning_effort` (off | low | high |
+    xhigh) per request, but coderai consumed the field and forwarded nothing, so a
+    request could not set how much a Qwen4 model on Strata thinks."""
+    from codai.api.text import _chat_passthrough
+    assert _chat_passthrough(_req(reasoning_effort="High")) == {"reasoning_effort": "high"}
+    assert _chat_passthrough(_req(reasoning_effort="off"))["reasoning_effort"] == "off"
+    assert _chat_passthrough(_req(reasoning_effort="")) is None

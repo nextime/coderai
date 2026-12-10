@@ -17,12 +17,18 @@ serves must be the files coderai was given.
 import json
 import os
 import re
+import shlex
+import sys
 import time
 from pathlib import Path
 from typing import List, Optional
 
 from codai.api.engines.base import EngineAdapter, Launch, packaging_script, run
 from codai.models.proc_mem import RAM_SELF_SIZED_ENV
+
+
+def _sh(arg) -> str:
+    return shlex.quote(str(arg))
 
 
 def _slug(text: str) -> str:
@@ -220,7 +226,144 @@ def cgroup_limit_gib(cfg) -> Optional[float]:
     return round(avail - keep, 2)
 
 
+#: Qwen4-35B-A3B (``qwen4exp``) runs on Strata's q4_lite shape engine, a
+#: component of its own (components/shapes/q4_lite). Strata's quick launch only
+#: takes the Qwen4 builds it has fingerprinted, so a GGUF of another quant mix or
+#: a fine-tune (Q4_K_M, abliterated, ...) is set up the way Strata's own "use my
+#: files" path does it: ``strata install`` with the files named by role, run as
+#: the GGUF build of the family, which writes the 40-block trunk view and the
+#: pack once (``--prepared-beside-files``: next to the model's files) and a run
+#: config; the server then runs that config in the foreground.
+QWEN4_ARCH = "qwen4exp"
+QWEN4_FAMILY = "qwen4-35b-a3b"
+QWEN4_AS_BUILD = "UD-Q4_K_XL"
+_SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+#: Qwen4-35B-A3B's trunk. Qwen3.8-Flash-Next is ``qwen4exp`` too (48 blocks), so
+#: the architecture alone does not tell them apart; the q4_lite shape is 40 blocks
+#: (+ the in-file MTP block, which `nextn` counts).
+QWEN4_TRUNK_BLOCKS = 40
+
+
+def is_qwen4(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    from codai.backends.gguf_mtp import read_layout
+    layout = read_layout(str(path)) or {}
+    if layout.get("arch") != QWEN4_ARCH:
+        return False
+    try:
+        return int(layout.get("block_count") or 0) - int(layout.get("nextn") or 0) == QWEN4_TRUNK_BLOCKS
+    except (TypeError, ValueError):
+        return False
+
+
+def qwen4_files(path: Path) -> dict:
+    """The files of a Qwen4 GGUF by Strata's roles: shard1 (the model) and shard2
+    (the one holding the PLE n-gram table). A single file is both, unless a
+    ``ple.gguf`` sits beside it: the PLE table on its own, which Strata reads with
+    direct I/O on every prompt token. Kept on fast storage while the whole file
+    stays on a slow disk, it lets a long prompt run at GPU speed (zeiss, 2026-12-09:
+    60-100 tok/s with the table on a hard disk, ~3,700 tok/s with it on NVMe)."""
+    m = _SHARD.search(path.name)
+    if not m:
+        ple = path.with_name("ple.gguf")
+        return {"shard1": path, "shard2": ple if ple.is_file() else path}
+    if m.group(2) != "00002":
+        raise RuntimeError(f"strata: a Qwen4 GGUF in {int(m.group(2))} shards is not a "
+                           f"layout Strata reads (it takes one file, or two shards)")
+    stem = path.name[:m.start()]
+    files = {"shard1": path.with_name(f"{stem}-00001-of-00002.gguf"),
+             "shard2": path.with_name(f"{stem}-00002-of-00002.gguf")}
+    for f in files.values():
+        if not f.is_file():
+            raise RuntimeError(f"strata: {f} is missing")
+    return files
+
+
+def qwen4_label(name: str) -> str:
+    """The name Strata lists the model under: the model's file or alias, without
+    folders, shard suffix or extension."""
+    base = Path(name or "model").name
+    base = _SHARD.sub("", base)
+    base = re.sub(r"\.gguf$", "", base, flags=re.I)
+    return re.sub(r"[^a-z0-9.-]+", "-", base.lower()).strip("-")[:64] or "model"
+
+
+def qwen4_run_config(root: Path, label: str) -> Path:
+    """Where `strata install` writes the run config: its own install folder (the
+    Terminal's parent). It refuses a STRATA_INSTALL_DIR that holds no installer."""
+    return root / "install" / f"strata-{QWEN4_FAMILY}-custom-{label}.json"
+
+
+def qwen4_needs_install(run_config: Path, ctx: int) -> bool:
+    """Set up again when there is no run config yet or it was written for another context."""
+    try:
+        args = json.loads(run_config.read_text()).get("args") or []
+    except (OSError, ValueError):
+        return True
+    try:
+        return int(args[args.index("--max-context") + 1]) != int(ctx)
+    except (ValueError, IndexError):
+        return True
+
+
+def qwen4_mtp_source(files: dict) -> Optional[Path]:
+    """What the MTP draft layer is built from: the model's own block (shard 1 carries
+    `blk.40` when its GGUF counts a nextn layer), else a sidecar `mtp-*.gguf` in the
+    model's folder (Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`). None: neither."""
+    from codai.backends.gguf_mtp import read_layout
+    try:
+        if int((read_layout(str(files["shard1"])) or {}).get("nextn") or 0) > 0:
+            return files["shard1"]
+    except (TypeError, ValueError):
+        pass
+    side = sorted(p for p in files["shard1"].parent.glob("mtp-*.gguf") if p.is_file())
+    return side[0] if side else None
+
+
+def qwen4_mtp_dir(files: dict, source: Path) -> Path:
+    """Where the drafter's runtime goes: beside the model, one per source."""
+    folder = files["shard1"].parent
+    return folder / ("mtp-rt-blk40" if source == files["shard1"] else "mtp-rt-q8")
+
+
+def qwen4_configure(run_config, kv: str = "", mtp: str = "", spec_k: int = 0) -> None:
+    """Apply the model's coderai settings to the run config Strata wrote: the KV
+    cache format and the MTP draft layer (run-config keys the server turns into
+    `--mtp <rt> --spec K --spec-min-p 0.5` at the start). Without MTP the engine
+    drafts by lookup (`--spec 2`, which its native pack needs anyway)."""
+    path = Path(run_config)
+    cfg = json.loads(path.read_text())
+    args = list(cfg.get("args") or [])
+    kv = (kv or "").strip().lower()
+    if kv:
+        if "--kv" in args:
+            args[args.index("--kv") + 1] = kv
+        else:
+            args += ["--kv", kv]
+    cfg["args"] = args
+    if mtp:
+        cfg["qwen4_mtp"] = str(mtp)
+        cfg["qwen4_mtp_mode"] = "on"
+        cfg["qwen4_mtp_spec"] = int(spec_k) if int(spec_k or 0) > 0 else 3
+    else:
+        for k in ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_mtp_spec"):
+            cfg.pop(k, None)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=1))
+    os.replace(tmp, path)
+
+
 class StrataAdapter(EngineAdapter):
+
+    # `strata launch` replaces its own previous launch, but a Qwen4 server
+    # (foreground, q4_lite) and a launch know nothing of each other: switching
+    # between them loaded the new model on top of the old one and ran out of
+    # VRAM (zeiss, 2026-12-09, Qwen4 -> Flash-Next: cudaMalloc for the weight
+    # arena failed with 244 MiB free). Each wants the whole card.
+    exclusive = True
 
     def _cli(self, root: Path) -> Path:
         return root / "terminal" / "bin" / "strata"
@@ -263,11 +406,35 @@ class StrataAdapter(EngineAdapter):
         env[RAM_SELF_SIZED_ENV] = "1"
         return env
 
+    def _memory(self, cfg, root: Path, state: Path, key: str, name: str):
+        """The launch environment and, where one applies, the memory cgroup to start in."""
+        if not use_cgroup(cfg):
+            return self._env(cfg, root, state, key), None
+        # The kernel holds the reserve: Strata gets the RAM available now
+        # minus ram_keep_gb as a cgroup limit, its file cache included. Inside
+        # it, its own headroom only has to cover its working set, and parking
+        # stops at Strata's own floors (they are measured in the group).
+        from codai.models import engine_cgroup
+        limit = cgroup_limit_gib(cfg)
+        if limit is None or limit < 2:
+            raise RuntimeError(f"strata: only {limit} GiB would be left for it after the "
+                               f"{ram_keep_gib(cfg)} GiB reserve")
+        group = engine_cgroup.prepare(f"strata-{_slug(name)}", int(limit * engine_cgroup.GiB))
+        keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
+        env = self._env(cfg, root, state, key, keep=keep, planned=True)
+        print(f"[strata] memory cgroup {group}: limit {limit:g} GiB (available now minus "
+              f"the {ram_keep_gib(cfg):g} GiB reserve), no swap; Strata keeps {keep:g} GiB "
+              f"of it for its own working set", flush=True)
+        return env, group
+
     def launch(self, cfg, root: Path, *, model: str, host: str, port: int, key: str,
                ctx: Optional[int], model_name: str, entry: dict) -> Launch:
         if not model:
             raise RuntimeError("strata serves local model files and none resolved")
         path = Path(os.path.expanduser(model))
+        if is_qwen4(path):
+            return self._launch_qwen4(cfg, root, path=path, host=host, port=port, key=key,
+                                      ctx=ctx, model_name=model_name)
         # A split GGUF is named by its first shard; Strata takes the folder.
         model_path = path.parent if path.is_file() and re.search(r"-0000\d-of-\d{5}\.gguf$", path.name) else path
         if not model_path.exists():
@@ -286,27 +453,9 @@ class StrataAdapter(EngineAdapter):
         kv = (getattr(cfg, "kv", "") or "").strip().lower()
         if kv:
             argv += ["--kv", kv]
-        group = None
-        if use_cgroup(cfg):
-            # The kernel holds the reserve: Strata gets the RAM available now
-            # minus ram_keep_gb as a cgroup limit, its file cache included. Inside
-            # it, its own headroom only has to cover its working set, and parking
-            # stops at Strata's own floors (they are measured in the group).
-            from codai.models import engine_cgroup
-            limit = cgroup_limit_gib(cfg)
-            if limit is None or limit < 2:
-                raise RuntimeError(f"strata: only {limit} GiB would be left for it after the "
-                                   f"{ram_keep_gib(cfg)} GiB reserve")
-            group = engine_cgroup.prepare(f"strata-{_slug(model_name or path.name)}",
-                                          int(limit * engine_cgroup.GiB))
-            keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
-            env = self._env(cfg, root, state, key, keep=keep, planned=True)
-            print(f"[strata] memory cgroup {group}: limit {limit:g} GiB (available now minus "
-                  f"the {ram_keep_gib(cfg):g} GiB reserve), no swap; Strata keeps {keep:g} GiB "
-                  f"of it for its own working set", flush=True)
-        else:
+        env, group = self._memory(cfg, root, state, key, model_name or path.name)
+        if group is None:
             argv += _park_floor_args(cfg)
-            env = self._env(cfg, root, state, key)
         guarded = env.get("STRATA_RAM_KEEP_GIB")
         if guarded is not None and previous_run_died(state):
             print(f"[strata] the previous run ended without a stop (killed): this "
@@ -318,6 +467,80 @@ class StrataAdapter(EngineAdapter):
             pass
         return Launch(argv=argv, env=env, cwd=state, detached=True,
                       extra={"state": str(state)}, cgroup=group)
+
+    def _launch_qwen4(self, cfg, root: Path, *, path: Path, host: str, port: int, key: str,
+                      ctx: Optional[int], model_name: str) -> Launch:
+        files = qwen4_files(path)
+        name = model_name or path.name
+        label = qwen4_label(name)
+        state = self._state(cfg, root, name)
+        for sub in ("install", "state", "config"):
+            (state / sub).mkdir(parents=True, exist_ok=True)
+        data = Path(getattr(cfg, "data_dir", "") or (root / "Strata-data")).expanduser()
+        data.mkdir(parents=True, exist_ok=True)
+        ctx = int(ctx or cfg.ctx)
+        run_config = qwen4_run_config(root, label)
+        env, group = self._memory(cfg, root, state, key, name)
+        env.pop("STRATA_INSTALL_DIR", None)
+        env["STRATA_API_KEY"] = key
+        term = root / "terminal"
+        # The server runs on the Terminal's own CPython: coderai's PYTHONHOME would
+        # point it at coderai's stdlib, and it dies before reading its config.
+        serve = ["env", "-u", "PYTHONHOME", "-u", "PYTHONPATH",
+                 str(term / "python" / "bin" / "python3"), str(term / "serve" / "server.py"),
+                 "--engine", "strata", "--config", str(run_config), "--host", host,
+                 "--port", str(port), "--parallel", str(max(1, int(cfg.parallel or 1)))]
+        steps = []
+        if qwen4_needs_install(run_config, ctx):
+            install = [str(self._cli(root)), "install", "--family", QWEN4_FAMILY,
+                       "--model", QWEN4_AS_BUILD, "--gguf-dir", str(path.parent),
+                       "--gguf-file", f"shard1={files['shard1']}",
+                       "--gguf-file", f"shard2={files['shard2']}",
+                       "--prepared-beside-files", "--custom-label", label,
+                       "--data-dir", str(data), "--mtp", "off", "--vision", "no",
+                       "--context", str(ctx), "--yes", "--no-start", "--output", "human"]
+            steps.append(install)
+            print(f"[strata] {name}: setting up {path.name} for the q4_lite engine first "
+                  f"(once; the trunk view is written beside the model's files)", flush=True)
+        drafting = (getattr(cfg, "drafting", "") or "off").strip().lower()
+        mtp = ""
+        if drafting == "mtp":
+            source = qwen4_mtp_source(files)
+            if source is None:
+                raise RuntimeError(
+                    f"strata: drafting is mtp but {path.name} carries no MTP block and its "
+                    f"folder has no mtp-*.gguf sidecar; put Unsloth's "
+                    f"MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf there, or set drafting off (lookup)")
+            rt = qwen4_mtp_dir(files, source)
+            mtp = str(rt)
+            if not (rt / "dense.bin").is_file():
+                steps.append(["env", "-u", "PYTHONHOME", "-u", "PYTHONPATH",
+                              str(term / "python" / "bin" / "python3"),
+                              str(term / "tools" / "qwen4_mtp_rt.py"), "--gguf", str(source),
+                              "--out", str(rt), "--experts", "native"])
+                print(f"[strata] {name}: building the MTP draft layer from {source.name} "
+                      f"(once, beside the model)", flush=True)
+        elif drafting not in ("off", "lookup", "ngram", ""):
+            raise RuntimeError(f"strata: drafting for Qwen4 is off (lookup) or mtp (got {drafting!r})")
+        app = Path(__file__).resolve().parents[3]
+        steps.append([sys.executable, "-c",
+                      "import sys; sys.path.insert(0, sys.argv[1]); "
+                      "from codai.api.engines.strata import qwen4_configure; "
+                      "qwen4_configure(*sys.argv[2:5], int(sys.argv[5]))",
+                      str(app), str(run_config), str(getattr(cfg, "kv", "") or ""), mtp,
+                      str(int(getattr(cfg, "draft_tokens", 0) or 0))])
+        # One process for the worker to watch: the set-up (minutes, once: the trunk
+        # view is ~23 GB written beside the files), the settings, then the server.
+        argv = ["sh", "-c", " && ".join(" ".join(_sh(a) for a in st) for st in steps)
+                + " && exec " + " ".join(_sh(a) for a in serve)]
+        try:
+            (state / RUN_MARK).write_text(json.dumps({"started": time.time(), "stopped": False}))
+        except OSError:
+            pass
+        # Foreground: the server ties its engine to itself (PR_SET_PDEATHSIG), so
+        # stopping the server stops the engine.
+        return Launch(argv=argv, env=env, cwd=term, detached=False, extra={"state": str(state), "qwen4": True},
+                      cgroup=group)
 
     def stop_argv(self, cfg, root: Path, launch: Launch) -> Optional[List[str]]:
         # coderai stopping it is the one clean end: anything else was a death.
