@@ -5993,6 +5993,21 @@ class MultiModelManager:
                     self._external_busy[key] = n
                 else:
                     self._external_busy.pop(key, None)
+            self._stamp_served(key)
+
+    def _stamp_served(self, key: str) -> None:
+        """A request on ``key`` just ended: its idle time starts now.
+
+        ``_last_used`` was stamped only when a request began, so a long one
+        counted as idle time. zeiss, 2026-12-11: a 25-minute turn (a 395K-token
+        prompt read cold, then the answer) left Flash-Next "untouched for
+        30 min" six minutes after it answered, and the idle unload threw away
+        the conversation the next turn needed. A key never stamped stays
+        unstamped (unload_idle_models leaves those alone on purpose).
+        """
+        last_used = getattr(self, "_last_used", None)
+        if last_used is not None and last_used.get(key):
+            last_used[key] = time.monotonic()
 
     def _wait_until_idle(self, key: str, timeout: float = None) -> bool:
         """Block until no instance of `key` is busy. Returns whether it went idle.
@@ -7823,6 +7838,7 @@ class MultiModelManager:
         pool = self.model_pools.get(model_key)
         if pool:
             pool.release(instance_idx)
+        self._stamp_served(model_key)
     
     def get_model(self, key: str) -> Optional[ModelManager]:
         """Get a model manager by key."""
