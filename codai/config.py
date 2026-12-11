@@ -1336,6 +1336,14 @@ class StrataConfig(ManagedEngineConfig):
     # run_oci.sh --engine-cgroup). "auto": used when there is one; "on": refuse
     # to launch without one; "off": never.
     ram_cgroup: str = "auto"
+    # A fixed size for that cgroup, in GiB, instead of "available now minus
+    # ram_keep_gb" (0 = that). The available figure depends on what the rest of
+    # the host happens to hold at launch: on zeiss (2026-12-10) it gave Strata
+    # 25 GiB and 1.4 tok/s on a 378K-token conversation, where a fixed 46 GiB
+    # (8.8 GiB left on a 54.8 GiB host) measured 4.6-6.1 tok/s. The rest of the
+    # host then has what is left of the RAM; idle pages go to swap. It must
+    # still leave ram_keep_gb of the host's total RAM, or the launch refuses.
+    ram_cgroup_gb: float = 0.0
 
 
 @dataclass

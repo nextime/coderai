@@ -99,3 +99,35 @@ def test_the_relaunch_guard_works_inside_the_group(delegated, tmp_path):
     launch = _launch(StrataConfig(ram_keep_gb="8", data_dir=str(tmp_path / "d")), tmp_path)
     # limit 30, the dead run held 20: keep 10 so the copy is no bigger
     assert launch.env["STRATA_RAM_KEEP_GIB"] == "10"
+
+
+# zeiss, 2026-12-10: "available now minus 8" gave Strata 25 GiB (1.4 tok/s on a
+# 378K-token conversation); a fixed 46 GiB measured 4.6-6.1 tok/s.
+
+def test_a_fixed_size_overrides_the_available_figure(delegated, monkeypatch):
+    monkeypatch.setattr(strata, "_mem_total_gib", lambda: 54.8)
+    assert cgroup_limit_gib(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=46)) == 46.0
+    assert "ram_cgroup_gb" in _FIELDS
+
+
+def test_the_fixed_group_is_that_size(delegated, tmp_path, monkeypatch):
+    monkeypatch.setattr(strata, "_mem_total_gib", lambda: 54.8)
+    launch = _launch(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=46,
+                                  data_dir=str(tmp_path / "d")), tmp_path)
+    assert int((launch.cgroup / "memory.max").read_text()) == 46 * engine_cgroup.GiB
+    assert launch.env["STRATA_RAM_KEEP_GIB"] == "5"
+
+
+def test_a_fixed_size_must_leave_the_reserve(delegated, monkeypatch):
+    monkeypatch.setattr(strata, "_mem_total_gib", lambda: 54.8)
+    with pytest.raises(RuntimeError, match="ram_cgroup_gb"):
+        cgroup_limit_gib(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=50))
+
+
+def test_zero_keeps_available_minus_the_reserve(delegated):
+    assert cgroup_limit_gib(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=0)) == 30.0
+
+
+def test_a_bad_fixed_size_refuses(delegated):
+    with pytest.raises(RuntimeError, match="ram_cgroup_gb"):
+        cgroup_limit_gib(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=-1))

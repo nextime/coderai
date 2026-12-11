@@ -220,10 +220,40 @@ def cgroup_limit_gib(cfg) -> Optional[float]:
     inside it (it reads its group's memory.max), and its file cache is charged
     to it, so the reserve is enforced by the kernel rather than estimated.
     """
+    fixed = fixed_cgroup_gib(cfg)
+    if fixed:
+        keep, total = ram_keep_gib(cfg), _mem_total_gib()
+        if keep is not None and total is not None and fixed > total - keep:
+            raise RuntimeError(f"strata: ram_cgroup_gb {fixed:g} would leave less than the "
+                               f"{keep:g} GiB reserve of the host's {total:g} GiB")
+        return fixed
     keep, avail = ram_keep_gib(cfg), _mem_available_gib()
     if keep is None or avail is None:
         return None
     return round(avail - keep, 2)
+
+
+def fixed_cgroup_gib(cfg) -> float:
+    """``ram_cgroup_gb``: a fixed size for Strata's cgroup, 0 = available minus the reserve."""
+    try:
+        v = float(getattr(cfg, "ram_cgroup_gb", 0) or 0)
+    except (TypeError, ValueError):
+        raise RuntimeError("strata: ram_cgroup_gb must be a number of GiB") from None
+    if v < 0:
+        raise RuntimeError(f"strata: ram_cgroup_gb must be >= 0 (got {v:g})")
+    return v
+
+
+def _mem_total_gib() -> Optional[float]:
+    """The host's RAM (MemTotal), in GiB; None when it cannot be read."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / 2**20, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 #: Qwen4-35B-A3B (``qwen4exp``) runs on Strata's q4_lite shape engine, a
@@ -422,9 +452,10 @@ class StrataAdapter(EngineAdapter):
         group = engine_cgroup.prepare(f"strata-{_slug(name)}", int(limit * engine_cgroup.GiB))
         keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
         env = self._env(cfg, root, state, key, keep=keep, planned=True)
-        print(f"[strata] memory cgroup {group}: limit {limit:g} GiB (available now minus "
-              f"the {ram_keep_gib(cfg):g} GiB reserve), no swap; Strata keeps {keep:g} GiB "
-              f"of it for its own working set", flush=True)
+        how = ("fixed by ram_cgroup_gb" if fixed_cgroup_gib(cfg)
+               else f"available now minus the {ram_keep_gib(cfg):g} GiB reserve")
+        print(f"[strata] memory cgroup {group}: limit {limit:g} GiB ({how}), no swap; "
+              f"Strata keeps {keep:g} GiB of it for its own working set", flush=True)
         return env, group
 
     def launch(self, cfg, root: Path, *, model: str, host: str, port: int, key: str,
