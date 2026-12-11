@@ -1583,6 +1583,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             # the manager's load lock.
             _candidate = await asyncio.to_thread(
                 multi_model_manager.get_model_for_request, requested_model)
+            _instance_idx = _hold_loaded(_model_key, _candidate)
         if _candidate is None and model_manager.backend is not None:
             _candidate = model_manager
         # Validate the candidate has a working backend before accepting it
@@ -4087,6 +4088,25 @@ from codai.pydantic.textrequest import CompletionRequest
 
 
 @router.post("/v1/completions", summary="Legacy text completions")
+def _hold_loaded(model_key, obj):
+    """The request that LOADED its model holds it like one that found it loaded.
+
+    Returns the instance index to release when the response ends, or None.
+    Without it the request that started a load was invisible to the idle
+    unload: zeiss, 2026-12-11, a Flash-Next turn that loaded the model and ran
+    30 minutes was unloaded (and cancelled) mid-answer.
+    """
+    if not model_key or obj is None:
+        return None
+    acq = multi_model_manager.acquire_model_instance(model_key)
+    if not acq:
+        return None
+    if acq[1] is not obj:
+        multi_model_manager.release_model_instance(model_key, acq[0])
+        return None
+    return acq[0]
+
+
 async def completions(request: CompletionRequest):
     """Legacy text completions endpoint (for backward compatibility)."""
     # Get the model for this request
@@ -4118,6 +4138,7 @@ async def completions(request: CompletionRequest):
         # Off the loop: this can load the model (see chat_completions).
         mm = await asyncio.to_thread(
             multi_model_manager.get_model_for_request, requested_model)
+        _instance_idx = _hold_loaded(_model_key, mm)
 
     def _release_instance():
         if _instance_idx is not None and _model_key:

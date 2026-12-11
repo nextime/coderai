@@ -13,6 +13,8 @@ from codai.models.manager import MultiModelManager
 
 
 class _Pool:
+    count = 1
+
     def __init__(self):
         self.released = []
 
@@ -78,3 +80,50 @@ def test_a_never_stamped_key_stays_unstamped():
     with m.external_busy(KEY):
         pass
     assert KEY not in m._last_used
+
+
+# zeiss, 2026-12-11 07:09: the 0.6.119 stamp was not enough. A managed engine
+# (Strata) is one object in ``models`` with no instance pool, so its requests
+# were never counted as busy: the idle unload took Flash-Next 30 minutes into a
+# turn and the engine drain cancelled the answer.
+
+class _Serving(_M):
+    acquire_model_instance = MultiModelManager.acquire_model_instance
+    _serving_change = MultiModelManager._serving_change
+    _is_serving = MultiModelManager._is_serving
+
+    def __init__(self):
+        super().__init__()
+        self.models = {}
+
+
+def test_a_request_on_a_poolless_model_blocks_the_idle_unload():
+    m = _Serving()
+    m.models[KEY] = object()
+    m._last_used[KEY] = time.monotonic() - 31 * 60       # began 31 min ago
+    idx, obj = m.acquire_model_instance(KEY)
+    assert obj is m.models[KEY]
+    assert m.unload_idle_models(30 * 60) == []           # still answering
+    m.release_model_instance(KEY, idx)
+    assert not m._is_serving(KEY)
+    assert m.unload_idle_models(30 * 60) == []           # clock restarted at the end
+
+
+def test_the_request_that_loaded_the_model_holds_it(monkeypatch):
+    import codai.api.text as text
+    m = _Serving()
+    obj = m.models[KEY] = object()
+    monkeypatch.setattr(text, "multi_model_manager", m)
+    idx = text._hold_loaded(KEY, obj)
+    assert idx == 0 and m._is_serving(KEY)
+    m.release_model_instance(KEY, idx)
+    assert not m._is_serving(KEY)
+
+
+def test_a_different_object_is_not_held(monkeypatch):
+    import codai.api.text as text
+    m = _Serving()
+    m.models[KEY] = object()
+    monkeypatch.setattr(text, "multi_model_manager", m)
+    assert text._hold_loaded(KEY, object()) is None
+    assert not m._is_serving(KEY)

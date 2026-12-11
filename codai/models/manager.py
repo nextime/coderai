@@ -6489,7 +6489,8 @@ class MultiModelManager:
             age = now - last
             if age < idle_seconds:
                 continue
-            if self._is_key_busy(key):
+            serving = getattr(self, "_is_serving", None)
+            if self._is_key_busy(key) or (serving is not None and serving(key)):
                 continue
             print(f"Idle unload: '{key}' has been untouched for {age / 60.0:.0f} min "
                   f"(limit {idle_seconds / 60.0:.0f} min) — freeing it")
@@ -7830,14 +7831,45 @@ class MultiModelManager:
             return pool.acquire(session_key=session_key)
         obj = self.models.get(model_key)
         if obj is not None:
+            self._serving_change(model_key, +1)
             return 0, obj
         return None
+
+    def _serving_change(self, key: str, delta: int) -> None:
+        """Count requests on a model that has no instance pool (a managed engine
+        such as Strata is one object in ``models``, not a pool).
+
+        Only the idle unload reads this count: a request that never released
+        would then keep its model from being idle-unloaded, never block a load
+        that needs the memory. zeiss, 2026-12-11: a 30-minute Flash-Next turn
+        had no pool ref-count, so the idle unload took the model mid-answer and
+        the engine drain cancelled the request.
+        """
+        lock = getattr(self, "_external_busy_lock", None)
+        if lock is None:
+            return
+        with lock:
+            serving = self.__dict__.setdefault("_serving", {})
+            n = serving.get(key, 0) + delta
+            if n > 0:
+                serving[key] = n
+            else:
+                serving.pop(key, None)
+
+    def _is_serving(self, key: str) -> bool:
+        lock = getattr(self, "_external_busy_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            return self.__dict__.get("_serving", {}).get(key, 0) > 0
 
     def release_model_instance(self, model_key: str, instance_idx: int) -> None:
         """Release a previously acquired instance, decrementing its ref-count."""
         pool = self.model_pools.get(model_key)
-        if pool:
+        if pool and pool.count > 0:
             pool.release(instance_idx)
+        else:
+            self._serving_change(model_key, -1)
         self._stamp_served(model_key)
     
     def get_model(self, key: str) -> Optional[ModelManager]:
