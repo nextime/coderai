@@ -17,7 +17,7 @@ one, nothing here does anything and the engine runs as before.
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 ENV = "CODERAI_ENGINE_CGROUP"
 GiB = 1 << 30
@@ -77,3 +77,117 @@ def joiner(grp: Path):
         with open(procs, "w") as f:
             f.write("0")   # 0 = the writing process itself
     return _join
+
+
+#: memory.high's default distance below memory.max. The band between them is
+#: where the kernel throttles the group's allocations to reclaim its own pages
+#: before the hard limit. It is a setting (``ram_cgroup_high_margin_gb``), not a
+#: constant: on zeiss (2026-12-08) a Strata group sat in that band for a whole
+#: run -- memory.events high in the millions -- and decoded 3-5x slower than
+#: unthrottled, while 0 (high = max) still reclaims inside the limit and risks
+#: only a contained OOM of the engine's own group.
+DEFAULT_HIGH_MARGIN_GIB = 0.5
+
+
+def _gib_setting(cfg, name: str, default: float, engine: str) -> float:
+    raw = getattr(cfg, name, default) if cfg is not None else default
+    try:
+        v = float(default if raw is None or raw == "" else raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(f"{engine}: {name} must be a number of GiB (got {raw!r})") from None
+    if v < 0:
+        raise RuntimeError(f"{engine}: {name} must be >= 0 (got {v:g})")
+    return v
+
+
+def high_margin_bytes(cfg, engine: str) -> int:
+    """``ram_cgroup_high_margin_gb`` in bytes: how far memory.high sits below
+    memory.max (0 = equal, no throttling band)."""
+    return int(_gib_setting(cfg, "ram_cgroup_high_margin_gb", DEFAULT_HIGH_MARGIN_GIB,
+                            engine) * GiB)
+
+
+def meminfo_gib(field: str) -> Optional[float]:
+    """A /proc/meminfo field in GiB (MemTotal, MemAvailable), None if unreadable."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(field + ":"):
+                    return round(int(line.split()[1]) / 2**20, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def keep_gib(cfg, engine: str) -> Optional[float]:
+    """``ram_keep_gb``: the GiB of host RAM the engine must leave to everything
+    else. "auto" = coderai's sibling reserve (none on a RunPod pod, which is the
+    engine's alone); "engine"/"off"/"" = no reserve; else a number."""
+    raw = str(getattr(cfg, "ram_keep_gb", "auto") if cfg is not None else "auto").strip().lower()
+    if raw in ("", "engine", "off", "none"):
+        return None
+    if raw == "auto":
+        if os.environ.get("RUNPOD_POD_ID"):
+            return None
+        from codai.models.host_ram import sibling_keep_gb
+        return sibling_keep_gb()
+    try:
+        v = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{engine}: ram_keep_gb must be auto, engine or a number of "
+                           f"GiB (got {raw!r})") from None
+    if v < 0:
+        raise RuntimeError(f"{engine}: ram_keep_gb must be >= 0 (got {v:g})")
+    return v
+
+
+def wanted(cfg, engine: str, default: str = "off") -> bool:
+    """``ram_cgroup``: "auto" = where a reserve applies and a delegated cgroup
+    exists; "on" = refuse to launch without one; "off" = never."""
+    raw = str(getattr(cfg, "ram_cgroup", default) if cfg is not None else default).strip().lower()
+    if raw in ("0", "off", "false", "no", ""):
+        return False
+    have = root() is not None
+    if raw in ("1", "on", "true", "yes"):
+        if not have:
+            raise RuntimeError(f"{engine}: ram_cgroup is on but {ENV} names no writable "
+                               f"cgroup v2 directory")
+        return True
+    if raw != "auto":
+        raise RuntimeError(f"{engine}: ram_cgroup must be auto, on or off (got {raw!r})")
+    return have and keep_gib(cfg, engine) is not None
+
+
+def limit_gib(cfg, engine: str) -> Optional[float]:
+    """The group's size: ``ram_cgroup_gb`` when set (refused if it would leave less
+    than ram_keep_gb of the host's total), else the RAM available now minus
+    ram_keep_gb. None when neither can be worked out."""
+    fixed = _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)
+    keep = keep_gib(cfg, engine)
+    if fixed:
+        total = meminfo_gib("MemTotal")
+        if keep is not None and total is not None and fixed > total - keep:
+            raise RuntimeError(f"{engine}: ram_cgroup_gb {fixed:g} would leave less than the "
+                               f"{keep:g} GiB reserve of the host's {total:g} GiB")
+        return fixed
+    avail = meminfo_gib("MemAvailable")
+    if keep is None or avail is None:
+        return None
+    return round(avail - keep, 2)
+
+
+def for_launch(cfg, engine: str, name: str, default: str = "off") -> Tuple[Optional[Path], str]:
+    """The group a launch of ``name`` should start in, and a line saying why;
+    ``(None, "")`` when the engine runs outside one."""
+    if not wanted(cfg, engine, default):
+        return None, ""
+    limit = limit_gib(cfg, engine)
+    if limit is None or limit < 2:
+        raise RuntimeError(f"{engine}: only {limit} GiB would be left for it after the "
+                           f"{keep_gib(cfg, engine)} GiB reserve")
+    margin = high_margin_bytes(cfg, engine)
+    grp = prepare(name, int(limit * GiB), high_margin=margin)
+    how = ("fixed by ram_cgroup_gb" if _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)
+           else f"available now minus the {keep_gib(cfg, engine):g} GiB reserve")
+    high = "memory.high = memory.max" if not margin else f"memory.high {margin / GiB:g} GiB below it"
+    return grp, f"memory cgroup {grp}: limit {limit:g} GiB ({how}), {high}, no swap"

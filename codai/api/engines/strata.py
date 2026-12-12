@@ -456,12 +456,15 @@ class StrataAdapter(EngineAdapter):
         if limit is None or limit < 2:
             raise RuntimeError(f"strata: only {limit} GiB would be left for it after the "
                                f"{ram_keep_gib(cfg)} GiB reserve")
-        group = engine_cgroup.prepare(f"strata-{_slug(name)}", int(limit * engine_cgroup.GiB))
+        group = engine_cgroup.prepare(f"strata-{_slug(name)}", int(limit * engine_cgroup.GiB),
+                                      high_margin=engine_cgroup.high_margin_bytes(cfg, "strata"))
         keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
         env = self._env(cfg, root, state, key, keep=keep, planned=True)
         how = ("fixed by ram_cgroup_gb" if fixed_cgroup_gib(cfg)
                else f"available now minus the {ram_keep_gib(cfg):g} GiB reserve")
-        print(f"[strata] memory cgroup {group}: limit {limit:g} GiB ({how}), no swap; "
+        margin = engine_cgroup.high_margin_bytes(cfg, "strata") / engine_cgroup.GiB
+        high = "memory.high = memory.max" if not margin else f"memory.high {margin:g} GiB below it"
+        print(f"[strata] memory cgroup {group}: limit {limit:g} GiB ({how}), {high}, no swap; "
               f"Strata keeps {keep:g} GiB of it for its own working set", flush=True)
         return env, group
 

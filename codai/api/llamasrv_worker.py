@@ -503,6 +503,17 @@ def resolve_service_key(cfg, model_file: Optional[str] = None):
     return resolved, f"{engine_key(cfg)}::{base}"
 
 
+def _memory_group(cfg, svc_key: str):
+    """``(group, reason)`` for a launch: the memory cgroup the server starts in, or
+    ``(None, "")`` when ``ram_cgroup`` is off. One group per model, named for the
+    engine and the model file, so a relaunch of the same model reuses it."""
+    from codai.models import engine_cgroup
+    engine = engine_key(cfg)
+    base = os.path.basename(str(svc_key or "model"))
+    slug = "".join(c if c.isalnum() or c in "._-" else "-" for c in base)[:80].strip("-") or "model"
+    return engine_cgroup.for_launch(cfg, engine, f"{engine}-{slug}")
+
+
 #: A cache or speculative type of "auto": pass no flag, let the engine decide.
 AUTO = "auto"
 
@@ -676,10 +687,25 @@ def ensure_service(cfg, model_file: Optional[str] = None,
         _tree_dir = _install_dir(cfg)
         _svc_cwd = (os.path.dirname(binary) if (_env_bin_for(cfg) or not _tree_dir.is_dir())
                     else str(_tree_dir)) or "/"
+        # A memory cgroup of the server's own when configured (ram_cgroup): the
+        # child joins it before it execs, so the server and its file cache are
+        # charged to the group from the first page.
+        _join = None
+        _grp, _why = _memory_group(cfg, svc_key)
+        if _grp is not None:
+            from codai.models import engine_cgroup
+            _join = engine_cgroup.joiner(_grp)
+            print(f"[llamasrv] {_why}", flush=True)
+
+        def _preexec():
+            _die_with_parent()
+            if _join is not None:
+                _join()
+
         proc = subprocess.Popen(cmd, cwd=_svc_cwd,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1, env=env,
-                                preexec_fn=_die_with_parent)
+                                preexec_fn=_preexec)
         tail = collections.deque(maxlen=20)
         threading.Thread(target=_pump_logs, args=(proc, tail), daemon=True).start()
         _services[svc_key] = {"proc": proc, "port": port, "url": url, "key": key}

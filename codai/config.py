@@ -1139,6 +1139,22 @@ class LlamaSrvConfig:
     # drive another process's model by guessing a port.
     api_key: str = ""
     ready_timeout_s: int = 1800          # how long a cold load may take before we give up
+    # A memory cgroup of the server's own, as Strata has (codai/models/engine_cgroup):
+    # its RAM and file cache are charged to it and it gets no swap, so a model whose
+    # weights or KV spill to host RAM cannot take the host's memory from everything
+    # else -- the kernel reclaims or OOM-kills inside the group. Needs a cgroup v2
+    # directory delegated to coderai (CODERAI_ENGINE_CGROUP). "off" (the default:
+    # nothing changes unless asked), "auto" (used when there is one and a reserve
+    # applies), "on" (refuse to launch without one).
+    ram_cgroup: str = "off"
+    # The host RAM the server must leave to everything else: "auto" = coderai's
+    # sibling reserve, "engine" = none, or a number of GiB.
+    ram_keep_gb: str = "auto"
+    # A fixed group size in GiB (0 = the RAM available at launch minus ram_keep_gb).
+    ram_cgroup_gb: float = 0.0
+    # memory.high below memory.max, in GiB (0 = equal, no throttling band); see
+    # the same setting on Strata.
+    ram_cgroup_high_margin_gb: float = 0.5
 
 def _engine_block(config_data: dict, cls) -> dict:
     """An engine's block from config.json, honouring the keys it used to have.
@@ -1349,6 +1365,13 @@ class StrataConfig(ManagedEngineConfig):
     # host then has what is left of the RAM; idle pages go to swap. It must
     # still leave ram_keep_gb of the host's total RAM, or the launch refuses.
     ram_cgroup_gb: float = 0.0
+    # How far the cgroup's memory.high sits below memory.max, in GiB (0 = equal:
+    # no throttling band, reclaim still happens inside the limit and the only
+    # risk is a contained OOM of the engine's own group). In the band the kernel
+    # throttles the engine's allocations: zeiss 2026-12-08, Strata decoded at
+    # 6-8 tok/s there against 20-36 before the cgroup, with memory.events high
+    # in the millions and max/oom at 0. Default 0.5 GiB (the old fixed offset).
+    ram_cgroup_high_margin_gb: float = 0.5
 
 
 @dataclass

@@ -157,7 +157,10 @@ def test_the_server_is_told_to_die_with_its_engine():
     on a GPU instead of a rented pod."""
     src = inspect.getsource(worker)
     assert "PR_SET_PDEATHSIG" in src
-    assert "preexec_fn=_die_with_parent" in src
+    # The child's preexec runs it first (then joins a memory cgroup when one is set).
+    assert "preexec_fn=_preexec" in src
+    pre = src[src.index("def _preexec():"):]
+    assert pre.index("_die_with_parent()") < pre.index("_join()")
     # prctl(PR_SET_PDEATHSIG=1, SIGKILL=9)
     assert "prctl(1, 9)" in src
 
