@@ -1120,11 +1120,16 @@ class LlamaSrvConfig:
     n_gpu_layers: int = -1               # -ngl; -1 = all
     parallel: int = 0                    # -np server slots; 0 = llama-server's auto
     flash_attn: str = "on"               # -fa on|off|auto
-    cache_type_k: str = ""               # -ctk (blank = llama-server's default)
-    cache_type_v: str = ""               # -ctv
+    # -ctk / -ctv. Blank = llama-server's default; "auto" = pass nothing even when
+    # a wider setting names a type, so the engine's own per-model choice applies
+    # (forks pick a cache type per architecture). Set "auto" in a model's block to
+    # undo a global cache type for that model.
+    cache_type_k: str = ""
+    cache_type_v: str = ""
     # Speculative decoding. The whole reason this backend exists over the
     # bindings: the draft-and-verify loop is in the server, not the library.
-    # Blank leaves the tree's own default (some forks draft by default).
+    # Blank (or "auto") leaves the tree's own default (some forks draft by default,
+    # with a model's built-in draft head or a companion drafter beside it).
     spec_type: str = ""                  # --spec-type
     spec_draft_n_max: int = 0            # --spec-draft-n-max (0 = default)
     extra_args: str = ""                 # extra flags passed verbatim to llama-server

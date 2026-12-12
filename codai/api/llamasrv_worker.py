@@ -503,6 +503,10 @@ def resolve_service_key(cfg, model_file: Optional[str] = None):
     return resolved, f"{engine_key(cfg)}::{base}"
 
 
+#: A cache or speculative type of "auto": pass no flag, let the engine decide.
+AUTO = "auto"
+
+
 def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
                ctx: Optional[int] = None, mmproj: Optional[str] = None) -> List[str]:
     """The ``llama-server`` command line. Split out so a test can read it without
@@ -531,13 +535,18 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
     if fa in ("on", "off", "auto"):
         cmd += ["-fa", fa]
 
+    # "auto" leaves a flag out, so the engine's own choice for the model applies.
+    # The fork picks per architecture (e.g. a 4-bit KV cache and its built-in
+    # drafter for some families); a global value here would override that for
+    # every model, and a per-model block could only swap it for another value.
+    # llama-server has no "auto" for these flags, so no value changes meaning.
     for flag, attr in (("-ctk", "cache_type_k"), ("-ctv", "cache_type_v")):
         val = (getattr(cfg, attr, "") or "").strip()
-        if val:
+        if val and val.lower() != AUTO:
             cmd += [flag, val]
 
     spec = (getattr(cfg, "spec_type", "") or "").strip()
-    if spec:
+    if spec and spec.lower() != AUTO:
         cmd += ["--spec-type", spec]
     n_max = int(getattr(cfg, "spec_draft_n_max", 0) or 0)
     if n_max > 0:
