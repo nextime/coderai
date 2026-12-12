@@ -274,6 +274,13 @@ _SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 #: the architecture alone does not tell them apart; the q4_lite shape is 40 blocks
 #: (+ the in-file MTP block, which `nextn` counts).
 QWEN4_TRUNK_BLOCKS = 40
+#: Qwen4-35B-A3B's native context is 1,048,576 tokens: its GGUFs carry
+#: qwen4exp.context_length = 1048576 and rope.freq_base 1e7, with no rope-scaling
+#: keys. Strata 0.2.29's launch log still says "--max-context 524288 is past the
+#: model's trained context of 262144 and no rope scaling is active" -- that figure
+#: is Qwen3.8-Flash-Next's (same qwen4exp architecture), not this model's. Do not
+#: add YaRN for Qwen4 up to 1M: it would compress positions the model was trained on.
+QWEN4_NATIVE_CTX = 1048576
 
 
 def is_qwen4(path: Path) -> bool:

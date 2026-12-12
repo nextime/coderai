@@ -142,6 +142,12 @@ def get_active_glmflashlite_config():
 #: The engines driven by :mod:`codai.api.managed_engine_worker`.
 MANAGED_ENGINES = ("strata", "qwenflash", "magnitude", "maya", "glmflashlite")
 
+#: A request on a pool-less model (MultiModelManager._serving_change) stops
+#: counting as busy after this long without a change: longer than any real turn
+#: (a 1M-token cold read on Strata is about an hour), short enough that a request
+#: that never released cannot hold a model switch for ever.
+SERVING_STALE_S = 6 * 3600
+
 
 def get_active_llamampere_config():
     """Return the active LlamAmpereConfig (the FORK engine), or None.
@@ -5969,7 +5975,10 @@ class MultiModelManager:
         if pool is not None:
             with pool._lock:
                 return any(r > 0 for r in pool.ref_counts)
-        return False
+        # No pool (a managed engine such as Strata): its in-flight requests are
+        # counted by _serving_change instead.
+        serving = getattr(self, "_is_serving", None)
+        return bool(serving is not None and serving(key))
 
     @contextlib.contextmanager
     def external_busy(self, key: str):
@@ -7839,29 +7848,48 @@ class MultiModelManager:
         """Count requests on a model that has no instance pool (a managed engine
         such as Strata is one object in ``models``, not a pool).
 
-        Only the idle unload reads this count: a request that never released
-        would then keep its model from being idle-unloaded, never block a load
-        that needs the memory. zeiss, 2026-12-11: a 30-minute Flash-Next turn
-        had no pool ref-count, so the idle unload took the model mid-answer and
-        the engine drain cancelled the request.
+        zeiss, 2026-12-11: a 30-minute Flash-Next turn had no pool ref-count, so
+        the idle unload took the model mid-answer and the engine drain cancelled
+        the request (0.6.120 made the idle unload read this count). 2026-12-12:
+        the eviction a model SWITCH makes asks _is_key_busy, which did not read
+        it, so a request for another model on the same engine (Qwen4 on Strata)
+        would have evicted Flash-Next mid-turn; _is_key_busy reads it now.
+
+        Every change is timestamped: a count left by a request that never
+        released stops counting as busy after SERVING_STALE_S, so a leak cannot
+        hold a switch -- which waits on a busy model without a budget -- for ever.
         """
         lock = getattr(self, "_external_busy_lock", None)
         if lock is None:
             return
         with lock:
             serving = self.__dict__.setdefault("_serving", {})
+            at = self.__dict__.setdefault("_serving_at", {})
             n = serving.get(key, 0) + delta
             if n > 0:
                 serving[key] = n
+                at[key] = time.monotonic()
             else:
                 serving.pop(key, None)
+                at.pop(key, None)
 
     def _is_serving(self, key: str) -> bool:
         lock = getattr(self, "_external_busy_lock", None)
         if lock is None:
             return False
         with lock:
-            return self.__dict__.get("_serving", {}).get(key, 0) > 0
+            if self.__dict__.get("_serving", {}).get(key, 0) <= 0:
+                return False
+            at = self.__dict__.get("_serving_at", {}).get(key)
+            if at is not None and time.monotonic() - at > SERVING_STALE_S:
+                said = self.__dict__.setdefault("_serving_stale_said", set())
+                if key not in said:
+                    said.add(key)
+                    print(f"  '{key}' has counted as serving for over "
+                          f"{SERVING_STALE_S // 3600} h without a change: treating "
+                          f"it as idle (a request that never released?)", flush=True)
+                return False
+            return True
 
     def release_model_instance(self, model_key: str, instance_idx: int) -> None:
         """Release a previously acquired instance, decrementing its ref-count."""
