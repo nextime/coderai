@@ -309,6 +309,76 @@ end to end on this machine either: the image is import-checked at build and
 and `k3` stream experts through RAM by design (no CUDA path); pick a pod with
 the RAM they need, not just the VRAM — `min_vram_gb` says nothing about RAM.
 
+### A different engine per card — `engine_by_gpu`
+
+One model name and one pool, but the engine (and the model file, the engine
+block, the image …) chosen by the card a pod is rented on — for example a fork
+built for Ampere on A40/A6000, a MoE engine on an L40S, plain llama.cpp on
+anything else:
+
+```json
+"runpod": {
+  "gpu_types": ["NVIDIA A40", "NVIDIA RTX A6000", "NVIDIA L40S"],
+  "allow_other_gpus": true,
+  "engine_by_gpu": [
+    {"gpus": ["NVIDIA A40", "NVIDIA RTX A6000"], "engine": "coderai-llamampere",
+     "entry": {"path": "org/model-GGUF:Q4_K_M", "llamampere": {"extra_args": "--jinja"}}},
+    {"gpus": ["NVIDIA L40S"], "engine": "coderai-strata",
+     "allowed_cuda_versions": ["13.0"], "entry": {"path": "org/model-strata", "strata": {}}},
+    {"gpus": ["*"], "engine": "coderai-llama", "entry": {"path": "org/model-GGUF:Q4_K_M"}}
+  ]
+}
+```
+
+- **Rules are ordered; the first match wins.** A card name must name the
+  SAME card: compared exactly after dropping case, extra spaces, the vendor
+  prefix (`NVIDIA `) and a multi-card count (`2x `), against both the
+  catalogue id and the display name. `NVIDIA A40` matches `A40` and `2x A40`;
+  `NVIDIA L40S` does not take an `L4`, nor `A40` an `RTX A4000` — a rule picks
+  the weights and the engine, so a substring match would load the wrong model
+  on the wrong card. Ids that differ from their display name beyond that
+  (`NVIDIA RTX 6000 Ada Generation` / `RTX 6000 Ada`) are joined through the
+  saved GPU catalogue. `"*"` matches any card, including one whose name was
+  never recorded.
+- **A card no rule takes is never rented.** It is skipped as a candidate and
+  the log says so once per card. Write a `"*"` rule if every other card should
+  get a fallback engine. If no candidate is left, provisioning fails with a
+  message naming the unmatched cards.
+- **`entry`** is laid over the model's own entry, key by key at the top level
+  (a `llamampere` / `strata` block replaces the model's, it is not merged
+  into it). It is what the pod is seeded with. `entry.runpod` is ignored.
+- **Per-engine `runpod` keys** may be written on the rule (or under a
+  `"runpod": {}` key on it): `image`, `docker_args`, `health_path`, `source`,
+  `hf_repo`, `hf_gguf`, `model_url`, `model_url_is_tar`, `quantization`,
+  `ctx`, `volume_path`, `allowed_cuda_versions`, `registry_auth_id`,
+  `container_disk_gb`, `direct_tcp`, `boot_timeout_s`, `load_timeout_s`,
+  and `env` (merged over the pool's).
+  A rule that changes the model file should also set `hf_repo` / `hf_gguf` /
+  `model_url` when the pool's own value would point at the other file.
+- **Pool-level only** (refused on a rule, with a log line): everything about
+  renting, scaling and paying — `gpu_types`, `allow_other_gpus`,
+  `min_vram_gb`, `max_hourly_usd`, `gpu_count`, `cloud_types`, `min_pods` /
+  `max_pods`, `keep_warm`, `scale_*`, `idle_timeout_s`, `cost_*`,
+  `schedule_*`, regions and volumes, `gpu_limits`, `gpu_weights` — plus
+  `pool`, `served_model` (the name every pod answers to), `api_key` and
+  `port`, `warmup_*`. Per-card concurrency is already `gpu_limits`. There is
+  no `start_cmd` key: the start command comes from each rule's own plan.
+- **Bad shapes never crash a launch.** A rule that cannot be parsed is dropped
+  and logged (`[runpod] config: engine_by_gpu[N]: …`), so its cards fall
+  through to a later rule; a rule whose plan cannot be built (no image) skips
+  only its own cards.
+- **Each pod remembers its engine.** It is recorded on the pod and in the pod
+  registry (`runpod-pods.json`, field `engine`), so a pod adopted after a
+  restart keeps the engine it booted with: adoption checks a survivor's image
+  against the image *its own card's* rule launches, and probes it on that
+  engine's health path. The status page's `engine` column shows each pod's
+  own engine. Re-teaching a running pod the pool's own model (or an adapter
+  over it, or an upload) sends that pod's rule entry; another model of a
+  shared pool keeps its own entry. Unparking a pod into a rules pool takes
+  the engine and probe from that pool's rule for the pod's card, and refuses
+  (the pod stays parked) when no rule takes the card.
+- **Absent `engine_by_gpu`** = one engine for every card, as before.
+
 ---
 
 ## 2b. Several LoRAs on one rented card

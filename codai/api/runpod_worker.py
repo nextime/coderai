@@ -338,6 +338,32 @@ class RunpodModelConfig:
     # --- cost budget (cumulative spend, distinct from the $/hr rate cap) ---
     cost_limit_usd: float = 0.0              # 0 = unlimited
     cost_period: str = "unlimited"           # hour | day | week | month | unlimited
+    # --- engine per card ---
+    # Ordered rules choosing a DIFFERENT engine (and model file, engine block,
+    # image, ...) for the card a pod is rented on, all behind this one model
+    # name and pool:
+    #
+    #   "engine_by_gpu": [
+    #     {"gpus": ["NVIDIA A40", "NVIDIA RTX A6000"], "engine": "coderai-llamampere",
+    #      "entry": {"path": "...", "llamampere": {"extra_args": "..."}}},
+    #     {"gpus": ["NVIDIA L40S"], "engine": "coderai-strata", "entry": {...}},
+    #     {"gpus": ["*"], "engine": "coderai-llama", "entry": {"path": "..."}}
+    #   ]
+    #
+    # First match wins. A card name must name the SAME card -- exact after
+    # normalisation (case, spacing, "NVIDIA ", "2x "), against both the
+    # catalogue id and the display name, never a substring (see
+    # `_rule_card_matches`); "*" matches any card. A card no rule matches is
+    # NOT rented at all -- a fallback has to be written, as "*". Each rule's
+    # `entry` is laid over the model's own entry (top-level keys replaced, its
+    # `runpod` key ignored), and a rule may override the per-ENGINE runpod keys
+    # listed in ENGINE_RULE_RUNPOD_KEYS. Rental, scaling and budget keys stay
+    # pool-level. Empty = one engine for every card, exactly as before.
+    engine_by_gpu: list = field(default_factory=list)
+    #: What was wrong with `engine_by_gpu` as written, one line per problem.
+    #: A bad rule is dropped (never a crash at launch) and said here and in
+    #: the log, so a card that silently lost its rule can be traced.
+    engine_by_gpu_errors: list = field(default_factory=list)
 
     @property
     def is_serverless(self) -> bool:
@@ -2592,7 +2618,284 @@ def parse_model_runpod(block: Optional[dict]) -> RunpodModelConfig:
     # treat it as "no schedule" instead, so the model keeps the behaviour it had.
     if cfg.schedule_enabled and not (cfg.schedule_start and cfg.schedule_end):
         cfg.schedule_enabled = False
+    if "engine_by_gpu" in b:
+        cfg.engine_by_gpu, cfg.engine_by_gpu_errors = _parse_engine_by_gpu(
+            b.get("engine_by_gpu"))
     return cfg
+
+
+# --------------------------------------------------------------------------- #
+# Engine per card (`engine_by_gpu`)
+# --------------------------------------------------------------------------- #
+#: The `runpod` keys a rule of `engine_by_gpu` may override. Each describes
+#: what ONE pod runs -- which image, how it is started, where its weights come
+#: from, what the host's driver must support -- and so can differ per card
+#: without the pool noticing. `env` is MERGED over the pool's env.
+#:
+#: Deliberately NOT here, and refused with a message when a rule names them:
+#: everything about renting, scaling and paying (gpu_types, allow_other_gpus,
+#: min_vram_gb, max_hourly_usd, gpu_count, cloud_types, min/max_pods,
+#: keep_warm, scale_*, idle_timeout_s, cost_*, schedule_*, data_center(s),
+#: network/global volumes, gpu_limits, gpu_weights), the pool's identity
+#: (pool, served_model -- the name every pod answers to), its bearer
+#: (api_key, allow_open_pod), the `port` the pool waits on, and the warm-up
+#: knobs (read by the pool's own warm-up, once per pool). `venv_on_volume`
+#: / `slim_image` / `venv_name` stay pool-level too: they replace the image
+#: wholesale and are a storage decision, not an engine one.
+ENGINE_RULE_RUNPOD_KEYS = (
+    "image", "docker_args", "health_path", "source", "hf_repo", "hf_gguf",
+    "model_url", "model_url_is_tar", "quantization", "ctx", "volume_path",
+    "allowed_cuda_versions", "registry_auth_id", "container_disk_gb",
+    "direct_tcp", "boot_timeout_s", "load_timeout_s", "env",
+)
+#: Keys a rule itself is made of, beside the overrides.
+_ENGINE_RULE_OWN_KEYS = ("gpus", "engine", "entry", "runpod")
+#: Problems already logged, so a config parsed on every request says it once.
+_ENGINE_RULE_SAID: set = set()
+
+
+def _parse_engine_by_gpu(value) -> tuple:
+    """(rules, errors) from a runpod block's ``engine_by_gpu``.
+
+    Never raises. A rule that cannot be understood is DROPPED with a line in
+    ``errors`` (and the log, once), because the alternative -- failing the
+    whole model -- would take a working pool down for one typo, and the
+    alternative after that -- guessing -- would boot the wrong engine on a
+    rented card. Dropping it means its cards fall through to a later rule, or
+    to none, and the log says which.
+
+    Overrides may be written on the rule itself (``"image": ...``) or under a
+    ``"runpod": {...}`` key on it; the second form wins on a clash.
+    """
+    errors, rules = [], []
+    if value in (None, "", []):
+        return [], []
+    if not isinstance(value, list):
+        errors.append(f"engine_by_gpu must be a list of rules, got "
+                      f"{type(value).__name__} -- ignored, every card runs the "
+                      f"pool's own engine")
+        _say_rule_errors(errors)
+        return [], errors
+    for i, raw in enumerate(value):
+        where = f"engine_by_gpu[{i}]"
+        if not isinstance(raw, dict):
+            errors.append(f"{where}: a rule must be an object, got "
+                          f"{type(raw).__name__} -- dropped")
+            continue
+        gpus = raw.get("gpus")
+        if isinstance(gpus, str):
+            gpus = [gpus]
+        if not isinstance(gpus, list) or not [g for g in gpus if str(g).strip()]:
+            errors.append(f"{where}: `gpus` must name at least one card (or "
+                          f"\"*\") -- dropped")
+            continue
+        gpus = [str(g).strip() for g in gpus if str(g).strip()]
+        engine = raw.get("engine", "")
+        if engine is None:
+            engine = ""
+        if not isinstance(engine, str):
+            errors.append(f"{where}: `engine` must be a string -- dropped")
+            continue
+        entry = raw.get("entry") or {}
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: `entry` must be an object -- dropped")
+            continue
+        if "runpod" in entry:
+            errors.append(f"{where}: `entry.runpod` is ignored -- put per-engine "
+                          f"runpod keys on the rule itself")
+            entry = {k: v for k, v in entry.items() if k != "runpod"}
+        over = {}
+        nested = raw.get("runpod") or {}
+        if not isinstance(nested, dict):
+            errors.append(f"{where}: `runpod` must be an object -- ignored")
+            nested = {}
+        bad = False
+        for src in (raw, nested):
+            for k, v in src.items():
+                if src is raw and k in _ENGINE_RULE_OWN_KEYS:
+                    continue
+                if k == "engine" and src is nested:
+                    engine = str(v or "")
+                    continue
+                if k not in ENGINE_RULE_RUNPOD_KEYS:
+                    known = k in RunpodModelConfig.__dataclass_fields__
+                    errors.append(
+                        f"{where}: `{k}` " + (
+                            "is a pool-level setting and cannot differ per "
+                            "card -- ignored" if known else
+                            "is not a runpod setting -- ignored"))
+                    continue
+                if k == "env" and not isinstance(v, dict):
+                    errors.append(f"{where}: `env` must be an object -- dropped")
+                    bad = True
+                    continue
+                over[k] = v
+        if bad:
+            continue
+        rules.append({"index": i, "gpus": gpus,
+                      "engine": engine.strip().lower(),
+                      "entry": dict(entry), "runpod": over})
+    _say_rule_errors(errors)
+    return rules, errors
+
+
+def _say_rule_errors(errors: list) -> None:
+    for line in errors:
+        if line in _ENGINE_RULE_SAID:
+            continue
+        if len(_ENGINE_RULE_SAID) < 512:
+            _ENGINE_RULE_SAID.add(line)
+        print(f"[runpod] config: {line}", flush=True)
+
+
+def _norm_card(name: str) -> str:
+    """A card name reduced to what identifies the card.
+
+    Lowercase, single-spaced, without a multi-card count ("2x ") or the vendor
+    prefix ("NVIDIA "). Nothing else is dropped: "L4", "L40" and "L40S" are
+    three cards, and so are "A40" and "RTX A4000".
+    """
+    x = re.sub(r"\s+", " ", str(name or "").strip().lower())
+    x = re.sub(r"^\d+\s*x\s+", "", x)
+    return x.removeprefix("nvidia ").strip()
+
+
+#: (loaded_at, {normalised name: set of normalised names of the same card}).
+_CARD_ALIASES = [0.0, {}]
+
+
+def _card_aliases() -> dict:
+    """Catalogue id <-> display name equivalences, from the saved catalogue.
+
+    RunPod names one card twice ("NVIDIA RTX 6000 Ada Generation" is shown as
+    "RTX 6000 Ada"), and a running pod records only the display name. Read
+    from the cached catalogue file, refreshed at most once a minute; empty
+    when there is none, in which case only exact names match.
+    """
+    now = time.time()
+    if now - _CARD_ALIASES[0] < 60.0:
+        return _CARD_ALIASES[1]
+    out = {}
+    try:
+        from codai.api.runpod_client import _load_saved_catalog_quiet
+        for row in _load_saved_catalog_quiet() or []:
+            if not isinstance(row, dict):
+                continue
+            names = {_norm_card(row.get("id")), _norm_card(row.get("display_name"))}
+            names.discard("")
+            for n in names:
+                out.setdefault(n, set()).update(names)
+    except Exception:                          # noqa: BLE001 - exact names only
+        out = {}
+    _CARD_ALIASES[0], _CARD_ALIASES[1] = now, out
+    return out
+
+
+def _rule_card_matches(want: str, names) -> bool:
+    """Whether a rule's card name names the same card as any of ``names``.
+
+    EXACT after normalisation (`_norm_card`), never a substring: a rule picks
+    the weights and the engine a pod runs, so "NVIDIA L40S" must not take an
+    L4 and "A40" must not take an RTX A4000. The catalogue id and the display
+    name of one card are equivalent ("NVIDIA A40" == "A40" by normalisation,
+    "NVIDIA RTX 6000 Ada Generation" == "RTX 6000 Ada" through the saved
+    catalogue). "*" matches anything, including an unknown card.
+    """
+    w = str(want or "").strip()
+    if not w:
+        return False
+    if w == "*":
+        return True
+    bw = _norm_card(w)
+    cands = {_norm_card(n) for n in names}
+    cands.discard("")
+    if not bw or not cands:
+        return False
+    if bw in cands:
+        return True
+    same = _card_aliases().get(bw) or ()
+    return any(c in same for c in cands)
+
+
+def engine_rule_for_card(mcfg, *names):
+    """The first `engine_by_gpu` rule matching a card, or None.
+
+    ``names`` are every spelling of the card at hand (the catalogue id and the
+    display name of a candidate, or the name recorded for a running pod). None
+    means "no rule takes this card" -- the card is NOT to be rented. Callers
+    must check `engine_by_gpu` themselves first: with no rules at all every
+    card runs the pool's own engine, which is a different answer from None.
+    """
+    for rule in (getattr(mcfg, "engine_by_gpu", None) or []):
+        if any(_rule_card_matches(w, names) for w in rule.get("gpus") or []):
+            return rule
+    return None
+
+
+def rule_runpod_block(block: dict, rule: dict) -> dict:
+    """The pool's runpod block as one rule's pods see it."""
+    out = {k: v for k, v in (block or {}).items() if k != "engine_by_gpu"}
+    for k, v in (rule.get("runpod") or {}).items():
+        if k == "env":
+            merged = dict(out.get("env") or {}) if isinstance(out.get("env"), dict) else {}
+            merged.update(v or {})
+            out["env"] = merged
+        else:
+            out[k] = v
+    if rule.get("engine"):
+        out["engine"] = rule["engine"]
+    return out
+
+
+def rule_entry(entry: dict, rule: dict) -> dict:
+    """The model entry as one rule's pods load it.
+
+    The rule's `entry` keys REPLACE the model's (a `llamampere` block is a whole
+    block, not merged key by key -- half of one engine's tuning laid over
+    another's is the kind of thing nobody could debug from a log). The `runpod`
+    block is rewritten to the rule's view, so anything that re-reads the entry
+    after boot (teaching a pod a model, an upload) resolves the same engine,
+    image and weights the pod was launched with.
+    """
+    base = dict(entry or {})
+    for k, v in (rule.get("entry") or {}).items():
+        if k != "runpod":
+            base[k] = v
+    block = base.get("runpod") if isinstance(base.get("runpod"), dict) else {}
+    base["runpod"] = rule_runpod_block(block, rule)
+    return base
+
+
+def rule_mcfg(mcfg: "RunpodModelConfig", rule: dict) -> "RunpodModelConfig":
+    """A copy of the pool's config with one rule's per-engine overrides.
+
+    Starts from the POOL's parsed config, not from the raw block, so anything
+    the pool was given that the block does not say (a capability pool's
+    synthesised settings) carries over. Only the keys the rule names change.
+    """
+    import copy as _copy
+    out = _copy.copy(mcfg)
+    out.engine_by_gpu = []          # a rule's config does not recurse
+    over = dict(rule.get("runpod") or {})
+    if rule.get("engine"):
+        over["engine"] = rule["engine"]
+    if not over:
+        return out
+    parsed = parse_model_runpod({k: v for k, v in over.items() if k != "env"})
+    for k in over:
+        if k == "env":
+            merged = dict(getattr(mcfg, "env", None) or {})
+            merged.update({str(a): str(b) for a, b in (over["env"] or {}).items()})
+            out.env = merged
+        elif hasattr(parsed, k):
+            setattr(out, k, getattr(parsed, k))
+    return out
+
+
+def rule_label(rule: dict, mcfg=None) -> str:
+    """How a rule is named in a log line: its position and its engine."""
+    eng = rule.get("engine") or (getattr(mcfg, "engine", "") if mcfg else "") or "auto"
+    return f"engine_by_gpu[{rule.get('index')}] ({eng})"
 
 
 def _model_entry(model_name: str) -> dict:
@@ -3049,6 +3352,10 @@ class PodHandle:
     #: it as the preferred card" -- never 0 capacity, which would take a
     #: perfectly good pod out of service for want of a number.
     vram_gb: float = 0.0
+    #: The engine THIS pod was launched with, when its pool chooses one per
+    #: card (`engine_by_gpu`); "" = the pool's own engine. Recorded in the
+    #: registry too, so a pod adopted after a restart keeps it.
+    engine: str = ""
 
 
 def _deploy_tag(account_cfg) -> str:
@@ -3588,26 +3895,112 @@ class RunpodPodPool:
                   flush=True)
         return ""
 
-    def _create_with_fallback(self, client, ranked, start=0):
-        """Try ranked GPU candidates from ``start``; skip capacity misses. Returns
-        (pod_id, sel, next_index). Raises if all fail."""
-        from codai.api.runpod_client import RunpodError
-        port = self.mcfg.port or 8000
-        plan = pod_plan(self.mcfg, self.served, str(self.model_key),
-                        _model_path_for(self.model_key), api_key=self.api_key,
-                        entry=self.entry, seed_entries=self.seed_entries)
-        image, args = plan["image"], plan["args"]
-        #: What this pool launches. Recorded with every pod, because "the same
-        #: model" is not "the same code" — a pinned tag beside :latest is the
-        #: difference between a fix being live and only looking live.
-        self._image = image
-        self.health_path = plan["health_path"]
+    def _rule_view(self, rule):
+        """(mcfg, entry, model_path) the pods of one `engine_by_gpu` rule use.
+
+        ``rule=None`` is the pool's own view, unchanged.
+        """
+        if rule is None:
+            return self.mcfg, self.entry, _model_path_for(self.model_key)
+        base = self.entry if isinstance(self.entry, dict) else _model_entry(self.model_key)
+        entry = rule_entry(base or {}, rule)
+        mcfg = rule_mcfg(self.mcfg, rule)
+        path = str((rule.get("entry") or {}).get("path") or "") \
+            or _model_path_for(self.model_key)
+        return mcfg, entry, path
+
+    def _launch_kit(self, rule, env_base: dict) -> dict:
+        """Everything that differs per ENGINE for one pod launch.
+
+        Built once per rule per provisioning pass (see _create_with_fallback),
+        never per candidate. ``env_base`` is what every pod of the pool gets
+        whatever its engine (the volume's cache paths).
+        """
+        mcfg, entry, path = self._rule_view(rule)
+        plan = pod_plan(mcfg, self.served, str(self.model_key), path,
+                        api_key=self.api_key, entry=entry,
+                        seed_entries=self.seed_entries)
         # The plan's env, then the model's OWN env on top: an explicit
         # per-model value must beat one the plan resolved from the ambient
         # environment. The other order silently replaced a model's configured
         # HF_TOKEN with whatever this process happened to have.
         env = dict(plan.get("env") or {})
-        env.update(self.mcfg.env or {})
+        env.update(mcfg.env or {})
+        env.update(env_base)
+        # Direct TCP puts nothing between here and the pod, so the pod brings
+        # its own TLS: a certificate from this install's CA, sent like the
+        # token. Only a coderai image knows what to do with it — vLLM's and
+        # llama.cpp's images stay plain HTTP on this path, and say so.
+        direct = direct_tcp_for(mcfg, plan.get("engine"))
+        tls = False
+        if direct:
+            # coderai pods only: boot.sh and the venv-on-volume bootstrap both
+            # read the env; a custom image is anyone's guess and vLLM's and
+            # llama.cpp's images ignore it, which would leave us speaking
+            # https to a plain-HTTP server.
+            if plan.get("engine") == "coderai":
+                from codai.api.pod_tls import pod_env as _tls_env
+                env.update(_tls_env(f"{_deploy_tag(self.account)}-{self.model_key}"))
+                tls = True
+            else:
+                print(f"[runpod] direct_tcp on a {plan.get('engine')} image: plain "
+                      f"HTTP — that image cannot take a certificate; the bearer "
+                      f"token travels unencrypted", flush=True)
+        label = (rule.get("engine") if rule else "") or (mcfg.engine or "")
+        return {"plan": plan, "env": env, "image": plan["image"],
+                "args": plan["args"], "direct": direct, "tls": tls,
+                "health_path": plan["health_path"], "mcfg": mcfg,
+                "entry": entry, "engine": label,
+                "rule": rule["index"] if rule else -1}
+
+    def kit_for_card(self, *names, cache: Optional[dict] = None):
+        """The launch kit a pod on this card runs, or None if no rule takes it.
+
+        For code that meets a pod AFTER it booted (adoption, unparking): what
+        image it should be running and how to probe it. Pools without
+        `engine_by_gpu` answer with their one kit.
+        """
+        rules = list(getattr(self.mcfg, "engine_by_gpu", None) or [])
+        rule = engine_rule_for_card(self.mcfg, *names) if rules else None
+        if rules and rule is None:
+            return None
+        key = rule["index"] if rule else -1
+        if cache is not None and key in cache:
+            return cache[key]
+        try:
+            # The plan alone: image, probe and engine. No env and no TLS
+            # material -- nothing is being launched.
+            mcfg, entry, path = self._rule_view(rule)
+            plan = pod_plan(mcfg, self.served, str(self.model_key), path,
+                            api_key=self.api_key, entry=entry,
+                            seed_entries=self.seed_entries)
+            kit = {"image": plan["image"], "health_path": plan["health_path"],
+                   "plan": plan, "mcfg": mcfg, "entry": entry,
+                   "engine": ((rule.get("engine") if rule else "")
+                              or (mcfg.engine or "")),
+                   "rule": key}
+        except Exception as exc:
+            print(f"[runpod] {self.model_key!r}: cannot build the launch plan for "
+                  f"{rule_label(rule, self.mcfg) if rule else 'its engine'}: {exc}",
+                  flush=True)
+            kit = None
+        if cache is not None:
+            cache[key] = kit
+        return kit
+
+    def _create_with_fallback(self, client, ranked, start=0):
+        """Try ranked GPU candidates from ``start``; skip capacity misses. Returns
+        (pod_id, sel, next_index). Raises if all fail.
+
+        With `engine_by_gpu` the engine -- image, plan, env, seeded entry -- is
+        resolved PER CANDIDATE from the card's rule (once per rule, cached for
+        this pass), and the returned ``sel`` carries what was chosen
+        (``_engine``, ``_image``, ``_health_path``, ``_direct``, ``_tls``,
+        ``_rule``) so the boot that follows probes the pod it actually rented.
+        """
+        from codai.api.runpod_client import RunpodError
+        port = self.mcfg.port or 8000
+        rules = list(getattr(self.mcfg, "engine_by_gpu", None) or [])
 
         # A network volume, when configured: caches and upload targets move onto
         # it so weights survive the pod. RunPod requires Secure Cloud and the
@@ -3615,8 +4008,9 @@ class RunpodPodPool:
         # than surfacing later as an unexplained capacity error.
         vol_map = volume_map_for(self.mcfg, self.account)
         vol_id, vol_mount = volume_for(self.mcfg, self.account)
+        env_base = {}
         if vol_id:
-            env.update(volume_env(vol_mount))
+            env_base.update(volume_env(vol_mount))
             # With a per-region map the region is chosen FIRST and the volume
             # follows it (resolved per candidate below), so there is nothing to
             # pin — pinning is what a single volume forces, and the map exists
@@ -3630,30 +4024,57 @@ class RunpodPodPool:
         # expecting /workspace to be the global one would be wrong.
         global_vol = global_volume_for(self.mcfg, self.account)
         if global_vol and not vol_id:
-            env.update(volume_env(vol_mount or GLOBAL_VOLUME_MOUNT))
-        # Direct TCP puts nothing between here and the pod, so the pod brings
-        # its own TLS: a certificate from this install's CA, sent like the
-        # token. Only a coderai image knows what to do with it — vLLM's and
-        # llama.cpp's images stay plain HTTP on this path, and say so.
-        self._tls = False
-        self._direct = direct_tcp_for(self.mcfg, plan.get("engine"))
-        if self._direct:
-            # coderai pods only: boot.sh and the venv-on-volume bootstrap both
-            # read the env; a custom image is anyone's guess and vLLM's and
-            # llama.cpp's images ignore it, which would leave us speaking
-            # https to a plain-HTTP server.
-            if plan.get("engine") == "coderai":
-                from codai.api.pod_tls import pod_env as _tls_env
-                env.update(_tls_env(f"{_deploy_tag(self.account)}-{self.model_key}"))
-                self._tls = True
-            else:
-                print(f"[runpod] direct_tcp on a {plan.get('engine')} image: plain "
-                      f"HTTP — that image cannot take a certificate; the bearer "
-                      f"token travels unencrypted", flush=True)
+            env_base.update(volume_env(vol_mount or GLOBAL_VOLUME_MOUNT))
+
+        kits = {}
+        if not rules:
+            # One engine for every card: the plan is built once, before any
+            # candidate, and the pool records it -- exactly as before rules
+            # existed.
+            kit = self._launch_kit(None, env_base)
+            #: What this pool launches. Recorded with every pod, because "the
+            #: same model" is not "the same code" — a pinned tag beside :latest
+            #: is the difference between a fix being live and only looking live.
+            self._image = kit["image"]
+            self.health_path = kit["health_path"]
+            self._direct = kit["direct"]
+            self._tls = kit["tls"]
+            kits[-1] = kit
+        _no_rule = []
         last = None
         _skipped_cached = 0
+        _cache_skips_total = 0
         for i in range(start, len(ranked)):
             sel = ranked[i]
+            # WHICH ENGINE this card runs, when the pool says it depends on
+            # the card. Resolved before anything else about the candidate: a
+            # card no rule takes is not a candidate at all.
+            if rules:
+                rule = engine_rule_for_card(self.mcfg, sel.get("gpu_type_id"),
+                                            sel.get("display_name"))
+                if rule is None:
+                    self._say_no_rule(str(sel.get("display_name")
+                                          or sel.get("gpu_type_id") or ""))
+                    _no_rule.append(str(sel.get("display_name") or ""))
+                    continue
+                if rule["index"] not in kits:
+                    try:
+                        kits[rule["index"]] = self._launch_kit(rule, env_base)
+                    except Exception as exc:
+                        # One rule's plan failing (no image resolvable, say)
+                        # must not stop the cards of every other rule.
+                        print(f"[runpod] {self.model_key!r}: "
+                              f"{rule_label(rule, self.mcfg)} cannot be "
+                              f"launched ({exc}) — skipping the cards it "
+                              f"takes", flush=True)
+                        kits[rule["index"]] = None
+                kit = kits[rule["index"]]
+                if kit is None:
+                    continue
+            else:
+                kit = kits[-1]
+            image, args, plan = kit["image"], kit["args"], kit["plan"]
+            env = dict(kit["env"])
             # THE POD'S OWN GATE, for the card it is about to run on. The plan
             # above was built before a candidate was chosen, so its env carried
             # the model-level numbers whatever card won -- and the gate is env,
@@ -3683,6 +4104,7 @@ class RunpodPodPool:
             # rejections in 120 s and saturated the core the event loop needed.
             if _is_unavailable(sel.get("gpu_type_id"), _dc):
                 _skipped_cached += 1
+                _cache_skips_total += 1
                 continue
             # Say so when this is not the card that was asked for. Renting a
             # different GPU than the configuration names is correct here — it is
@@ -3703,7 +4125,10 @@ class RunpodPodPool:
             print(f"[runpod] {self.model_key!r}: trying candidate "
                   f"{i + 1}/{len(ranked)} for ONE pod — {sel['display_name']} "
                   f"({sel['cloud_type']}{'/spot' if sel['is_spot'] else ''}) ${sel['price']}/hr"
-                  + (f" in {_dc}" if _dc else " (region: RunPod's choice)") + _alt,
+                  + (f" in {_dc}" if _dc else " (region: RunPod's choice)") + _alt
+                  + (f" — engine {kit['engine'] or 'auto'} by "
+                     f"engine_by_gpu[{kit['rule']}], image {image}"
+                     if rules else ""),
                   flush=True)
             if _skipped_cached:
                 print(f"[runpod] {self.model_key!r}: skipped {_skipped_cached} "
@@ -3711,8 +4136,13 @@ class RunpodPodPool:
                       f"(cached {UNAVAIL_TTL_S:.0f}s)", flush=True)
                 _skipped_cached = 0
             try:
-                _disk_gb, _disk_note = disk_for(
-                    _model_entry(self.served or self.model_key), self.mcfg, self.account)
+                if rules:
+                    _disk_gb, _disk_note = disk_for(kit["entry"], kit["mcfg"],
+                                                    self.account)
+                else:
+                    _disk_gb, _disk_note = disk_for(
+                        _model_entry(self.served or self.model_key), self.mcfg,
+                        self.account)
                 if _disk_note:
                     print(f"[runpod] {_disk_note}", flush=True)
                 pod_id = client.create_pod(
@@ -3726,12 +4156,26 @@ class RunpodPodPool:
                                        if vol_map else vol_id),
                     global_volume_id=global_vol,
                     volume_mount_path=(vol_mount or "/workspace"),
-                    registry_auth_id=(self.mcfg.registry_auth_id
+                    registry_auth_id=(kit["mcfg"].registry_auth_id
                                       or getattr(self.account, "registry_auth_id", "") or ""),
                     entrypoint=plan.get("entrypoint"), start_cmd=plan.get("start_cmd"),
-                    direct_tcp=bool(getattr(self, "_direct", False)),
-                    allowed_cuda_versions=list(getattr(self.mcfg, "allowed_cuda_versions", None) or []))
+                    direct_tcp=bool(kit["direct"]),
+                    allowed_cuda_versions=list(getattr(kit["mcfg"], "allowed_cuda_versions", None) or []))
                 _forget_unavailable(sel.get("gpu_type_id"), _dc)
+                if rules:
+                    # What THIS pod runs, for the boot that follows and for
+                    # the handle: pools with rules hold pods of several
+                    # engines, so nothing pool-wide can answer for one.
+                    sel = dict(sel, _engine=kit["engine"], _image=image,
+                               _health_path=kit["health_path"],
+                               _direct=bool(kit["direct"]), _tls=bool(kit["tls"]),
+                               _rule=kit["rule"],
+                               _boot_to=float(kit["mcfg"].boot_timeout_s or 0),
+                               _load_to=float(kit["mcfg"].load_timeout_s or 0))
+                    print(f"[runpod] {self.model_key!r}: pod {pod_id} on "
+                          f"{sel['display_name']} runs engine "
+                          f"{kit['engine'] or 'auto'} "
+                          f"(engine_by_gpu[{kit['rule']}])", flush=True)
                 return pod_id, sel, i + 1
             except RunpodError as exc:
                 msg = str(exc).lower()
@@ -3756,7 +4200,32 @@ class RunpodPodPool:
                     last = exc
                     continue
                 raise
+        if rules and last is None and not _cache_skips_total:
+            # Only when no card was even tried for capacity: a candidate the
+            # unavailability cache skipped is a capacity miss, said below.
+            bad = [str(k) for k, v in kits.items() if v is None]
+            raise RunpodError(
+                f"RunPod: no candidate card for {self.model_key!r} could be given "
+                f"an engine — "
+                + (f"no engine_by_gpu rule takes "
+                   f"{', '.join(sorted(set(_no_rule))[:8])}" if _no_rule else "")
+                + ("; " if _no_rule and bad else "")
+                + (f"engine_by_gpu rule(s) {', '.join(bad)} could not be "
+                   f"planned (see above)" if bad else "")
+                + ". Add a rule for one of these cards, or a \"*\" rule as "
+                  "the fallback.")
         raise last or RunpodError("RunPod: no candidate GPU could be deployed (capacity).")
+
+    def _say_no_rule(self, card: str) -> None:
+        """Log, once per card per pool, that no engine rule takes a card."""
+        said = self.__dict__.setdefault("_no_rule_said", set())
+        if card in said:
+            return
+        if len(said) < 256:
+            said.add(card)
+        print(f"[runpod] {self.model_key!r}: no engine_by_gpu rule matches "
+              f"{card or '(unnamed card)'} and there is no \"*\" rule — that card "
+              f"is skipped as a candidate", flush=True)
 
     # The port appears only AFTER the image is pulled, so this budget has to
     # cover the download — the original 300s assumed the container was already
@@ -3969,10 +4438,17 @@ class RunpodPodPool:
         # different code, and a pod rented as a fallback is a card this
         # configuration accepts only when its preferred one is unavailable.
         want_image, want_gpus = "", []
+        _rules = bool(getattr(self.mcfg, "engine_by_gpu", None))
+        _kits: dict = {}
         try:
-            plan = pod_plan(self.mcfg, self.served, str(self.model_key),
-                            _model_path_for(self.model_key), api_key=self.api_key,
-                            entry=self.entry, seed_entries=self.seed_entries)
+            if _rules:
+                # Per card: the image (and probe) a pod of THIS card would
+                # have been launched with. Checked inside find_shared_pod.
+                plan = {}
+            else:
+                plan = pod_plan(self.mcfg, self.served, str(self.model_key),
+                                _model_path_for(self.model_key), api_key=self.api_key,
+                                entry=self.entry, seed_entries=self.seed_entries)
             want_image = str(plan.get("image") or "")
         except Exception as exc:
             # Without the image this check cannot be made, and making it badly
@@ -4028,7 +4504,9 @@ class RunpodPodPool:
             # Only the pool knows how long one of ITS boots may take, and that
             # is what decides whether an addressless survivor is still worth
             # waiting for or is already dead weight.
-            boot_window_s=self.boot_window_s())
+            boot_window_s=self.boot_window_s(),
+            kit_for_gpu=((lambda card: self.kit_for_card(card, cache=_kits))
+                         if _rules else None))
         if not shared_url:
             return False
         if shared_key and shared_key != self.api_key:
@@ -4064,6 +4542,18 @@ class RunpodPodPool:
             except Exception as exc:
                 print(f"[runpod] could not terminate {shared_id}: {exc}", flush=True)
             return False
+        _card = _adopted_card(self.account, shared_id)
+        # The engine it BOOTED with: recorded in the registry when it was
+        # rented, else what this pool's rules give its card.
+        _eng = ""
+        if _rules:
+            _eng = str(registry_entry(shared_id).get("engine") or "")
+            _kit = self.kit_for_card(str(_card.get("gpu") or ""), cache=_kits)
+            if _kit:
+                _eng = _eng or str(_kit.get("engine") or "")
+            if _eng:
+                print(f"[runpod] pod {shared_id} on {_card.get('gpu') or '?'} "
+                      f"runs engine {_eng}", flush=True)
         print(f"[runpod] reusing the pod already running for {self.model_key!r} "
               f"({shared_id}) instead of renting another", flush=True)
         handle = PodHandle(pod_id=shared_id, url=shared_url,
@@ -4089,7 +4579,8 @@ class RunpodPodPool:
                            # read `by_gpu: {"(adopted)": 32}`. The registry
                            # knows when we rented it ourselves; the account
                            # knows otherwise.
-                           **_adopted_card(self.account, shared_id),
+                           **_card,
+                           engine=_eng,
                            api_key=_use_key,
                            healthy=True,
                            # Same reason as the reclaim path: a pod adopted
@@ -4099,7 +4590,8 @@ class RunpodPodPool:
         self._remember_pod_key(shared_id, _use_key)
         added = self._add_pod(handle)
         register_pod(shared_id, str(self.model_key), shared_url, _use_key,
-                     hourly_usd=float(shared_rate or 0.0))  # image/gpu kept
+                     hourly_usd=float(shared_rate or 0.0),
+                     engine=_eng)  # image/gpu kept
         # True only for a pod this pool did not already hold. A duplicate is
         # not progress, and a caller looping "while it adopts something" must
         # be able to tell.
@@ -4374,6 +4866,14 @@ class RunpodPodPool:
                     "console_url": console, "started_at": time.time()}
             # …and from every SIBLING engine's reaper, which cannot see the set
             # above: each engine has its own pools and its own reaper.
+            # What THIS pod runs. One value for the whole pool unless the pool
+            # picks its engine per card (engine_by_gpu), when the candidate
+            # carries its own.
+            _pod_image = str(sel.get("_image", self._image) or "")
+            _pod_engine = str(sel.get("_engine") or "")
+            _pod_health = str(sel.get("_health_path") or self.health_path)
+            _pod_direct = bool(sel.get("_direct", getattr(self, "_direct", False)))
+            _pod_tls = bool(sel.get("_tls", getattr(self, "_tls", False)))
             register_pod(pod_id, str(self.model_key), api_key=self.api_key,
                          # The rate is known HERE, not only once the pod is
                          # ready. A boot interrupted by a restart or a crash
@@ -4381,10 +4881,11 @@ class RunpodPodPool:
                          # without this the reaper could only say "the registry
                          # records no rate for it" and drop the money.
                          hourly_usd=float(sel.get("price") or 0.0),
-                         image=str(self._image or ""),
+                         image=_pod_image,
                          gpu=str(sel["display_name"]),
                          vram_gb=float(sel.get("memory_gb") or 0.0),
-                         gpu_count=int(sel.get("gpu_count") or 1))  # url once ready
+                         gpu_count=int(sel.get("gpu_count") or 1),
+                         engine=_pod_engine)  # url once ready
             _warn = weight_transfer_warning(_model_entry(self.served or self.model_key),
                                             self.mcfg, self.account)
             if _warn:
@@ -4404,8 +4905,10 @@ class RunpodPodPool:
             # seconds. The waste that produced the figure was invisible in the
             # one place built to show it.
             _rented_at = time.time()
-            boot_to = float(self.mcfg.boot_timeout_s or self.PORT_TIMEOUT_S)
-            load_to = float(self.mcfg.load_timeout_s or self.HEALTH_TIMEOUT_S)
+            boot_to = float(sel.get("_boot_to") or self.mcfg.boot_timeout_s
+                            or self.PORT_TIMEOUT_S)
+            load_to = float(sel.get("_load_to") or self.mcfg.load_timeout_s
+                            or self.HEALTH_TIMEOUT_S)
             # Phase timings. A cold pod takes minutes and "it was slow" is not a
             # diagnosis: the image pull, the server start and the model load are
             # different problems with different fixes.
@@ -4413,8 +4916,7 @@ class RunpodPodPool:
             url = ""
             try:
                 url = client.wait_ready(pod_id, port, ready_timeout=boot_to,
-                                        direct_tcp=bool(getattr(self, "_direct", False)),
-                                        tls=bool(getattr(self, "_tls", False)))
+                                        direct_tcp=_pod_direct, tls=_pod_tls)
                 t_port = time.time()
                 print(f"[runpod] pod {pod_id}: port open after "
                       f"{t_port - t_created:.0f}s (image pull + container start)",
@@ -4425,7 +4927,7 @@ class RunpodPodPool:
                     if cancellable and self._boot_cancelled(_epoch):
                         _give_back(pod_id, "during the model load")
                         raise BootCancelled(pod_id)
-                    if _pod_health_ok(url, path=self.health_path,
+                    if _pod_health_ok(url, path=_pod_health,
                                       api_key=self.api_key):
                         print(f"[runpod] pod {pod_id}: serving after "
                               f"{time.time() - t_port:.0f}s more "
@@ -4500,7 +5002,8 @@ class RunpodPodPool:
                           gpu_count=int(sel.get("gpu_count") or 1),
                           # The candidate's own figure, already multiplied by
                           # gpu_count where the pool offered several cards.
-                          vram_gb=float(sel.get("memory_gb") or 0.0))
+                          vram_gb=float(sel.get("memory_gb") or 0.0),
+                          engine=_pod_engine)
             # The last chance, and the one that matters most: a shed that
             # lands in the seconds between "serving" and "appended" would
             # otherwise put the pod in the fleet a moment after the fleet was
@@ -4520,12 +5023,13 @@ class RunpodPodPool:
                          # So a sibling — or we, after a restart — can tell
                          # whether this pod is even adoptable: same image, and a
                          # card the pool prefers rather than someone's fallback.
-                         image=str(self._image or ""),
+                         image=_pod_image,
                          gpu=str(sel["display_name"]),
                          # ...and how big that card is, for the share of the
                          # load it should carry once adopted.
                          vram_gb=float(sel.get("memory_gb") or 0.0),
-                         gpu_count=int(sel.get("gpu_count") or 1))
+                         gpu_count=int(sel.get("gpu_count") or 1),
+                         engine=_pod_engine)
             print(f"[runpod] pod {pod_id} ready for {self.model_key!r} at {url}", flush=True)
             return h
         raise last_exc or RunpodError("RunPod: could not provision a pod.")
@@ -5419,6 +5923,7 @@ class RunpodPodPool:
                         started_at=float(info.get("created") or now),
                         gpu=str(info.get("gpu") or ""),
                         api_key=str(info.get("key") or ""),
+                        engine=str(info.get("engine") or ""),
                         healthy=True,
                         # THE RECORDED value, not `now`. Resetting it here gave
                         # every adopted pod a fresh idle lease, and adoption
@@ -6941,6 +7446,17 @@ def shared_pool_key(mcfg: "RunpodModelConfig", model_key: str,
     if not shared:
         return canonical_model_key(model_key)
     engine = resolve_pod_engine(mcfg, model_key, model_path)
+    # Every engine the pool may run, not only its default: a card whose rule
+    # names a single-model server would break the sharing on that card alone.
+    for rule in (getattr(mcfg, "engine_by_gpu", None) or []):
+        try:
+            _e = resolve_pod_engine(rule_mcfg(mcfg, rule), model_key, str(
+                (rule.get("entry") or {}).get("path") or model_path))
+        except Exception:
+            continue
+        if _e in _SINGLE_MODEL_ENGINES:
+            engine = _e
+            break
     if engine in _SINGLE_MODEL_ENGINES:
         raise RuntimeError(
             f"RunPod: model {model_key!r} asks to share pod pool {shared!r}, but a "
@@ -7835,16 +8351,45 @@ def unpark_pod(pod_id: str, to_pool_key: str = "", image: str = "",
             f"The pool is created when its model is loaded; load it first, or "
             f"name a pool that exists.")
     bearer = str(api_key or info.get("key") or getattr(pool, "api_key", "") or "")
+    # A pool that picks its engine per card: the engine, the probe and the
+    # decision all come from ONE source -- the destination pool's rule for
+    # this pod's card. No rule, no unpark: the pool would never have rented
+    # that card, and it has no engine to say the pod should be running.
+    probe_path, eng = pool.health_path, ""
+    if getattr(getattr(pool, "mcfg", None), "engine_by_gpu", None):
+        card = str(info.get("gpu") or "")
+        _kit = pool.kit_for_card(card)
+        if not _kit:
+            print(f"[runpod] not unparking pod {pid} into {key!r}: no "
+                  f"engine_by_gpu rule of that pool takes its card "
+                  f"({card or 'unrecorded'}) — it stays parked", flush=True)
+            return {"pod_id": pid, "adopted": False, "pool": key,
+                    "error": f"no engine_by_gpu rule of {key!r} takes "
+                             f"{card or 'its (unrecorded) card'}",
+                    "still_parked": True}
+        probe_path = str(_kit.get("health_path") or "/healthz")
+        eng = str(_kit.get("engine") or "")
+        was = str(info.get("engine") or "")
+        if was and was != eng and key == str(parked.get("from") or "") \
+                and not image:
+            # Back to the pool it came from, unchanged, but that pool's rule
+            # for this card now names another engine: the pod runs the old.
+            print(f"[runpod] not unparking pod {pid} into {key!r}: it runs "
+                  f"{was}, and that pool's rule for {card} now runs {eng} — "
+                  f"it stays parked", flush=True)
+            return {"pod_id": pid, "adopted": False, "pool": key,
+                    "error": f"pod runs {was}; {key!r} now runs {eng} on {card}",
+                    "still_parked": True}
     deadline = time.time() + max(1.0, float(wait_s or 0))
     url, said = "", False
     while time.time() < deadline:
         url = _recover_pod_url(pid, info) or ""
-        if url and _pod_health_ok(url, path=pool.health_path, api_key=bearer,
+        if url and _pod_health_ok(url, path=probe_path, api_key=bearer,
                                   timeout=15.0):
             break
         if not said:
             print(f"[runpod] waiting for parked pod {pid} to answer "
-                  f"{pool.health_path} before giving it to {key!r} "
+                  f"{probe_path} before giving it to {key!r} "
                   f"(up to {wait_s:.0f}s)", flush=True)
             said = True
         url = ""
@@ -7867,7 +8412,8 @@ def unpark_pod(pod_id: str, to_pool_key: str = "", image: str = "",
                   gpu=str(info.get("gpu") or ""), healthy=True,
                   last_used=time.time(),
                   gpu_count=int(info.get("gpu_count") or 1),
-                  vram_gb=float(info.get("vram_gb") or 0.0))
+                  vram_gb=float(info.get("vram_gb") or 0.0),
+                  engine=eng)
     try:
         from codai.api.runpod_client import pod_console_url
         h.console_url = pod_console_url(pid)
@@ -7883,7 +8429,8 @@ def unpark_pod(pod_id: str, to_pool_key: str = "", image: str = "",
                  image=str(image or info.get("image") or ""),
                  gpu=str(info.get("gpu") or ""),
                  vram_gb=float(info.get("vram_gb") or 0.0),
-                 gpu_count=int(info.get("gpu_count") or 1))
+                 gpu_count=int(info.get("gpu_count") or 1),
+                 engine=eng)
     # The park marker has to go, or every later reader still believes this pod
     # is parked -- including the leak list, whose whole job is to be empty.
     _registry_update(lambda d: (d.get(pid, {}).pop("parked", None) is not None)
@@ -7894,7 +8441,7 @@ def unpark_pod(pod_id: str, to_pool_key: str = "", image: str = "",
             "gpu": str(info.get("gpu") or "")}
 
 
-def pool_launch_env(pool_key: str) -> dict:
+def pool_launch_env(pool_key: str, gpu: str = "") -> dict:
     """The environment a pool would launch one of its own pods with.
 
     A pod keeps the environment it BOOTED with — the served model, the bearer
@@ -7916,6 +8463,26 @@ def pool_launch_env(pool_key: str) -> dict:
         raise LookupError(
             f"no pool {key!r} is running here, so there is no launch plan to "
             f"copy. A pool exists once its model has been loaded.")
+    if getattr(pool.mcfg, "engine_by_gpu", None):
+        # The environment depends on the CARD: each engine_by_gpu rule seeds a
+        # different engine. Without the card there is no single answer.
+        if not str(gpu or "").strip():
+            raise ValueError(
+                f"pool {key!r} picks its engine per card (engine_by_gpu), so "
+                f"its launch environment depends on the pod's card, and none "
+                f"is recorded for this pod")
+        rule = engine_rule_for_card(pool.mcfg, gpu)
+        if rule is None:
+            raise ValueError(
+                f"pool {key!r} has no engine_by_gpu rule for {gpu} — it would "
+                f"never rent that card, so there is no environment to copy")
+        mcfg, entry, path = pool._rule_view(rule)
+        plan = pod_plan(mcfg, pool.served, str(pool.model_key), path,
+                        api_key=pool.api_key, entry=entry,
+                        seed_entries=pool.seed_entries)
+        env = dict(plan.get("env") or {})
+        env.update(mcfg.env or {})
+        return env
     plan = pod_plan(pool.mcfg, pool.served, str(pool.model_key),
                     _model_path_for(pool.model_key), api_key=pool.api_key,
                     entry=pool.entry, seed_entries=pool.seed_entries)
@@ -8146,6 +8713,88 @@ def set_client_pods(model: str, pods: int, teardown: bool = False,
     out["pool"] = out["model"]
     out["model"] = key
     return out
+
+
+def _url_root(url: str) -> str:
+    u = str(url or "").strip().rstrip("/")
+    return u[:-3].rstrip("/") if u.endswith("/v1") else u
+
+
+def _is_pools_own_model(pool, entry: dict) -> bool:
+    """Whether ``entry`` is the model a pool was configured for, or an adapter
+    over it (same base path, carrying adapters).
+
+    A shared pool serves several names; an `engine_by_gpu` rule describes only
+    the pool's own model, so only that model (and its adapters) take it.
+    """
+    own = pool.entry if isinstance(getattr(pool, "entry", None), dict) else {}
+    names = {str(x).strip() for x in (
+        own.get("id"), own.get("alias"), getattr(pool, "served", ""),
+        getattr(pool, "model_key", "")) if str(x or "").strip()}
+    mine = [str(entry.get(k) or "").strip() for k in ("id", "alias")]
+    mine = [m for m in mine if m]
+    if mine and any(m in names for m in mine):
+        return True
+    base_path = str(own.get("path") or "").strip()
+    if base_path and str(entry.get("path") or "").strip() == base_path:
+        try:
+            from codai.models.text_loras import configured_specs
+            if configured_specs(entry):
+                return True
+        except Exception:
+            pass
+        return not mine           # no name of its own: it IS the base entry
+    return False
+
+
+def entry_for_pod(base: str, entry: dict) -> dict:
+    """``entry`` as the pod at ``base`` was launched with it.
+
+    For a pool that picks its engine per card (`engine_by_gpu`) the model a pod
+    loads is the RULE's entry -- another file, another engine block, another
+    `runpod.engine` -- so anything that re-sends the model to a running pod
+    (teaching it a name, an upload) must send that one, or it registers the
+    pool's default engine on a pod that does not run it. Any other pod, or a
+    base no pool here holds, gets ``entry`` back unchanged. Never raises.
+    """
+    try:
+        if not isinstance(entry, dict) or not entry:
+            return entry
+        root = _url_root(base)
+        if not root:
+            return entry
+        with _lock_for_read(_pools_lock, timeout=2.0) as got:
+            pools = list(_pools.values()) if got else []
+        for pool in pools:
+            if not getattr(getattr(pool, "mcfg", None), "engine_by_gpu", None):
+                continue
+            for p in list(getattr(pool, "pods", None) or []):
+                if _url_root(getattr(p, "url", "")) != root:
+                    continue
+                if not _is_pools_own_model(pool, entry):
+                    # Another model taught to this pod (a shared pool's
+                    # sibling): the rule describes the POOL's model, and
+                    # laying its file over this one would serve this name on
+                    # that model's weights.
+                    return entry
+                rule = engine_rule_for_card(pool.mcfg, getattr(p, "gpu", ""))
+                if rule is None:
+                    return entry
+                eng = str(getattr(p, "engine", "") or "")
+                eff = rule.get("engine") or str(pool.mcfg.engine or "")
+                if eng and eff != eng:
+                    # The config changed under a running pod: its card now
+                    # maps to another engine. Another card's rule is never a
+                    # stand-in, so there is no rule to apply.
+                    print(f"[runpod] pod {getattr(p, 'pod_id', '?')} runs "
+                          f"{eng}, but its card's rule now says {eff} — "
+                          f"sending the model's own entry", flush=True)
+                    return entry
+                return rule_entry(entry, rule)
+    except Exception as exc:                   # noqa: BLE001 - fall back, say so
+        print(f"[runpod] could not tell which engine the pod at {base} runs "
+              f"({exc}) — using the model's own entry", flush=True)
+    return entry
 
 
 def held_pod_endpoints() -> list:
@@ -8689,7 +9338,11 @@ def pods_status() -> list:
                     "data_center": getattr(p, "data_center", "") or "",
                     "cloud_type": getattr(p, "cloud_type", "") or "",
                     "pool": (pool.mcfg.pool or "") if getattr(pool, "mcfg", None) else "",
-                    "engine": (pool.mcfg.engine or "") if getattr(pool, "mcfg", None) else "",
+                    # The pod's OWN engine when its pool picks one per card
+                    # (engine_by_gpu), else the pool's.
+                    "engine": (getattr(p, "engine", "") or (
+                        (pool.mcfg.engine or "") if getattr(pool, "mcfg", None)
+                        else "")),
                 })
     # Booting pods (created, not yet serving) — visible so a slow/failing boot is
     # obvious and its vLLM log is one click away.
@@ -8969,7 +9622,8 @@ def _is_this_process(info: dict) -> bool:
 def register_pod(pod_id: str, pool_key: str = "", url: str = "",
                  api_key: str = "", hourly_usd: float = 0.0,
                  image: str = "", gpu: str = "",
-                 vram_gb: float = 0.0, gpu_count: int = 0) -> None:
+                 vram_gb: float = 0.0, gpu_count: int = 0,
+                 engine: str = "") -> None:
     """Record a pod as owned by this deployment.
 
     Two reasons, both about processes that cannot see each other: no sibling's
@@ -9024,6 +9678,12 @@ def register_pod(pod_id: str, pool_key: str = "", url: str = "",
                           "hourly_usd": float(hourly_usd
                                               or (was or {}).get("hourly_usd")
                                               or 0.0)}
+        # The engine a pod of an `engine_by_gpu` pool booted with. Written
+        # only when known (or already recorded), so a pool without rules
+        # writes the same entry it always did; carried over like image/gpu.
+        _eng = str(engine or (was or {}).get("engine") or "")
+        if _eng:
+            d[str(pod_id)]["engine"] = _eng
         return True
 
     _registry_update(_write)
@@ -9168,8 +9828,17 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
                     api_key: str = "", image: str = "",
                     gpus: Optional[list] = None,
                     exclude: Optional[set] = None,
-                    boot_window_s: float = 0.0) -> tuple:
+                    boot_window_s: float = 0.0,
+                    kit_for_gpu=None) -> tuple:
     """A pod already running for this pool: (pod_id, url, key, hourly_usd).
+
+    ``kit_for_gpu`` is for a pool that picks its engine PER CARD
+    (`engine_by_gpu`): called with the pod's recorded card, it answers the
+    launch kit a pod on that card runs (its ``image`` and ``health_path``), or
+    None when no rule takes the card. It replaces ``image`` and
+    ``health_path`` for that pod -- an A40 pod of such a pool legitimately
+    runs a different image from its L40S sibling, and comparing both against
+    one image would refuse every pod but one kind.
 
     ``key`` is the token that pod was launched with, which is not necessarily
     ours — see register_pod. Empty when unknown (an entry from before tokens were
@@ -9261,12 +9930,37 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
                 continue
             print(f"[runpod] pod {pod_id} was mid-boot when its owner stopped; "
                   f"recovered its address from RunPod: {url}", flush=True)
-        if image:
+        want_image, probe_path = image, health_path
+        if kit_for_gpu is not None:
+            card = str(info.get("gpu") or "")
+            if not card:
+                # Unrecorded (a pod registered before cards were): ask the
+                # account, as adoption does for the handle. Still blank, the
+                # callback is asked with "" -- a "*" rule takes any card.
+                try:
+                    card = str(_adopted_card(_account_hint(), pod_id).get("gpu") or "")
+                except Exception:              # noqa: BLE001 - "*" decides
+                    card = ""
+            kit = kit_for_gpu(card)
+            if not kit:
+                print(f"[runpod] not adopting pod {pod_id}: it runs on "
+                      f"{card or '(an unrecorded card)'}, and no engine_by_gpu "
+                      f"rule of this pool takes that card", flush=True)
+                continue
+            want_image = str(kit.get("image") or "")
+            probe_path = str(kit.get("health_path") or health_path)
+            theirs_eng = str(info.get("engine") or "")
+            if theirs_eng and kit.get("engine") and theirs_eng != kit.get("engine"):
+                print(f"[runpod] not adopting pod {pod_id}: it runs engine "
+                      f"{theirs_eng}, and this pool now runs "
+                      f"{kit.get('engine')} on {card}", flush=True)
+                continue
+        if want_image:
             theirs = str(info.get("image") or "")
-            if theirs != str(image):
+            if theirs != str(want_image):
                 print(f"[runpod] not adopting pod {pod_id}: it runs "
                       f"{theirs or '(an unrecorded image)'}, this pool runs "
-                      f"{image}", flush=True)
+                      f"{want_image}", flush=True)
                 continue
         if gpus:
             card = str(info.get("gpu") or "")
@@ -9276,7 +9970,7 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
                       f"{', '.join(gpus)}", flush=True)
                 continue
         key = str(info.get("key") or "") or api_key
-        if _pod_health_ok(url, path=health_path, api_key=key, timeout=15.0):
+        if _pod_health_ok(url, path=probe_path, api_key=key, timeout=15.0):
             return pod_id, url, key, float(info.get("hourly_usd") or 0.0)
         # A BUSY pod is still alive. `health_path` goes through the pod's
         # engine, and a pod still finishing 64 pages from before our restart
@@ -9288,7 +9982,7 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
         # token question is already answered.
         if str(info.get("key") or "") and _pod_health_ok(
                 url, path="/healthz", timeout=15.0):
-            print(f"[runpod] pod {pod_id} is busy (slow on {health_path}) but "
+            print(f"[runpod] pod {pod_id} is busy (slow on {probe_path}) but "
                   f"alive on /healthz with its recorded token — adopting it",
                   flush=True)
             return pod_id, url, key, float(info.get("hourly_usd") or 0.0)
@@ -9296,7 +9990,7 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
         # be mid-warm-up, or may want a token we do not have — and renting
         # beside it looks identical from the log either way.
         print(f"[runpod] not adopting pod {pod_id}: it did not answer "
-              f"{health_path} at {url} (dead, still loading, or it wants a "
+              f"{probe_path} at {url} (dead, still loading, or it wants a "
               f"token this pool does not have)", flush=True)
     return None, "", "", 0.0
 

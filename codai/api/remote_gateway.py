@@ -1366,6 +1366,13 @@ def teach_model(base: str, api_key: str, model: str) -> bool:
         entry = {}
     if not entry:
         return False
+    # The entry THIS pod was launched with: a pool that picks its engine per
+    # card (runpod.engine_by_gpu) runs another file and engine on some cards.
+    try:
+        from codai.api.runpod_worker import entry_for_pod
+        entry = entry_for_pod(base, entry)
+    except Exception:
+        pass
     # Keyed on WHICH adapter, not just the name. A retrain keeps the name and
     # changes the content id, and a remote still holding the old one answers
     # from the old weights — or, when it holds neither, from the base.
@@ -1541,6 +1548,11 @@ def ensure_model_uploaded(base: str, api_key: str, entry: dict) -> str:
     """
     import requests
 
+    try:
+        from codai.api.runpod_worker import entry_for_pod
+        entry = entry_for_pod(base, entry)
+    except Exception:
+        pass
     path = str((entry or {}).get("path") or "")
     if not path or not os.path.exists(path):
         return ""

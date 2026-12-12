@@ -1617,7 +1617,11 @@ async def runpod_repurpose(body: RunpodRepurposeRequest, request: Request):
     env = None
     if body.use_pool_env and (body.image or body.to_pool):
         try:
-            env = runpod_worker.pool_launch_env(body.to_pool)
+            # With the pod's card: a pool that picks its engine per card
+            # (engine_by_gpu) launches each card with a different env.
+            _gpu = str((runpod_worker.registry_entry(body.pod_id) or {})
+                       .get("gpu") or "")
+            env = runpod_worker.pool_launch_env(body.to_pool, gpu=_gpu)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
