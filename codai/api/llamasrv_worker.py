@@ -528,6 +528,18 @@ def _memory_group(cfg, svc_key: str):
 AUTO = "auto"
 
 
+def native_context_length(model_file: str) -> int:
+    """The context window a GGUF was trained for (``<arch>.context_length``), or 0.
+
+    Read from the header only; 0 when the file can't be read, so a caller that
+    can't tell leaves the launch alone instead of stretching on a guess."""
+    try:
+        from codai.backends.vulkan import _gguf_kv_geometry
+        return int((_gguf_kv_geometry(model_file) or {}).get("context_length") or 0)
+    except Exception:
+        return 0
+
+
 def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
                ctx: Optional[int] = None, mmproj: Optional[str] = None) -> List[str]:
     """The ``llama-server`` command line. Split out so a test can read it without
@@ -575,6 +587,15 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
 
     extra = (getattr(cfg, "extra_args", "") or "").strip()
     extra_argv = shlex.split(extra) if extra else []
+
+    # A window longer than the one the model was trained for, stretched with
+    # YaRN only when asked (rope_scaling="yarn") and only when it is needed.
+    rope = (getattr(cfg, "rope_scaling", "") or "").strip().lower()
+    if rope == "yarn" and ctx_val > 0 and "--rope-scaling" not in extra_argv:
+        native = native_context_length(model_file)
+        if native and ctx_val > native:
+            cmd += ["--rope-scaling", "yarn", "--rope-scale", f"{ctx_val / native:g}",
+                    "--yarn-orig-ctx", str(native)]
 
     # The vision projector. A multimodal GGUF without it is a text model that
     # accepts an image and describes nothing: the tower is a separate file, and

@@ -325,6 +325,6 @@ _LLAMASRV_FIELDS = (
     "tree", "repo_url", "git_ref", "cuda_architectures", "extra_cmake_args",
     "ctx", "n_gpu_layers", "parallel", "flash_attn", "cache_type_k",
     "cache_type_v", "spec_type", "spec_draft_n_max", "extra_args", "extra_env",
-    "ready_timeout_s",
+    "ready_timeout_s", "rope_scaling",
     "ram_cgroup", "ram_keep_gb", "ram_cgroup_gb", "ram_cgroup_high_margin_gb",
 )

@@ -1227,14 +1227,14 @@ _ENGINE_FORWARDED_FIELDS = {
     "llamasrv": ("ctx", "n_gpu_layers", "parallel", "flash_attn",
                  "cache_type_k", "cache_type_v", "spec_type",
                  "spec_draft_n_max", "extra_args", "extra_env", "model_id",
-                 "ready_timeout_s"),
+                 "ready_timeout_s", "rope_scaling"),
     # The llamAmpere fork server: the same RUN levers as llamasrv (ctx, GPU
     # layers, flash, the KV cache types, the verbatim extra_args that carry
     # `--jinja` for the spark2_5 template), minus speculative decoding. The
     # fork tree and CUDA arch are baked into the image, so they never forward.
     "llamampere": ("ctx", "n_gpu_layers", "parallel", "flash_attn",
                    "cache_type_k", "cache_type_v", "extra_args", "extra_env",
-                   "model_id", "ready_timeout_s"),
+                   "model_id", "ready_timeout_s", "rope_scaling"),
     # The managed MoE engines: how to RUN, never how to build (the source
     # revision, release and CUDA archs are the image's).
     "strata": ("ctx", "parallel", "drafting", "kv", "extra_args", "extra_env",

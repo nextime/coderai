@@ -5170,7 +5170,7 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
         for key in ("service_url", "model_id", "repo_url", "git_ref",
                     "cuda_architectures", "extra_cmake_args", "cache_type_k",
                     "cache_type_v", "spec_type", "extra_args", "extra_env",
-                    "api_key"):
+                    "api_key", "rope_scaling"):
             if key in d:
                 setattr(v, key, (d.get(key) or "").strip())
         if "tree" in d:

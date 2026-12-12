@@ -1134,6 +1134,16 @@ class LlamaSrvConfig:
     spec_draft_n_max: int = 0            # --spec-draft-n-max (0 = default)
     extra_args: str = ""                 # extra flags passed verbatim to llama-server
     extra_env: str = ""                  # free-form KEY=VALUE env for the subprocess
+    # Serving a window LONGER than the model was trained for. "" (the default)
+    # never stretches: a ctx above the GGUF's own context_length is passed as is.
+    # "yarn" stretches only when it has to: when the served ctx exceeds the
+    # GGUF's context_length, the launch gets --rope-scaling yarn with
+    # factor = ctx / native and --yarn-orig-ctx = native; at or below the native
+    # window nothing is added, so one entry serves 262K unstretched and 1M
+    # stretched just by changing n_ctx. Static YaRN costs some quality on short
+    # inputs, which is why it is opt-in per model. A --rope-scaling already in
+    # extra_args wins.
+    rope_scaling: str = ""
     # llama-server is told to require this bearer. Blank mints a random one per
     # launch: the port is loopback, but a local process should not be able to
     # drive another process's model by guessing a port.

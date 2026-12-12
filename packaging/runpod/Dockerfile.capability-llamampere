@@ -48,6 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY packaging/runpod/llamampere-src /src
 RUN set -eux; \
     test -f /src/CMakeLists.txt; \
+    mkdir -p /src/data; \
     cat /src/SOURCE_STAMP 2>/dev/null || echo "(no stamp)" > /src-commit; \
     cp -f /src/SOURCE_STAMP /src-commit 2>/dev/null || true
 
@@ -92,6 +93,10 @@ RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
 
 COPY --from=server /llama-server /opt/coderai/llamampere/bin/llama-server
 COPY --from=server /src-commit /opt/coderai/llamampere/SOURCE_COMMIT
+# The fork's runtime data: MoE expert profiles (--moe-profile) and the env files
+# its launchers source. A model entry names them by this path; a tree without a
+# data/ directory ships an empty one (see the build stage).
+COPY --from=server /src/data /opt/coderai/llamampere/data
 RUN chmod 755 /opt/coderai/llamampere/bin/llama-server
 
 # The worker reads this instead of deriving a path from the configured tree: the
