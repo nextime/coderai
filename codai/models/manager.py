@@ -415,6 +415,20 @@ _SEED_CACHE = None
 _REMOTE_BACKENDS = ("runpod", "remote", "node", "cluster")
 
 
+#: Engines that run a server binary of their own: they, not this process's
+#: llama.cpp, decide which tensor formats a GGUF may use.
+_OWN_BINARY_BACKENDS = ("llamasrv", "llamampere", "vllm")
+
+
+def _served_by_own_binary(entry) -> bool:
+    """True when the models.json entry pins an engine that reads the weights with
+    its own binary (llama-server forks, the managed engines, vLLM) or elsewhere."""
+    if not isinstance(entry, dict):
+        return False
+    names = {str(entry.get(k) or "").strip().lower() for k in ("backend", "engine")}
+    return bool(names & (set(_OWN_BINARY_BACKENDS) | set(MANAGED_ENGINES) | set(_REMOTE_BACKENDS)))
+
+
 def _gguf_unreadable_reason(*names):
     """``(why, path, types)`` when llama.cpp cannot read this GGUF, else None.
 
@@ -434,6 +448,13 @@ def _gguf_unreadable_reason(*names):
     import os as _os
     for name in names:
         entry = _model_entry_for(name) if name else None
+        # The check is against THIS process's llama.cpp. A model served by a
+        # server binary of its own (a fork such as llamAmpere, Strata, vLLM...)
+        # or elsewhere is read by that, not by us: zeiss 2026-12-12, llamAmpere's
+        # own 24 GB Qwen4 file (352 of 911 tensors in its AI6.5NL/AmpInt+ types)
+        # was refused here before the fork that reads it was ever started.
+        if _served_by_own_binary(entry):
+            continue
         path = (entry or {}).get('path') or (name if isinstance(name, str) else '')
         if not isinstance(path, str) or not path.lower().endswith('.gguf'):
             continue

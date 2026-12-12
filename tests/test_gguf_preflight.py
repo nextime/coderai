@@ -252,3 +252,24 @@ def test_the_handler_is_registered_once_for_every_route():
     centrally rather than caught per route -- as the host-RAM one is."""
     src = open(os.path.join(ROOT, 'codai', 'api', 'app.py')).read()
     assert src.count('@app.exception_handler(GgufUnreadable)') == 1
+
+
+# ── a model served by its own binary is not judged by this process's llama.cpp ──
+
+def test_a_model_pinned_to_a_fork_is_not_judged_here(gguf, monkeypatch):
+    """zeiss, 2026-12-12: llamAmpere's own Qwen4 file (352 of 911 tensors in its
+    AI6.5NL/AmpInt+ types) was refused before the fork that reads it started."""
+    import types
+    import codai.models.manager as mgr
+    path = gguf('atx.gguf', [('blk.0.ffn_down_exps.weight', 160)])
+    fake_lc = types.SimpleNamespace(GGML_TYPE_COUNT=40)
+    monkeypatch.setitem(sys.modules, 'llama_cpp', fake_lc)
+    entries = {}
+    monkeypatch.setattr(mgr, '_model_entry_for', lambda n: entries.get(n))
+
+    entries['m'] = {'path': path, 'backend': 'vulkan'}            # in-process: judged
+    why = mgr._gguf_unreadable_reason('m')
+    assert why and why[1] == path and 160 in why[2]
+    for backend in ('llamampere', 'llamasrv', 'strata', 'vllm', 'runpod'):
+        entries['m'] = {'path': path, 'backend': backend, 'engine': backend}
+        assert mgr._gguf_unreadable_reason('m') is None, backend
