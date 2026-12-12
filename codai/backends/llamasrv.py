@@ -116,9 +116,12 @@ class LlamaSrvBackend(VllmBackend):
                              or getattr(self._cfg, "model_id", "") or "llamasrv")
         _resolved, self._svc_key = llamasrv_worker.resolve_service_key(
             self._cfg, model_path)
-        self._url, self._bearer = llamasrv_worker.ensure_service(
-            self._cfg, model_file=model_path, ctx=(blk_ctx or _ctx or None),
-            model_name=model_name, mmproj=self._resolve_mmproj(model_name))
+        # Kept so a server that dies after the load can be started again the
+        # same way (_base): llama-server can abort on a request (a GGML_ASSERT),
+        # and the URL alone would go on pointing at a closed port.
+        self._launch = dict(model_file=model_path, ctx=(blk_ctx or _ctx or None),
+                            model_name=model_name, mmproj=self._resolve_mmproj(model_name))
+        self._url, self._bearer = llamasrv_worker.ensure_service(self._cfg, **self._launch)
 
     def _resolve_gguf(self, model_name: str) -> Optional[str]:
         """The local ``.gguf`` for this model, from the model list.
@@ -261,6 +264,18 @@ class LlamaSrvBackend(VllmBackend):
     def _base(self) -> str:
         if not self._url:
             raise RuntimeError("llama-server not started")
+        # zeiss, 2026-12-12: a llama-server aborted on a request (GGML_ASSERT) and
+        # every later request went to its closed port -- "Connection refused" in
+        # a fraction of a second -- because nothing looked at the process again.
+        # A dead server is started again here, the way the load started it.
+        from codai.api import llamasrv_worker
+        key = getattr(self, "_svc_key", None)
+        launch = getattr(self, "_launch", None)
+        code = llamasrv_worker.service_exit_code(key) if key else None
+        if code is not None and launch:
+            print(f"[llamasrv] the server for {launch.get('model_name') or key} exited "
+                  f"(code {code}); starting it again", flush=True)
+            self._url, self._bearer = llamasrv_worker.ensure_service(self._cfg, **launch)
         return self._url
 
     def _headers(self) -> Dict[str, str]:

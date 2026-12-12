@@ -503,6 +503,16 @@ def resolve_service_key(cfg, model_file: Optional[str] = None):
     return resolved, f"{engine_key(cfg)}::{base}"
 
 
+def service_exit_code(svc_key: str) -> Optional[int]:
+    """The exit code of this key's server if it has died, else None (running, or
+    never started here). A process check only: no HTTP, cheap enough per request."""
+    with _lock:
+        svc = _services.get(svc_key)
+    if not svc:
+        return None
+    return svc["proc"].poll()
+
+
 def _memory_group(cfg, svc_key: str):
     """``(group, reason)`` for a launch: the memory cgroup the server starts in, or
     ``(None, "")`` when ``ram_cgroup`` is off. One group per model, named for the
