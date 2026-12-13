@@ -517,6 +517,12 @@ class StrataAdapter(EngineAdapter):
         kv = (getattr(cfg, "kv", "") or "").strip().lower()
         if kv:
             argv += ["--kv", kv]
+        # A second build of a size Strata ships (an abliterated IQ3_S beside the
+        # official one) needs its own name, or it reuses and rebuilds the
+        # official build's packs/<size> and breaks the other model.
+        label = " ".join(str(getattr(cfg, "custom_label", "") or "").split())
+        if label:
+            argv += ["--custom-label", label]
         env, group = self._memory(cfg, root, state, key, model_name or path.name)
         if group is None:
             argv += _park_floor_args(cfg)

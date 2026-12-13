@@ -1371,6 +1371,13 @@ class StrataConfig(ManagedEngineConfig):
     # entry names an mmproj that is on disk (Qwen3.8-Flash-Next ships one); "on"
     # / "off" force it. Qwen4 (q4_lite) is set up text-only either way.
     vision: str = "auto"
+    # A custom build's name (`strata launch --custom-label`). Strata then keeps
+    # this model's packs and run config apart from the official build of the
+    # same size: packs/<family tag>custom-<slug>, e.g. "flash-next-abliterated"
+    # -> packs/qwen-custom-flash-next-abliterated. Blank = the official build's
+    # (packs/iq3_s for an IQ3_S), which a second build of that size would then
+    # share. Set per model in the entry's strata block.
+    custom_label: str = ""
     # Where Strata keeps models, packs and drafter files. Blank = <install>/Strata-data.
     data_dir: str = ""
     # Host RAM Strata leaves free when it sizes its RAM expert tier at start
