@@ -588,10 +588,13 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
     extra = (getattr(cfg, "extra_args", "") or "").strip()
     extra_argv = shlex.split(extra) if extra else []
 
-    # A window longer than the one the model was trained for, stretched with
-    # YaRN only when asked (rope_scaling="yarn") and only when it is needed.
+    # A window longer than the one the model was trained for is stretched with
+    # YaRN, and only then: at or below the GGUF's own context_length nothing is
+    # added, so short-context quality is untouched. "" / "auto" / "yarn" do this;
+    # "none" (or "off") never stretches. A --rope-scaling in extra_args wins.
     rope = (getattr(cfg, "rope_scaling", "") or "").strip().lower()
-    if rope == "yarn" and ctx_val > 0 and "--rope-scaling" not in extra_argv:
+    if (rope in ("", AUTO, "yarn") and ctx_val > 0
+            and "--rope-scaling" not in extra_argv):
         native = native_context_length(model_file)
         if native and ctx_val > native:
             cmd += ["--rope-scaling", "yarn", "--rope-scale", f"{ctx_val / native:g}",

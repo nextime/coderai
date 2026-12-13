@@ -1,10 +1,11 @@
-"""rope_scaling="yarn" stretches the window only past the GGUF's own context_length.
+"""YaRN stretches the window only past the GGUF's own context_length.
 
 A model trained for 262K can be served at 512K or 1M with YaRN, at a quality
 cost on short inputs. One entry should cover both: at or below the native
 window nothing is added, above it the factor follows the served ctx, so setting
-n_ctx to 1M on the model page is all it takes. Without the setting nothing is
-ever stretched, and a --rope-scaling written in extra_args by hand wins.
+n_ctx to 1M on the model page is all it takes. This is the default;
+rope_scaling="none" turns it off, and a --rope-scaling written in extra_args by
+hand wins.
 """
 import struct
 
@@ -50,9 +51,18 @@ def test_at_or_below_native_nothing_is_added(tmp_path):
         assert "--rope-scaling" not in _argv(cfg, m, ctx)
 
 
-def test_without_the_setting_nothing_is_stretched(tmp_path):
+def test_by_default_it_stretches_only_past_native(tmp_path):
     m = _gguf(tmp_path / "c.gguf", 262144)
-    assert "--rope-scaling" not in _argv(LlamAmpereConfig(), m, 1048576)
+    for rope in ("", "auto"):
+        cfg = LlamAmpereConfig(rope_scaling=rope)
+        assert _flag(_argv(cfg, m, 1048576), "--rope-scale") == "4"
+        assert "--rope-scaling" not in _argv(cfg, m, 262144)
+
+
+def test_none_never_stretches(tmp_path):
+    m = _gguf(tmp_path / "e.gguf", 262144)
+    for rope in ("none", "off"):
+        assert "--rope-scaling" not in _argv(LlamAmpereConfig(rope_scaling=rope), m, 1048576)
 
 
 def test_a_hand_written_rope_flag_wins(tmp_path):
