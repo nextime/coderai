@@ -113,6 +113,9 @@ class LlamaSrvBackend(VllmBackend):
 
         model_path = self._resolve_gguf(model_name)
         model_path, launch_env = self._loop_plan(model_name, _key, model_path)
+        from codai.models.launch_sig import launch_signature
+        self._sig_name, self._sig_engine = model_name, _key
+        self._launch_sig = launch_signature(self._entry_for(model_name), _key)
         self._served_name = (model_name
                              or getattr(self._cfg, "model_id", "") or "llamasrv")
         _resolved, self._svc_key = llamasrv_worker.resolve_service_key(

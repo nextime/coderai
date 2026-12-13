@@ -117,6 +117,9 @@ class ManagedEngineBackend(LlamaSrvBackend):
         self._ctx = blk_ctx or ctx or int(getattr(self._cfg, "ctx", 0) or 0) or self._ctx
 
         model_path = self._resolve_model(model_name)
+        from codai.models.launch_sig import launch_signature
+        self._sig_name, self._sig_engine = model_name, self._engine
+        self._launch_sig = launch_signature(self._entry_for(model_name), self._engine)
         self._served_name = model_name or self._model_id
         self._svc_key = w.service_key(self._cfg, model_path or "")
         self._url, self._bearer = w.ensure_service(

@@ -867,9 +867,13 @@ async def internal_reload_config(request: Request):
         if _cm is not None and getattr(_cm, "config_dir", None):
             fresh = ConfigManager(str(_cm.config_dir))
             fresh.load()
+            # The engine blocks too: a saved llamampere / strata / ... setting
+            # otherwise reached a running engine only at its next restart.
             for _f in ("remotes", "runpod", "ds4", "colibri", "k3", "ktransformers",
                        "vllm", "server", "models", "offload", "image", "jobs",
-                       "enhance", "ocr", "thermal", "broker", "cluster"):
+                       "enhance", "ocr", "thermal", "broker", "cluster",
+                       "llamasrv", "llamampere", "strata", "qwenflash", "magnitude",
+                       "maya", "glmflashlite"):
                 if hasattr(fresh.config, _f):
                     setattr(_cm.config, _f, getattr(fresh.config, _f))
     except Exception as exc:
@@ -887,15 +891,22 @@ async def internal_reload_config(request: Request):
     # the ones whose setting changed, so the next request launches them with
     # the new one. (This push is delivered only to an idle engine.)
     # Off the event loop: stopping a server waits for its process to exit.
+    # The same holds for every other launch setting -- the per-engine block
+    # (strata, llamampere, ...), the context, the projector: a running engine
+    # server keeps what it started with, so a model whose settings changed is
+    # unloaded and relaunched with them on its next request.
     def _unload_stale_loops():
         from codai.models.looping import stale_loop_models
+        from codai.models.launch_sig import stale_launch_models
         from codai.models.manager import multi_model_manager as _mmm
         done = []
-        for key in stale_loop_models(_mmm.models):
+        loops = set(stale_loop_models(_mmm.models))
+        for key in list(dict.fromkeys(list(loops) + stale_launch_models(_mmm.models))):
             if _mmm.unload_model(key):
                 done.append(key)
-                print(f"[reload] {key}: loop setting changed — unloaded; the next "
-                      "request loads it with the new setting", flush=True)
+                what = "loop setting" if key in loops else "launch settings"
+                print(f"[reload] {key}: {what} changed — unloaded; the next "
+                      "request loads it with the new settings", flush=True)
         return done
     unloaded = []
     try:
