@@ -7068,6 +7068,42 @@ class MultiModelManager:
         except (TypeError, ValueError):
             return 0.0
 
+    def _self_sized_verdict(self, cfg: dict, model_key: str, resolved_name=None,
+                            requested_id=None):
+        """For a model on a self-sizing engine (Strata): True when it may load
+        without a further check, or the ``Need`` of its cgroup when that must be
+        judged. None for every other model.
+
+        Strata pins only what the host leaves free and streams the rest from
+        disk, so a file bigger than the host is normal for it: judging it by the
+        file (or by a file size once recorded as measured_ram_gb) refused every
+        load of an 83 GB model on a 54 GB host. The registered cfg is the
+        runtime kwargs, without the entry's backend or engine blocks, so the
+        entry is read itself -- by the name the client asked for first: one file
+        can have an entry per engine, and only the alias says which.
+        """
+        from codai.models import host_ram
+        ent = cfg if (cfg or {}).get("backend") else None
+        if ent is None:
+            bts = getattr(self, "model_backend_types", {}) or {}
+            for k in (requested_id, resolved_name, model_key):
+                if k:
+                    ent = _model_entry_for(k, engine=str(bts.get(model_key) or ""))
+                    if ent:
+                        break
+        gib = self._self_sized_ram_need(ent or {})
+        if gib is None:
+            return None
+        if gib <= 0:
+            print(f"Loading '{model_key}': its engine sizes its own host RAM "
+                  f"from what the host leaves free; no pre-check")
+            return True
+        need = host_ram.Need(round(gib, 2), "cgroup",
+                             f"its engine runs in a {gib:g} GiB memory cgroup")
+        if host_ram.verdict(need, self._host_ram_budget()).ok:
+            return True
+        return need
+
     def ensure_host_ram_for(self, model_key: str, resolved_name: str = None,
                             requested_id: str = None, cfg: dict = None) -> None:
         """Refuse a load that cannot fit in host RAM, before it starts.
@@ -7106,40 +7142,18 @@ class MultiModelManager:
                     break
 
         # An engine that sizes its own RAM (Strata) is judged by its memory
-        # cgroup, not by its file: it pins only what the host leaves free and
-        # streams the rest from disk, so a file bigger than the host is normal
-        # for it. Judging it by the file (or by a file size once recorded as
-        # measured_ram_gb) refused every load of a 83 GB model on a 54 GB host.
-        # The registered cfg is the runtime kwargs built from the entry, without
-        # its backend or engine blocks, so the engine is read from the entry
-        # itself -- by the name the client asked for first: one file can have an
-        # entry per engine, and only the alias says which one this load is.
-        _ent = cfg if cfg.get("backend") else None
-        if _ent is None:
-            _bts = getattr(self, "model_backend_types", {}) or {}
-            for _k in (requested_id, resolved_name, model_key):
-                if _k:
-                    _ent = _model_entry_for(_k, engine=str(_bts.get(model_key) or ""))
-                    if _ent:
-                        break
-        _self = self._self_sized_ram_need(_ent or {})
-        if _self is not None:
-            if _self <= 0:
-                print(f"Loading '{model_key}': its engine sizes its own host RAM "
-                      f"from what the host leaves free; no pre-check")
-                return
-            need = host_ram.Need(round(_self, 2), "cgroup",
-                                 f"its engine runs in a {_self:g} GiB memory cgroup")
-            bud = self._host_ram_budget()
-            if host_ram.verdict(need, bud).ok:
-                return
+        # cgroup, not by its file (see _self_sized_verdict).
+        _self = self._self_sized_verdict(cfg, model_key, resolved_name, requested_id)
+        if _self is True:
+            return
+        need = _self
         try:
             _measured = cfg.get("measured_ram_gb")
             _measured = float(_measured) if _measured else None
         except (TypeError, ValueError):
             _measured = None
 
-        need = need if _self else host_ram.estimate_need(
+        need = need or host_ram.estimate_need(
             total_need_gb=self._get_model_used_vram_gb(
                 model_key, resolved_name, requested_id),
             # This load's OWN reservation must not count against it: it is the
