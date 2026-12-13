@@ -1,0 +1,231 @@
+From d8b17e4c5412ba553d5b0a1e2bb0fbdb3b6fdaf4 Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 13 Dec 2026 17:40:57 +0200
+Subject: [PATCH 1/2] amp-quant : AMP_WORKER=i/N splits the tensor encoding
+ across processes
+
+A worker encodes every N-th tensor that needs the encoder into the work-dir shards and exits without writing a GGUF; a final run without AMP_WORKER resumes the shards and assembles the output.
+Workers share the work dir without its lock (shards are written atomically) and refuse to start an automatic calibration.
+test-amp-quant: two workers plus the assembling run give a file byte-identical to a single-process run.
+---
+ tools/amp-quant/llama_amp_quantize_main.cpp | 76 +++++++++++++++++----
+ tools/amp-quant/test_amp_quant.cpp          | 35 +++++++++-
+ 2 files changed, 98 insertions(+), 13 deletions(-)
+
+diff --git a/tools/amp-quant/llama_amp_quantize_main.cpp b/tools/amp-quant/llama_amp_quantize_main.cpp
+index b65cbfc66..677f13f40 100644
+--- a/tools/amp-quant/llama_amp_quantize_main.cpp
++++ b/tools/amp-quant/llama_amp_quantize_main.cpp
+@@ -67,7 +67,10 @@ static void print_usage(const char * prog) {
+            "  -t, --threads <N>          CPU threads (default: auto)\n"
+            "  --cpu-only                 Pure CPU encoding & calibration (zero CUDA init)\n"
+            "  -v, --verbose              Verbose per-tensor logging\n"
+-           "  -h, --help                 Show this help\n",
++           "  -h, --help                 Show this help\n"
++           "\nEnvironment:\n"
++           "  AMP_WORKER=i/N             Encode only every N-th tensor (worker i) into the work-dir shards and exit;\n"
++           "                             run N workers in parallel, then once without AMP_WORKER to assemble the output\n",
+            prog);
+ }
+ 
+@@ -632,6 +635,18 @@ int main(int argc, char ** argv) {
+         print_usage(argv[0]);
+         return 1;
+     }
++    int64_t worker_i = 0;
++    int64_t worker_n = 0;
++    if (const char * w = getenv("AMP_WORKER")) {
++        long long wi = -1;
++        long long wn = 0;
++        if (sscanf(w, "%lld/%lld", &wi, &wn) != 2 || wn <= 0 || wi < 0 || wi >= wn || dry_run) {
++            fprintf(stderr, "ERROR: AMP_WORKER must be i/N with 0 <= i < N, and needs -o (got '%s')\n", w);
++            return 1;
++        }
++        worker_i = wi;
++        worker_n = wn;
++    }
+     if (no_cal && !allow_unwt) {
+         fprintf(stderr, "ERROR: --no-cal skips Hessian calibration and degrades quality severely; pass --allow-unweighted to confirm\n");
+         return 2;
+@@ -707,7 +722,8 @@ int main(int argc, char ** argv) {
+         lock_path      = model_work_dir / "amp_quant.lock";
+         std::error_code ec;
+         fs::create_directories(shard_dir, ec);
+-        if (!work_lock.try_lock(lock_path)) {
++        // workers share the shard dir (shards are written atomically); the final assembling run takes the lock
++        if (worker_n == 0 && !work_lock.try_lock(lock_path)) {
+             fprintf(stderr, "ERROR: another llama-amp-quantize process holds lock on '%s'\n", model_work_dir.string().c_str());
+             cleanup_in();
+             return 2;
+@@ -745,6 +761,11 @@ int main(int argc, char ** argv) {
+                        eff_cal_path.c_str(), (unsigned long long) cal_reader.meta().n_tokens_cal,
+                        cal_reader.meta().probes.size());
+                 have_cal = true;
++            } else if (worker_n > 0) {
++                fprintf(stderr, "ERROR: AMP_WORKER needs a calibration: pass --cal, --no-cal, or let one normal run create '%s' first\n",
++                        eff_cal_path.c_str());
++                cleanup_in();
++                return 2;
+             } else {
+                 printf("[llama-amp-quantize] No matching --cal supplied; running automatic calibration into '%s'...\n", eff_cal_path.c_str());
+                 // Remove any stale config sidecar BEFORE recalibrating so a failed run never leaves stale metadata.
+@@ -981,8 +1002,11 @@ int main(int argc, char ** argv) {
+     const size_t data_off_in = gguf_get_data_offset(gf_in);
+ 
+     std::ifstream fin(fs::path(model_path), std::ios::binary);
+-    std::ofstream fout(tmp_out_p, std::ios::binary | std::ios::trunc);
+-    if (!fin || !fout) {
++    std::ofstream fout;
++    if (worker_n == 0) {
++        fout.open(tmp_out_p, std::ios::binary | std::ios::trunc);
++    }
++    if (!fin || (worker_n == 0 && !fout)) {
+         fprintf(stderr, "ERROR: cannot open '%s' / '%s'\n", model_path.c_str(), tmp_out_path.c_str());
+         gguf_free(gf_out);
+         cleanup_in();
+@@ -999,7 +1023,7 @@ int main(int argc, char ** argv) {
+         return 3;
+     };
+ 
+-    if (!write_padding_zeros(fout, meta_size)) {
++    if (worker_n == 0 && !write_padding_zeros(fout, meta_size)) {
+         return fail_write("failed writing GGUF header placeholder");
+     }
+ 
+@@ -1014,6 +1038,7 @@ int main(int argc, char ** argv) {
+ 
+     size_t out_cursor = 0;
+     uint32_t n_encoded = 0, n_resumed = 0, n_copied = 0;
++    int64_t  n_worker_seen = 0;
+     std::vector<uint8_t> raw_in, encoded_all;
+     std::vector<float>   W_slice;
+ 
+@@ -1036,6 +1061,15 @@ int main(int argc, char ** argv) {
+         const bool has_row_mul = (fold_plan.row_mul_by_tensor.count(info.name) > 0);
+         const bool is_v3       = ai4_v3_is_v3_type(dst_type);
+ 
++        // a worker takes every N-th tensor that goes through the encoder; verbatim copies and folded norms are left
++        // to the assembling run
++        if (worker_n > 0) {
++            const bool encodes = !has_norm_ov && (dst_type != t->type || has_col_div || has_row_mul);
++            if (!encodes || n_worker_seen++ % worker_n != worker_i) {
++                continue;
++            }
++        }
++
+         // Fast path: untouched tensor copied verbatim byte-for-byte
+         if (dst_type == t->type && !has_norm_ov && !has_col_div && !has_row_mul) {
+             raw_in.resize(raw_bytes);
+@@ -1084,6 +1118,10 @@ int main(int argc, char ** argv) {
+             enable_fold, col_div_ptr, row_mul_ptr, quality_str, enc_opts, allow_unwt, dst_type);
+ 
+         if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_sha, encoded_all)) {
++            if (worker_n > 0) {
++                ++n_resumed;
++                continue;
++            }
+             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+             if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                 return fail_write("offset mismatch on resumed tensor " + info.name);
+@@ -1284,17 +1322,22 @@ int main(int argc, char ** argv) {
+ 
+         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
+         if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_sha, encoded_all)) {
++            if (worker_n > 0) {
++                return fail_write("failed saving shard for '" + info.name + "'");
++            }
+             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
+         }
+ 
+-        const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+-        if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+-            return fail_write("GGUF payload offset mismatch on " + info.name);
++        if (worker_n == 0) {
++            const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
++            if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
++                return fail_write("GGUF payload offset mismatch on " + info.name);
++            }
++            const size_t pad = GGML_PAD(encoded_all.size(), align_out) - encoded_all.size();
++            fout.write(reinterpret_cast<const char *>(encoded_all.data()), (std::streamsize) encoded_all.size());
++            if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + info.name);
++            out_cursor += encoded_all.size() + pad;
+         }
+-        const size_t pad = GGML_PAD(encoded_all.size(), align_out) - encoded_all.size();
+-        fout.write(reinterpret_cast<const char *>(encoded_all.data()), (std::streamsize) encoded_all.size());
+-        if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + info.name);
+-        out_cursor += encoded_all.size() + pad;
+         ++n_encoded;
+ 
+         if (verbose || is_v3) {
+@@ -1309,6 +1352,15 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
++    if (worker_n > 0) {
++        gguf_free(gf_out);
++        cleanup_in();
++        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++        printf("[llama-amp-quantize] worker %lld/%lld DONE in %.1f s | encoded=%u resumed=%u -> %s\n",
++               (long long) worker_i, (long long) worker_n, elapsed, n_encoded, n_resumed, shard_dir.string().c_str());
++        return 0;
++    }
++
+     // 7. Backpatch Final GGUF Header Metadata & Close
+     std::vector<uint8_t> meta_buf(meta_size);
+     if (gguf_get_meta_size(gf_out) != meta_size) {
+diff --git a/tools/amp-quant/test_amp_quant.cpp b/tools/amp-quant/test_amp_quant.cpp
+index 1132b7e7b..1d4ae27a9 100644
+--- a/tools/amp-quant/test_amp_quant.cpp
++++ b/tools/amp-quant/test_amp_quant.cpp
+@@ -1046,6 +1046,39 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
+               "Blocker #2: changed-config Run 3 rejects stale shards and re-encodes");
+     AMP_CHECK(fs::exists(sentinel_file), "Blocker #5: user-supplied --work-dir sentinel file preserved after cleanup");
+ 
++    // AMP_WORKER: two workers split the encoding into the shards, then a normal run assembles them; the output must be
++    // byte-identical to Run 3 (same options, one process)
++    {
++        const fs::path out_w  = tmp_dir / "tiny_out_workers.gguf";
++        const fs::path work_w = tmp_dir / "workers_work";
++        const std::string w_cmd = "\"" + q_exe.string() + "\" -m \"" + src_gguf.string() + "\" -o \"" + out_w.string() +
++                                  "\" --work-dir \"" + work_w.string() +
++                                  "\" --bpw 4.0 --no-cal --allow-unweighted --quality fast --smoke-tokens 0 --no-fold" +
++                                  (cpu_only ? " --cpu-only -t 16" : "");
++        const fs::path logw = tmp_dir / "run_worker.log";
++        bool workers_ok = true;
++        for (const char * w : { "0/2", "1/2" }) {
++#if defined(_WIN32)
++            _putenv_s("AMP_WORKER", w);
++#else
++            setenv("AMP_WORKER", w, 1);
++#endif
++            workers_ok = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1") == 0 && workers_ok;
++            workers_ok = read_all(logw).find("DONE") != std::string::npos && workers_ok;
++        }
++#if defined(_WIN32)
++        _putenv_s("AMP_WORKER", "");
++#else
++        unsetenv("AMP_WORKER");
++#endif
++        AMP_CHECK(workers_ok && !fs::exists(out_w), "AMP_WORKER runs exit 0 and write no output GGUF");
++        const int rcw = run_shell(w_cmd + " > \"" + logw.string() + "\" 2>&1");
++        const std::string outw = read_all(logw);
++        AMP_CHECK(rcw == 0 && outw.find("encoded=0 resumed=10") != std::string::npos,
++                  "AMP_WORKER: the assembling run resumes every worker shard");
++        AMP_CHECK(read_all(out_w) == read_all(out_gguf), "AMP_WORKER: output byte-identical to a single-process run");
++    }
++
+     // Inspect output GGUF metadata & tensor types!
+     struct ggml_context * ggml_out = nullptr;
+     struct gguf_init_params gp = { true, &ggml_out };
+@@ -1073,7 +1106,7 @@ static void test_quantize_e2e_cli(const std::string & self_exe, bool cpu_only) {
+     }
+ 
+     fs::remove_all(tmp_dir, ec);
+-    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AIT format-2 metadata verified)\n");
++    printf("  [PASS] test_quantize_e2e_cli (encode + resume + AMP_WORKER split + AIT format-2 metadata verified)\n");
+ }
+ 
+ int main(int argc, char ** argv) {
+-- 
+2.53.0
+

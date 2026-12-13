@@ -6,7 +6,7 @@
 #
 # Every patch is checked with `git apply --check` against the tree as left by the patches before it;
 # nothing is applied unless the whole series checks clean, and any failure exits non-zero. A tree
-# that already has the series (every patch reverse-applies) is left alone and reported.
+# that already has the series (it reverse-applies, last patch first) is left alone and reported.
 set -euo pipefail
 
 TREE="${1:?usage: $0 <llamAmpere src tree>}"
@@ -31,16 +31,6 @@ TREE="$(cd "$TREE" && pwd -P)"
 export GIT_CEILING_DIRECTORIES="$(dirname "$TREE")"
 cd "$TREE"
 
-# already applied? (all reverse-apply cleanly)
-applied=1
-for p in "${PATCHES[@]}"; do
-    git apply --reverse --check "$PATCH_DIR/$p" >/dev/null 2>&1 || { applied=0; break; }
-done
-if [[ $applied == 1 ]]; then
-    echo "llamAmpere patches already applied to $TREE (${#PATCHES[@]} patches)"
-    exit 0
-fi
-
 # check the whole series on a scratch copy of the touched files, in order, before touching the tree
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -51,6 +41,28 @@ for f in "${FILES[@]}"; do
         cp -p "$f" "$SCRATCH/$f"
     fi
 done
+# already applied? The whole series reverse-applies, last patch first, on a copy of the touched files
+mkdir -p "$SCRATCH/rev"
+for f in "${FILES[@]}"; do
+    if [[ -e "$f" ]]; then
+        mkdir -p "$SCRATCH/rev/$(dirname "$f")"
+        cp -p "$f" "$SCRATCH/rev/$f"
+    fi
+done
+applied=1
+for (( i=${#PATCHES[@]}-1; i>=0; i-- )); do
+    p="${PATCHES[$i]}"
+    if ! (cd "$SCRATCH/rev" && git apply --reverse --check "$PATCH_DIR/$p" >/dev/null 2>&1 && git apply --reverse "$PATCH_DIR/$p" >/dev/null 2>&1); then
+        applied=0
+        break
+    fi
+done
+if [[ $applied == 1 ]]; then
+    echo "llamAmpere patches already applied to $TREE (${#PATCHES[@]} patches)"
+    exit 0
+fi
+rm -rf "$SCRATCH/rev"
+
 for p in "${PATCHES[@]}"; do
     if ! (cd "$SCRATCH" && git apply --check "$PATCH_DIR/$p" && git apply "$PATCH_DIR/$p"); then
         echo "patch does not apply: $p (tree $TREE)" >&2

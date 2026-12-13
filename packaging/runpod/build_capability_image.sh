@@ -156,6 +156,7 @@ DOCKER_BUILDKIT=1 docker build -f "$DOCKERFILE" \
     --build-arg "GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" \
     --build-arg "CORE_BASE=$CORE_BASE" \
     ${CUDA_ARCHS:+--build-arg "CUDA_ARCHS=$CUDA_ARCHS"} \
+    ${BUILD_JOBS:+--build-arg "BUILD_JOBS=$BUILD_JOBS"} \
     -t "$TAG" .
 
 # The Dockerfile already proves the app imports. This proves it SERVES: a pod is
