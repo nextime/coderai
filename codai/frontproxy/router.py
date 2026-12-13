@@ -85,7 +85,7 @@ def _warn_bad_pin(model, pinned, cap, engine, fallback: bool = False) -> None:
     _warned_pins.add(key)
     if engine is None:
         reason = f"no engine named/backed '{pinned}' is declared"
-    elif not engine.is_alive():
+    elif not engine.available():
         reason = f"engine '{pinned}' is down"
     elif not engine.can_serve(cap):
         reason = (f"engine '{pinned}' (backend '{engine.backend}') can't serve a "
@@ -246,7 +246,10 @@ def pick_engine(registry: EngineRegistry, path: str, method: str,
             except Exception:
                 pass
             e = registry.by_name(pinned)
-            if e is not None and e.can_serve(cap) and e.is_alive():
+            # available(): running, or a parked on-demand engine the front
+            # starts before forwarding -- a pin to a stopped engine is not a
+            # pin to a dead one.
+            if e is not None and e.can_serve(cap) and e.available():
                 return e
             # Co-located GGUF-isolation sibling: the split runs a "<name>-gguf"
             # engine on the SAME card. A model pinned to the torch engine but needing
@@ -255,7 +258,7 @@ def pick_engine(registry: EngineRegistry, path: str, method: str,
             # so the pin's intent (that physical card) is still honoured. Not a 503.
             sib_name = (pinned[:-5] if pinned.endswith("-gguf") else f"{pinned}-gguf")
             sib = registry.by_name(sib_name)
-            if sib is not None and sib.can_serve(cap) and sib.is_alive():
+            if sib is not None and sib.can_serve(cap) and sib.available():
                 return sib
             _warn_bad_pin(model, pinned, cap, e, fallback=pin_fallback)
             # Default: a hard pin fails rather than running elsewhere. When the
@@ -291,7 +294,7 @@ def pick_engine(registry: EngineRegistry, path: str, method: str,
         # owns this model over loading a second copy on a different one.
         if model:
             owner = registry.engine_owning(model)
-            if owner is not None and owner.can_serve(cap) and owner.is_alive():
+            if owner is not None and owner.can_serve(cap) and owner.available():
                 return owner
 
         # 4. Configured default engine, when it can serve this request.

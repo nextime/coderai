@@ -658,6 +658,9 @@ class EngineSupervisor:
             preexec_fn=_engine_preexec if os.name == "posix" else None,
         )
         engine.proc = proc
+        engine.parked = False
+        engine.last_used = time.monotonic()
+        engine.booting = True
         # A freshly (re)spawned engine is never paused/frozen — clear any thermal
         # supervision state left over from the previous process.
         engine.therm_paused = False
@@ -712,6 +715,13 @@ class EngineSupervisor:
         except Exception as exc:
             reason = f"pump error: {exc!r}"
         alive = proc.poll() is None
+        if not alive and getattr(engine, "parked", False) and engine.proc is proc:
+            try:
+                self._emit_log(tag, f"[pump] engine stopped (on demand, idle) "
+                                    f"rc={proc.returncode}")
+            except Exception:
+                pass
+            return
         try:
             self._emit_log(
                 tag,
@@ -806,8 +816,11 @@ class EngineSupervisor:
         engines = self._build_engines()
         self._set_primary(engines)       # configured engine owns admin/sessions
         self._assign_models(engines)     # set CODERAI_ENGINE_MODELS before spawning
+        self._mark_on_demand(engines)
         for engine in engines:
             self.registry.add(engine)
+            if engine.parked:
+                continue                 # on demand: started by the first request
             self._spawn(engine)
             if engine.remote:
                 # Nothing was spawned with an env: the node learns what it owns
@@ -849,6 +862,190 @@ class EngineSupervisor:
             self._thermal_thread.start()
         atexit.register(self.stop_all)
 
+    # ------------------------------------------------------------ on-demand engines
+    def _on_demand_enabled(self) -> bool:
+        return bool(getattr(self.config.server, "engine_on_demand", True))
+
+    def _idle_stop_s(self) -> float:
+        try:
+            return max(0.0, float(getattr(self.config.server,
+                                          "engine_idle_stop_s", 300.0) or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _always_on(self) -> set:
+        raw = getattr(self.config.server, "engine_always_on", None) or []
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        return {str(n).strip().lower() for n in raw if str(n).strip()}
+
+    def _preload_keys(self) -> set:
+        """Routable ids of the models marked ``load_mode: "load"`` -- the ones an
+        engine loads as it starts. An engine owning one must start at boot, or the
+        operator's "load this at startup" would silently become "on first use"."""
+        if not self.models_path:
+            return set()
+        try:
+            with open(self.models_path) as f:
+                data = json.load(f)
+        except Exception:
+            return set()
+        from codai.frontproxy.assignment import _CATEGORIES, _route_key
+        out = set()
+        for cat in _CATEGORIES:
+            for entry in data.get(cat, []) or []:
+                if isinstance(entry, dict) and entry.get("load_mode") == "load":
+                    k = _route_key(entry)
+                    if k:
+                        out.add(k)
+        return out
+
+    def _mark_on_demand(self, engines) -> None:
+        """Decide, before anything is spawned, which engines start now and which
+        wait for their first request (server.engine_on_demand).
+
+        Never on demand: the primary (it owns admin, sessions, the broker and the
+        RunPod pools, and is the fallback for everything), cluster nodes (nobody
+        here spawns them), a single-engine install (the one engine IS the
+        primary), and engines listed in server.engine_always_on. An on-demand
+        engine owning a model marked to load at startup still starts at boot."""
+        local = [e for e in engines if not e.remote]
+        if not self._on_demand_enabled() or len(local) < 2:
+            return
+        always = self._always_on()
+        preload = self._preload_keys()
+        for e in local:
+            if e.primary or getattr(e, "role", "engine") != "engine":
+                continue
+            if e.name.lower() in always:
+                continue
+            e.on_demand = True
+            owns_preload = sorted(set(e.assigned_models or ()) & preload)
+            if owns_preload:
+                print(f"[front] engine '{e.name}' is on demand but owns model(s) "
+                      f"marked to load at startup ({', '.join(owns_preload)}) — "
+                      f"starting it now", flush=True)
+                continue
+            e.parked = True
+            e.healthy = False
+            print(f"[front] engine '{e.name}' is on demand — not started until a "
+                  f"request or a load needs it (server.engine_on_demand)", flush=True)
+
+    def wake(self, engine: Engine, reason: str = "") -> bool:
+        """Start a parked on-demand engine. Returns True when a start was issued.
+
+        Also refreshes the idle clock of an engine that is already up, so an
+        engine a request has just been routed to cannot be stopped under it.
+        Idempotent and thread-safe; never counts as a crash restart."""
+        engine.last_used = time.monotonic()
+        if engine.remote or not engine.parked:
+            return False
+        with self._restart_lock:
+            if not engine.parked or self._stopped.is_set():
+                return False
+            if not _port_is_free(engine.port):
+                print(f"[front] engine '{engine.name}': port {engine.port} is in use "
+                      f"by another process — starting it anyway; it will fail to "
+                      f"bind if the port stays taken", flush=True)
+            print(f"[front] starting on-demand engine '{engine.name}'"
+                  + (f" ({reason})" if reason else ""), flush=True)
+            # A deliberate start is not a respawn: it must not count towards the
+            # crash-loop breaker.
+            self._restart_times.pop(engine.id, None)
+            self._spawn(engine)
+        return True
+
+    @staticmethod
+    def _active_tasks(engine) -> bool:
+        for t in (getattr(engine, "tasks", None) or []):
+            if isinstance(t, dict) and t.get("status") in ("running", "queued", "paused"):
+                return True
+        return False
+
+    def _engine_busy(self, engine) -> bool:
+        """Anything that makes stopping this engine unsafe or wasteful. Errs on
+        the side of busy: an engine whose last poll failed is treated as busy,
+        because a GIL-blocked load answers no poll."""
+        try:
+            stale_after = max(10.0, 3.0 * float(self.config.server.proxy_status_timeout))
+        except Exception:
+            stale_after = 12.0
+        poll_stale = (time.monotonic() - float(getattr(engine, "last_ok", 0.0) or 0.0)
+                      > stale_after)
+        return bool(
+            not engine.healthy
+            or poll_stale
+            or int(getattr(engine, "inflight", 0) or 0) > 0
+            or engine.loaded_models
+            or getattr(engine, "loading", None)
+            or self._active_tasks(engine)
+            or engine.draining
+            or getattr(engine, "therm_paused", False)
+            or getattr(engine, "therm_sigstopped", False)
+            or engine.name in self._pending_reload)
+
+    def _maybe_idle_stop(self, engine) -> bool:
+        """Stop an on-demand engine that has held nothing for engine_idle_stop_s.
+        Returns True when it was stopped."""
+        if not engine.on_demand or engine.parked or engine.remote:
+            return False
+        limit = self._idle_stop_s()
+        if limit <= 0 or not self._on_demand_enabled():
+            return False
+        now = time.monotonic()
+        if self._engine_busy(engine):
+            engine.last_used = now
+            return False
+        if now - float(getattr(engine, "last_used", now) or now) < limit:
+            return False
+        return self._park(engine, f"idle for {limit:.0f}s with no model loaded")
+
+    def _park(self, engine, reason: str) -> bool:
+        """Stop an engine on purpose. It is marked parked BEFORE it is signalled,
+        under the in-flight lock, so the poll loop never reads its exit as a crash
+        and a request that slipped in first keeps it running."""
+        with self._restart_lock:
+            if engine.parked or self._stopped.is_set():
+                return False
+            with engine._inflight_lock:
+                if engine.inflight > 0:
+                    return False
+                engine.parked = True
+            proc = engine.proc
+            print(f"[front] stopping on-demand engine '{engine.name}' ({reason}); "
+                  f"it starts again on the next request", flush=True)
+            self.registry.update_state(engine.id, healthy=False, loaded_models=[],
+                                       loaded_info=[], tasks=[], cooling=None)
+            engine.vram = None
+            engine.loading = None
+            engine.booting = False
+            self._health.pop(engine.id, None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+        return True
+
     def _push_assignment_if_changed(self, client) -> None:
         """When models.json changes (admin add/remove model), re-compute the
         per-engine assignment and push it live to every engine + the front's
@@ -887,6 +1084,12 @@ class EngineSupervisor:
                 assignment = {}
             for e in real:
                 e.assigned_models = set(assignment.get(e.name, []))
+                if not e.remote:
+                    # What the engine reads at its NEXT start -- an on-demand
+                    # engine is started long after boot, and must not come up
+                    # owning the boot-time list.
+                    e.env["CODERAI_ENGINE_MODELS"] = json.dumps(
+                        assignment.get(e.name, []))
         # Queue a reload to EVERY worker (engines + system) so they re-read
         # models.json. Pushing to a mid-generation engine would block on its GIL, so
         # _flush_pending_reloads() delivers each once that worker is idle.
@@ -904,6 +1107,11 @@ class EngineSupervisor:
         now = time.time()
         for e in self.registry.all():
             if e.name not in self._pending_reload:
+                continue
+            if e.parked:
+                # Nothing to push to: it reads models.json and its assignment
+                # (CODERAI_ENGINE_MODELS, kept current above) when it starts.
+                self._pending_reload.pop(e.name, None)
                 continue
             if getattr(e, "inflight", 0) > 0:
                 continue   # still generating — keep it queued
@@ -1134,6 +1342,8 @@ class EngineSupervisor:
                             continue   # the cache/downloads worker isn't on the GPU
                         if engine.remote:
                             continue   # the node's own front watches its cards
+                        if engine.parked:
+                            continue   # not running: nothing to pause
                         ecards = (self._engine_cards(engine, cards)
                                   if settings.gpu_enabled else [])
                         gpu_hot = gpu_warm = False
@@ -1222,6 +1432,10 @@ class EngineSupervisor:
                 # down until a manual restart_engine() revives it — don't poll/respawn.
                 if engine.id in self._quarantined:
                     continue
+                # A parked on-demand engine is stopped on purpose: not polled (a
+                # poll would only fail) and never respawned from here.
+                if engine.parked:
+                    continue
                 # Respawn engines whose process has exited.
                 if engine.proc is not None and engine.proc.poll() is not None:
                     self._maybe_restart(engine)
@@ -1232,6 +1446,7 @@ class EngineSupervisor:
                     if r.status_code == 200:
                         d = r.json()
                         healthy = True
+                        engine.booting = False
                         loaded = d.get("loaded_models") or []
                         # Cooling indicator: the FRONT's thermal supervisor owns the
                         # pause state (it's what pauses ALL engines on a global CPU
@@ -1278,6 +1493,11 @@ class EngineSupervisor:
                     self._health[engine.id] = healthy
                     print(f"[front] engine '{engine.name}' "
                           f"{'ready' if healthy else 'not responding'}", flush=True)
+                try:
+                    self._maybe_idle_stop(engine)
+                except Exception as exc:
+                    print(f"[front] idle stop of '{engine.name}' skipped: {exc}",
+                          flush=True)
             self._stopped.wait(self.config.server.proxy_status_timeout)
         client.close()
 
@@ -1387,6 +1607,8 @@ class EngineSupervisor:
                 return
             if engine.id in self._quarantined:
                 return
+            if engine.parked:
+                return        # stopped on purpose (idle): not a crash
             code = engine.proc.poll() if engine.proc else None
             tail = " | ".join(list(self._logs.get(engine.id, []))[-3:])
             # Circuit breaker: a GPU that has fallen off the bus (e.g. the Polaris

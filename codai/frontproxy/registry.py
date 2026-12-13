@@ -119,6 +119,25 @@ class Engine:
     last_error: str = ""
     caps_fixed: bool = False       # cluster.nodes narrowed the capabilities: keep them
     node_sig: object = field(default=None, repr=False, compare=False)
+    # On-demand engines (server.engine_on_demand). An idle engine process costs
+    # host RAM for nothing -- each one imports torch, llama.cpp and the whole API
+    # router graph (~0.65 GiB anonymous memory with no model loaded) -- and that
+    # RAM is taken from the largest model's share. An ``on_demand`` engine is not
+    # started until a request or a load needs it, and is stopped again once it
+    # has held nothing for server.engine_idle_stop_s.
+    on_demand: bool = False
+    # The process is deliberately NOT running (never started, or stopped idle).
+    # Distinct from dead: nothing about a parked engine is an error, the router
+    # may still pick it (the front starts it first), and the supervisor neither
+    # polls nor respawns it.
+    parked: bool = False
+    # time.monotonic() of the last moment this engine was in use or asked for;
+    # the idle-stop clock runs from here.
+    last_used: float = field(default_factory=time.monotonic)
+    # Spawned and not yet answered its first poll. Requests to an on-demand
+    # engine wait out this window in the front instead of failing on a refused
+    # connection.
+    booting: bool = False
 
     def __post_init__(self):
         if not self.url:
@@ -149,8 +168,13 @@ class Engine:
         elsewhere. A None proc means externally managed; assume alive.
 
         While draining (a restart is pending) it reports not-alive so the router
-        diverts new traffic elsewhere and the existing requests can finish."""
+        diverts new traffic elsewhere and the existing requests can finish.
+
+        A parked (on-demand, stopped) engine is not alive: nothing answers on its
+        port. Routing asks :meth:`available` instead, which also accepts it."""
         if self.draining:
+            return False
+        if self.parked:
             return False
         if self.remote:
             # No process to ask: a node is alive exactly when its last poll
@@ -162,6 +186,21 @@ class Engine:
         except Exception:
             return True
 
+    def available(self) -> bool:
+        """Can a request be sent here: the process is up, or it is a parked
+        on-demand engine the front will start before forwarding."""
+        if self.draining:
+            return False
+        return self.parked or self.is_alive()
+
+    def state(self) -> str:
+        """One word for status pages: running | starting | stopped | down."""
+        if self.parked:
+            return "stopped"
+        if self.healthy:
+            return "running"
+        return "starting" if self.is_alive() else "down"
+
     def enter_request(self, meta: Optional[dict] = None) -> Optional[str]:
         """Mark a request in-flight. Returns a request id to pass to exit_request.
         ``meta`` (model/kind/path) is stored so the front can show a synthetic task
@@ -170,6 +209,7 @@ class Engine:
         rid = _u.uuid4().hex[:12]
         with self._inflight_lock:
             self.inflight += 1
+            self.last_used = _t.monotonic()
             # EVERY request gets a timestamp, not just the inference ones that get
             # ``meta``. Without this a leaked non-inference request is invisible:
             # the count says "13 in flight" and the Tasks page shows nothing, which
@@ -201,6 +241,8 @@ class Engine:
                 self.inflight -= 1
             if rid:
                 self.active.pop(rid, None)
+            # The idle-stop clock starts when the last request ENDS.
+            self.last_used = time.monotonic()
 
     def reap_stale_requests(self, max_age_s: float) -> int:
         """Release in-flight entries older than ``max_age_s``. Returns how many.
@@ -422,6 +464,13 @@ class EngineRegistry:
         with self._lock:
             cands = [e for e in self._engines.values()
                      if e.healthy and e.can_serve(required_cap)]
+            if not cands:
+                # Nothing running can take it: a parked on-demand engine can,
+                # once the front starts it. Without this a capability only a
+                # stopped engine has (vllm, strata, ...) would 503 forever.
+                cands = [e for e in self._engines.values()
+                         if e.parked and not e.draining
+                         and e.can_serve(required_cap)]
         if not cands:
             return None
 

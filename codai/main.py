@@ -875,6 +875,8 @@ def main():
                                      timeout=_wait_budget + 30.0)
                     if _r.status_code == 200:
                         total += float((_r.json() or {}).get("freed_gb") or 0.0)
+                except _httpx.ConnectError:
+                    continue      # sibling not running (on-demand, stopped): holds no VRAM
                 except Exception as _e:
                     print(f"  [cosite-evict] sibling {_u} failed: {_e}", flush=True)
             return total
@@ -884,6 +886,13 @@ def main():
             print(f"  Cross-engine VRAM release enabled (co-located: {', '.join(_cosited)})")
         except Exception as _e:
             print(f"  Cross-engine VRAM release setup failed: {_e}")
+        # A sibling may already hold the card for training: this engine may have
+        # been started on demand long after the one-shot reserve notice went out.
+        try:
+            from codai.models import gpu_lock as _gpu_lock
+            _gpu_lock.sync_from_siblings()
+        except Exception as _e:
+            print(f"  [gpu-lock] sibling reservation sync skipped: {_e}")
 
     print(f"\nLoad mode: {load_mode}")
     if load_mode == "ondemand":

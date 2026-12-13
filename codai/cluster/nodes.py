@@ -133,7 +133,14 @@ def aggregate_state(registry, rpc_endpoints: Optional[list] = None,
         if getattr(e, "role", "engine") == "system" or getattr(e, "remote", False):
             continue      # a node reports ITS cards, never nodes of its own
         engines.append({"name": e.name, "backend": e.backend, "healthy": e.healthy,
+                        "state": e.state() if hasattr(e, "state") else "",
                         "vram": e.vram, "loaded": sorted(e.loaded_models)})
+        if getattr(e, "parked", False):
+            # Stopped on demand, started by the first request routed to it: what
+            # it can serve is still on offer, or a head would stop sending it
+            # the work that starts it.
+            caps |= set(e.capabilities or ())
+            continue
         if not e.healthy:
             continue
         healthy = True

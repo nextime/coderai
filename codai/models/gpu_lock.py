@@ -28,6 +28,47 @@ def reserved() -> bool:
     return _local_reason is not None or bool(_sibling_reasons)
 
 
+def local_reason():
+    """This engine's OWN reservation (not a sibling's), or None. Reported in
+    /internal/engine-state so a sibling that starts later -- an on-demand engine
+    -- learns of a reservation it was not running to receive."""
+    return _local_reason
+
+
+def sync_from_siblings(timeout: float = 3.0) -> int:
+    """Adopt the reservations co-located siblings hold right now. Called once as
+    an engine starts: the reserve notice is a one-shot POST, so an engine that
+    was not running when training began (an on-demand engine) would otherwise
+    load a model into the training's VRAM. Returns how many it adopted."""
+    urls = _cosited_urls()
+    if not urls:
+        return 0
+    try:
+        import httpx
+    except Exception:
+        return 0
+    tok = os.environ.get("CODERAI_INTERNAL_TOKEN") or ""
+    n = 0
+    for u in urls:
+        try:
+            r = httpx.get(f"{u}/internal/engine-state",
+                          headers={"x-coderai-internal": tok}, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            d = r.json() or {}
+        except Exception:
+            continue            # a sibling that is not running holds nothing
+        reason = d.get("gpu_reserved")
+        if reason:
+            # Keyed by the sibling's engine name: that is the "from" its own
+            # release notice will carry, so the release clears this entry.
+            set_sibling(str(d.get("engine") or u), reason)
+            print(f"  [gpu-lock] sibling {d.get('engine') or u} holds the GPU "
+                  f"({reason}) — loads here wait for it", flush=True)
+            n += 1
+    return n
+
+
 def current_reason() -> str:
     with _cv:
         if _local_reason:
@@ -101,6 +142,10 @@ def _notify_siblings(reason) -> None:
         try:
             httpx.post(f"{u}{path}", json={"from": me, "reason": reason or ""},
                        headers={"x-coderai-internal": tok}, timeout=15.0)
+        except httpx.ConnectError:
+            # Not running (an on-demand engine that is stopped): it adopts the
+            # reservation from /internal/engine-state when it starts.
+            continue
         except Exception as e:
             print(f"  [gpu-lock] sibling {u}{path} failed: {e}", flush=True)
 

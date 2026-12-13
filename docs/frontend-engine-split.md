@@ -41,6 +41,41 @@ multi-engine).
 | `engine_specs` | `null` | Explicit heterogeneous engines (see below). Overrides `engines`/`engine_gpus` |
 | `proxy_status_timeout` | `2.0` | Short timeout (s) for status/UI proxying |
 | `proxy_max_inflight` | `64` | Max concurrent proxied requests through the front |
+| `engine_on_demand` | `true` | Start engines other than the primary only when a request or load needs them, and stop them when idle. `false` = old behaviour: every engine starts at boot and never stops |
+| `engine_idle_stop_s` | `300` | Stop an on-demand engine after this many seconds with no model loaded, no request, no running task and no pending work. `0` = never stop (still started on demand) |
+| `engine_start_timeout_s` | `300` | How long a request waits for an on-demand engine to come up before it is forwarded anyway |
+| `engine_always_on` | `[]` | Engine names that keep the old always-running behaviour, e.g. `["radeon"]` |
+
+### On-demand engines
+
+Every engine process costs host RAM before it holds a model: it imports torch,
+llama.cpp and the whole API, about 0.65 GiB of anonymous memory each (more on a
+Vulkan card, whose driver initialises as well). An install with a GGUF sibling,
+a Radeon, vLLM, llama-server forks and managed MoE engines spends several GiB
+on idle engines that the largest model could have used. So by default:
+
+- The **primary** engine (admin, sessions, broker, RunPod) and the
+  `coderai-system` worker always run. A single-engine install is unaffected.
+- Any other engine is **not started at boot**, unless it owns a model with
+  `load_mode: "load"` — those still load at startup.
+- The first request or admin load routed to a stopped engine **starts it**. The
+  request waits (a streaming request gets the usual keepalives, "starting engine
+  …") for up to `engine_start_timeout_s`.
+- An engine with no model loaded, nothing in flight, no running task, no load in
+  progress and no pending reload is **stopped** after `engine_idle_stop_s`. This
+  is a deliberate stop: it is not logged as a crash, not respawned, and does not
+  count towards the crash-loop breaker (`engine_crashloop_max`). A model's own
+  idle unload is what usually brings an engine to that state.
+- Status pages show such an engine as `stopped` (grey), `/admin/api/engines` and
+  `/healthz` report `"state": "stopped"`; nothing polls it, so nothing restarts it
+  by accident. A cluster node still advertises a stopped engine's capabilities.
+- An engine that starts while a co-located sibling holds the GPU for training
+  picks up that reservation from the sibling's `/internal/engine-state`.
+
+The first request to a stopped engine pays its start (Python + torch import,
+typically tens of seconds). List latency-sensitive engines in
+`engine_always_on`, or set `engine_on_demand: false` to go back to every engine
+always running.
 
 ### Heterogeneous engines (e.g. NVIDIA + Radeon)
 

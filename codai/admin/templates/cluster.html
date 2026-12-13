@@ -202,7 +202,7 @@ async function clRefresh(){
 
   document.getElementById('cl-engines').innerHTML = engines.length ? engines.map(e => `<tr>
     <td><b>${esc(e.name)}</b>${e.primary ? ' <span class="cl-dim">(primary)</span>' : ''}</td><td>${esc(e.backend)}</td>
-    <td>${ok(e.healthy, 'ready', e.processing ? 'busy' : 'not responding')}${e.cooling ? ' <span class="cl-dim">cooling</span>' : ''}</td>
+    <td>${e.state === 'stopped' ? '<span class="cl-dim">stopped (on demand)</span>' : ok(e.healthy, 'ready', e.processing ? 'busy' : 'not responding')}${e.cooling ? ' <span class="cl-dim">cooling</span>' : ''}</td>
     <td>${pills(e.capabilities)}</td><td>${vram(e.vram)}</td><td>${short(e.loaded_models)}</td><td>${e.inflight || 0}</td><td class="cl-dim">${esc(e.pid || '')}</td></tr>`).join('')
     : '<tr><td colspan="8" class="dim">—</td></tr>';
 

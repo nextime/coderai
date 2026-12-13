@@ -686,7 +686,15 @@ async def internal_engine_state():
             admission[_k] = _v
     except Exception:
         admission = {}
+    gpu_reserved = None
+    try:
+        from codai.models import gpu_lock as _gl
+        gpu_reserved = _gl.local_reason()
+    except Exception:
+        gpu_reserved = None
     return {"ok": True, "pid": _os.getpid(), "loaded_models": loaded,
+            "engine": _os.environ.get("CODERAI_ENGINE_NAME") or "",
+            "gpu_reserved": gpu_reserved,
             "loaded_info": loaded_info, "load": load, "admission": admission,
             "vram": vram, "tasks": tasks, "cooling": cooling, "paused": paused}
 

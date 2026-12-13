@@ -317,8 +317,13 @@ async function loadEngines(){
   if (!engines.length) { card.style.display = 'none'; return; }
   card.style.display = '';
   document.getElementById('engines-body').innerHTML = engines.map(e => {
-    const dot = e.healthy ? '#3fb950' : '#e5534b';
-    const state = e.healthy ? 'healthy' : 'down / starting';
+    // An on-demand engine with nothing to do is stopped on purpose (grey,
+    // not red): it starts again on the next request routed to it.
+    const stopped = e.state === 'stopped';
+    const dot = e.healthy ? '#3fb950' : (stopped ? '#8b949e' : '#e5534b');
+    const state = e.healthy ? 'healthy'
+      : stopped ? 'stopped (on demand — starts on next request)'
+      : e.state === 'starting' ? 'starting' : 'down / starting';
     const vram = e.vram ? `${(e.vram.used ?? 0).toFixed ? e.vram.used.toFixed(1) : e.vram.used}/${e.vram.total} GB` : '';
     const cool = e.cooling ? ` <span class="badge badge-warn" style="font-size:9px">❄ cooling</span>` : '';
     const prim = e.primary ? ` <span class="badge badge-user" style="font-size:9px">primary</span>` : '';

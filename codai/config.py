@@ -123,6 +123,29 @@ class ServerConfig:
     engine_restart_drain_grace: float = 30.0  # on engine restart, wait this many seconds
                                               # for in-flight requests to finish before
                                               # killing the process (0 = bounce immediately)
+    # On-demand engines. Every engine process costs host RAM before it holds a
+    # model: it imports torch, llama.cpp and the whole API, about 0.65 GiB of
+    # anonymous memory each (more on a Vulkan card, whose driver initialises
+    # too), and an install with several engine nodes (a GGUF sibling, a Radeon,
+    # vLLM, llama-server forks, managed MoE engines) spends several GiB that the
+    # largest model could have used. With engine_on_demand (default) an engine
+    # other than the primary is not started at boot: the first request or load
+    # routed to it starts it (the request waits, with keepalives on a stream,
+    # up to engine_start_timeout_s), and it is stopped again after
+    # engine_idle_stop_s with no model loaded, no request, no task and no
+    # pending work. A deliberate stop is not a crash: it is not logged as one,
+    # not respawned and does not count towards the crash-loop breaker.
+    #   - The PRIMARY engine (admin, sessions, broker, RunPod) and the
+    #     coderai-system worker always run.
+    #   - An engine owning a model with load_mode "load" still starts at boot.
+    #   - engine_always_on: engine names that keep the old behaviour, e.g.
+    #     ["radeon"] when the first request must not pay the engine start.
+    # engine_on_demand: false restores the old behaviour for every engine
+    # (all started at boot, never stopped when idle).
+    engine_on_demand: bool = True
+    engine_idle_stop_s: float = 300.0     # stop an idle on-demand engine after this (0 = never)
+    engine_start_timeout_s: float = 300.0  # how long a request waits for an engine to start
+    engine_always_on: list = field(default_factory=list)
     # Process-isolate GGUF (llama.cpp) inference from torch/diffusers on NVIDIA.
     # llama.cpp's CUDA backend and PyTorch sharing one process corrupts the CUDA
     # context — after a GGUF model runs, the next torch kernel (e.g. a diffusers
@@ -2810,6 +2833,10 @@ class ConfigManager:
                 "inflight_max_age_s": self.config.server.inflight_max_age_s,
                 "gpu_swap_batch": self.config.server.gpu_swap_batch,
                 "engine_restart_drain_grace": self.config.server.engine_restart_drain_grace,
+                "engine_on_demand": self.config.server.engine_on_demand,
+                "engine_idle_stop_s": self.config.server.engine_idle_stop_s,
+                "engine_start_timeout_s": self.config.server.engine_start_timeout_s,
+                "engine_always_on": self.config.server.engine_always_on,
                 "isolate_gguf_engine": self.config.server.isolate_gguf_engine,
                 "engine_specs": self.config.server.engine_specs,
                 "default_engine": self.config.server.default_engine,

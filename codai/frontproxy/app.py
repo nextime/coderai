@@ -288,6 +288,58 @@ class FrontProxy:
             out[k] = v
         return out
 
+    # ------------------------------------------------------- on-demand engines
+    def _engine_start_timeout(self) -> float:
+        try:
+            return max(1.0, float(getattr(self.config.server,
+                                          "engine_start_timeout_s", 300.0) or 300.0))
+        except (TypeError, ValueError):
+            return 300.0
+
+    def _engine_waiting(self, engine) -> bool:
+        """True while a request to ``engine`` must wait before being forwarded:
+        it is a parked on-demand engine, or one just started that has not
+        answered its first poll. A running engine that is merely busy is never
+        waited on here -- requests queue on it as they always did."""
+        if engine is None or getattr(engine, "remote", False):
+            return False
+        if not getattr(engine, "on_demand", False):
+            return False
+        if engine.parked:
+            return True
+        return bool(getattr(engine, "booting", False)) and not engine.healthy
+
+    async def _wake_engine(self, engine, reason: str = "") -> None:
+        """Start a parked on-demand engine (or just refresh its idle clock).
+        The spawn runs in a thread: Popen of a large process is not free."""
+        if engine is None or getattr(engine, "remote", False):
+            return
+        sup = self.supervisor
+        if sup is None:
+            return
+        if engine.parked:
+            import asyncio as _asyncio
+            await _asyncio.to_thread(sup.wake, engine, reason)
+        else:
+            engine.last_used = time.monotonic()
+
+    async def _engine_up(self, engine, reason: str = "") -> bool:
+        """Make sure ``engine`` is running before a request is forwarded to it:
+        start it if parked, then wait (bounded by server.engine_start_timeout_s)
+        for its first successful poll. True when it is up (or nothing needed
+        doing); False on timeout -- the caller then forwards anyway and reports
+        whatever the connection says, exactly as for an engine that is down."""
+        await self._wake_engine(engine, reason)
+        if not self._engine_waiting(engine):
+            return True
+        import asyncio as _asyncio
+        deadline = time.monotonic() + self._engine_start_timeout()
+        while self._engine_waiting(engine) and time.monotonic() < deadline:
+            if engine.parked:        # stopped again meanwhile: start it again
+                await self._wake_engine(engine, reason)
+            await _asyncio.sleep(0.5)
+        return not self._engine_waiting(engine)
+
     # ------------------------------------------------------------------ broker
     def start_broker(self):
         """Run the AISBF broker here in the front (always-responsive, one
@@ -482,6 +534,9 @@ class FrontProxy:
                   flush=True)
             return {"status_code": 503, "headers": {"content-type": "application/json"},
                     "body": b'{"error":"No engine is ready yet."}'}
+        # A parked on-demand engine starts now, overlapping its boot with the
+        # gates below; the request waits for it just before it is forwarded.
+        await self._wake_engine(engine, f"request for {model or path}")
         send_headers = {k: v for k, v in (headers or {}).items()
                         if k.lower() not in _DROP_REQ}
         # Mark this as a broker-relayed, already-authenticated request so the engine
@@ -533,6 +588,7 @@ class FrontProxy:
         try:
             for _attempt in range(6):
                 _last = (_attempt >= 5)
+                await self._engine_up(engine, f"request for {model or path}")
                 try:
                     r = await self._lc(engine, path).request(method, engine.url + path,
                                                  headers=self._eh(engine, send_headers),
@@ -643,6 +699,7 @@ class FrontProxy:
         if engine is None:
             yield 'data: {"error":"No engine is ready yet."}\n\n'
             return
+        await self._wake_engine(engine, f"request for {model or path}")
         send_headers = {k: v for k, v in (headers or {}).items()
                         if k.lower() not in _DROP_REQ}
         if self.internal_token:
@@ -686,6 +743,15 @@ class FrontProxy:
         try:
             for _attempt in range(_MAX_TRIES):
                 _last = (_attempt >= _MAX_TRIES - 1)
+                # An on-demand engine still starting: hold the stream open with
+                # status chunks until it answers (bounded), then forward.
+                if self._engine_waiting(engine):
+                    _up = _asyncio.ensure_future(
+                        self._engine_up(engine, f"request for {model or path}"))
+                    while not _up.done():
+                        if _status_on:
+                            yield _status_sse("starting engine " + engine.name)
+                        await _asyncio.wait({_up}, timeout=_RETRY_WAIT)
                 # Connection-level failure means the engine isn't accepting yet
                 # (just (re)starting): wait + retry instead of relaying an instant
                 # "unreachable" (which lands as a single empty SSE chunk).
@@ -1888,6 +1954,10 @@ class FrontProxy:
                 pid = None
             out.append({"id": e.id, "name": e.name, "backend": e.backend,
                         "gpu": e.gpu, "healthy": e.healthy, "primary": e.primary,
+                        # running | starting | stopped | down. "stopped" is an
+                        # on-demand engine with nothing to do: not an error.
+                        "state": e.state(),
+                        "on_demand": bool(getattr(e, "on_demand", False)),
                         "vram": e.vram, "cooling": bool(e.cooling),
                         "temp": getattr(e, "therm_temp", None),
                         "thermal_paused": bool(getattr(e, "therm_paused", False)),
@@ -1981,6 +2051,9 @@ class FrontProxy:
                     {"detail": f"{request.url.path} is not something a node takes "
                                f"from a head — do it on {engine.name}'s own admin page"},
                     status_code=501)
+        # Counted in flight like any proxied request: an admin load can run for
+        # minutes, and an on-demand engine must not be stopped under it.
+        _rid = engine.enter_request(None)
         try:
             r = await self._lc(engine).request(
                 request.method, engine.url + path,
@@ -1989,6 +2062,8 @@ class FrontProxy:
         except Exception as exc:
             return JSONResponse(
                 {"detail": f"engine {engine.name} unreachable: {exc}"}, status_code=502)
+        finally:
+            engine.exit_request(_rid)
         return Response(content=r.content, status_code=r.status_code,
                         headers=dict(self._filter_headers(r.headers, _DROP_RESP)),
                         media_type=r.headers.get("content-type"))
@@ -2059,6 +2134,14 @@ class FrontProxy:
             # Otherwise honour the model's engine pin from models.json.
             if target is None:
                 target = self._engine_by_name(self._pin_for(path))
+            if target is None:
+                # The engine the front ASSIGNED it to -- which may be a stopped
+                # on-demand engine: start it rather than load on the primary.
+                _owner = self.registry.engine_owning(path)
+                if _owner is not None and getattr(_owner, "on_demand", False):
+                    target = _owner
+        if target is not None and self._engine_waiting(target):
+            await self._engine_up(target, f"load of {path}")
         if target is None or not target.healthy:
             target = self.registry.primary()
         if target is None:
@@ -2224,6 +2307,18 @@ class FrontProxy:
                 #    keepalive between attempts.
                 for _attempt in range(_MAX_TRIES):
                     _last = (_attempt >= _MAX_TRIES - 1)
+                    # An on-demand engine still starting: keepalive until it
+                    # answers (bounded by server.engine_start_timeout_s).
+                    if self._engine_waiting(engine):
+                        _up = _asyncio.ensure_future(
+                            self._engine_up(engine, f"request for {model or path}"))
+                        try:
+                            while not _up.done():
+                                yield _ka("starting engine " + engine.name)
+                                await _asyncio.wait({_up}, timeout=_KA)
+                        finally:
+                            if not _up.done():
+                                _up.cancel()
                     try:
                         rp_req = self._lc(engine).build_request(
                             "POST", engine.url + path, headers=self._eh(engine, send_headers),
@@ -2557,6 +2652,10 @@ class FrontProxy:
             prefer=self.affinity.get(_akey))
         if engine is not None:
             self.affinity.remember(_akey, engine.name)
+            if _router.is_inference_path(path):
+                # Start a parked on-demand engine now, so its boot overlaps the
+                # queue/gates; each forward below waits for it to answer.
+                await self._wake_engine(engine, f"request for {model or path}")
         if engine is None:
             # No local engine can serve it (none ready / no GPU meeting specs).
             # If this model has RunPod spillover for that case, burst to the cloud.
@@ -2675,6 +2774,7 @@ class FrontProxy:
         import time as _t
         _started = _t.time()
         try:
+            await self._engine_up(engine, f"request for {model or path}")
             rp_resp = await self._lc(engine, path).send(rp_req, stream=True)
             # A NON-streaming inference request gets the same wait the streaming
             # path has: the engine answers 503 while the model is not resident
@@ -3075,7 +3175,8 @@ def build_app(config, config_dir=None) -> FastAPI:
     async def _healthz():
         prim = front.registry.primary()
         return {"ok": True, "engine_ready": bool(prim and prim.healthy),
-                "engines": [{"id": e.id, "gpu": e.gpu, "healthy": e.healthy}
+                "engines": [{"id": e.id, "gpu": e.gpu, "healthy": e.healthy,
+                             "state": e.state()}
                             for e in front.registry.all()]}
 
     # Status/UI poll endpoints get the cached, cross-engine-aggregated handler so a
@@ -3153,6 +3254,8 @@ def build_app(config, config_dir=None) -> FastAPI:
         headers = front._filter_headers(request.headers, _DROP_REQ)
         merged = []
         for e in front.registry.all():
+            if getattr(e, "parked", False):
+                continue          # stopped on demand: nothing to ask, nothing to wake
             try:
                 r = await front._short.get(e.url + "/v1/models/history",
                                            headers=headers,
