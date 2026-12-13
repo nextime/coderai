@@ -474,6 +474,22 @@ class StrataAdapter(EngineAdapter):
               f"Strata keeps {keep:g} GiB of it for its own working set", flush=True)
         return env, group
 
+    @staticmethod
+    def vision_on(cfg, entry: dict, model: str = "") -> bool:
+        """Whether this model is launched with Strata's picture reader.
+
+        ``vision`` "on"/"off" decide; "auto" is on when the entry names an mmproj
+        that is on disk. Qwen4 (the q4_lite engine) is set up text-only."""
+        raw = str(getattr(cfg, "vision", "auto") or "auto").strip().lower()
+        if model and is_qwen4(Path(os.path.expanduser(model))):
+            return False
+        if raw in ("on", "yes", "1", "true"):
+            return True
+        if raw in ("off", "no", "0", "false", "none"):
+            return False
+        mm = str((entry or {}).get("mmproj") or "").strip()
+        return bool(mm) and os.path.isfile(os.path.expanduser(mm))
+
     def launch(self, cfg, root: Path, *, model: str, host: str, port: int, key: str,
                ctx: Optional[int], model_name: str, entry: dict) -> Launch:
         if not model:
@@ -495,7 +511,8 @@ class StrataAdapter(EngineAdapter):
                 "--port", str(port), "--data-dir", str(data), "--model-path", str(model_path),
                 "--context", str(int(ctx or cfg.ctx)),
                 "--parallel", str(max(1, int(cfg.parallel or 1))),
-                "--vision", "off", "--drafting", (cfg.drafting or "off"),
+                "--vision", "on" if self.vision_on(cfg, entry, str(path)) else "off",
+                "--drafting", (cfg.drafting or "off"),
                 "--api-key-env", "STRATA_LAUNCH_KEY"]
         kv = (getattr(cfg, "kv", "") or "").strip().lower()
         if kv:

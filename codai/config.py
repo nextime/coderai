@@ -1367,6 +1367,10 @@ class StrataConfig(ManagedEngineConfig):
     # Blank = Strata's default. Past the model's trained context Strata adds rope
     # scaling itself (e.g. --context 512k on Qwen3.8-Flash-Next's 256K).
     kv: str = ""
+    # Pictures: "auto" (default) turns Strata's picture reader on when the model
+    # entry names an mmproj that is on disk (Qwen3.8-Flash-Next ships one); "on"
+    # / "off" force it. Qwen4 (q4_lite) is set up text-only either way.
+    vision: str = "auto"
     # Where Strata keeps models, packs and drafter files. Blank = <install>/Strata-data.
     data_dir: str = ""
     # Host RAM Strata leaves free when it sizes its RAM expert tier at start

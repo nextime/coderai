@@ -123,8 +123,13 @@ class LlamaSrvBackend(VllmBackend):
         # Kept so a server that dies after the load can be started again the
         # same way (_base): llama-server can abort on a request (a GGML_ASSERT),
         # and the URL alone would go on pointing at a closed port.
+        _mm = self._resolve_mmproj(model_name)
+        # Images are accepted only when the projector is loaded: without it
+        # llama-server cannot read a picture, and text.py then refuses one
+        # rather than forwarding it to a model that would describe nothing.
+        self.supports_vision = bool(_mm)
         self._launch = dict(model_file=model_path, ctx=(blk_ctx or _ctx or None),
-                            model_name=model_name, mmproj=self._resolve_mmproj(model_name),
+                            model_name=model_name, mmproj=_mm,
                             launch_env=launch_env)
         self._url, self._bearer = llamasrv_worker.ensure_service(self._cfg, **self._launch)
 

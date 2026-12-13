@@ -40,7 +40,7 @@ _FIELDS = (
     # strata
     "drafting", "data_dir", "kv", "ram_keep_gb", "ram_self_gb", "prompt_direct", "ram_cgroup",
     "ram_cgroup_gb", "ram_cgroup_high_margin_gb",
-    "draft_tokens",
+    "draft_tokens", "vision",
     # qwenflash
     "store_path", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
     # magnitude
@@ -125,6 +125,17 @@ class ManagedEngineBackend(LlamaSrvBackend):
         self._url, self._bearer = w.ensure_service(
             self._cfg, model_path or "", ctx=self._ctx, model_name=self._served_name,
             entry=self._entry_for(model_name) or {})
+        # Pictures reach the engine only when its adapter launched the model
+        # with its picture reader; otherwise text.py refuses an image instead of
+        # letting the model answer about a picture it never saw.
+        try:
+            from codai.api.engines import adapter_for
+            _ad = adapter_for(self._engine)
+            _vis = getattr(_ad, "vision_on", None)
+            self.supports_vision = bool(_vis and _vis(self._cfg, self._entry_for(model_name) or {},
+                                                      model_path or ""))
+        except Exception:
+            self.supports_vision = False
         # Magnitude names a model by its own id; requests have to carry it.
         own = w.served_name(self._svc_key)
         if own:
