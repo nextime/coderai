@@ -1,0 +1,33 @@
+# Isolated venv for ACE-Music V1 Flash (ACE-Music/ACE-Music-V1-Flash).
+#
+# ACE-Music is a text-to-song model: a looped language model (Qwen3.5-2B based)
+# writes a plan, an optional ABC score and music tokens, a DiT and an audio
+# decoder render them as 48 kHz stereo. Upstream runs it as a native service
+# (`acemusic serve`, a Rust program) that drives a Python model executor; this
+# venv is that executor's environment. It holds vLLM and its own torch, so it is
+# never the server's venv (codai/api/acemusic_worker.py). Do NOT merge these
+# into requirements.txt.
+#
+# The `acemusic` package is not on PyPI. It installs from the upstream source
+# archive at the commit tagged v0.1.1, the release whose `acemusic` binary the
+# worker downloads (pinned by SHA-256 in acemusic_worker.py): the binary and
+# the package speak one engine protocol, so they move together.
+#
+# Python 3.13: upstream's uv.lock is resolved for 3.13 and the package needs
+# >= 3.12. With uv, the worker passes `--index-strategy unsafe-best-match`, as
+# for every isolated venv here.
+#
+# The pins below are the versions upstream's uv.lock resolves at that tag on
+# Linux. The package itself states only lower bounds, so without them pip
+# would take whatever is newest the day the venv is built.
+#
+# codai/api/acemusic_worker.py keeps the same pins inline (_PINS) for an
+# install that does not carry this file; tests/test_acemusic_worker.py checks
+# the two agree.
+
+torch==2.14.0
+vllm==0.34.0
+transformers==5.20.2
+flash-linear-attention==0.6.0
+compressed-tensors==0.17.0
+acemusic[pytorch,vllm] @ https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/bcd16f844619e1e64dbceabc0e8018a17cb61d8d.tar.gz

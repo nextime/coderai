@@ -16,7 +16,7 @@
 
 """Pydantic models for audio generation API."""
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 from pydantic import BaseModel, ConfigDict
 
 
@@ -44,6 +44,18 @@ class AudioGenerationRequest(BaseModel):
     # prompt (ACE-Step). Supports its [verse]/[chorus] tags and the special
     # values the model documents, e.g. "[inst]" for an instrumental.
     lyrics: Optional[str] = None
+    # Song-plan controls of the models that write a plan and a score before the
+    # music (ACE-Music); the others ignore them. Left out, the model chooses.
+    #: Write an ABC score before the music (upstream default: true).
+    abc: Optional[bool] = None
+    #: An ABC score to follow instead of writing one (a cover). Needs a K:
+    #: header and one complete bar; its tempo, key and metre go into the plan.
+    score: Optional[str] = None
+    bpm: Optional[float] = None
+    #: e.g. "A minor", "B♭ major".
+    keyscale: Optional[str] = None
+    #: Beats per bar, e.g. 4 or "3".
+    timesignature: Optional[Union[int, str]] = None
     # Reference audio for melody conditioning (MusicGen Melody)
     melody: Optional[str] = None           # base64/URL
     # Voice profile for singing/speech conditioning

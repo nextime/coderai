@@ -223,7 +223,7 @@ Full guide: [`docs/cluster.md`](docs/cluster.md).
 
 ### Audio
 - **Text-to-Speech**: Kokoro TTS with voice selection and speed control
-- **Music/SFX Generation**: MusicGen, AudioGen, AudioLDM2
+- **Music/SFX Generation**: MusicGen, AudioGen, AudioLDM2, Stable Audio, ACE-Step, and [ACE Music](https://acemusic.ai) V1 Flash (whole songs with sung lyrics; weights under the ACE Music v1 Flash Community License, see [`docs/text-to-music.md`](docs/text-to-music.md))
 - **Voice Cloning**: F5-TTS zero-shot voice cloning from a reference audio clip
 - **Voice Conversion (SVC)**: Seed-VC — converts timbre while preserving pitch, melody and expression; **singing mode** for music
 - **Voice Profiles**: Save named voice profiles (reference audio + transcript) for reuse; voice profiles can be extracted directly from video files and updated via PATCH

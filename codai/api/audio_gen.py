@@ -325,8 +325,29 @@ def _step_callback_kwargs(pipe, cb):
     return {}
 
 
-def _detect_audio_gen_type(model_name: str) -> str:
+def _pinned_audio_backend(config) -> str:
+    """The entry's explicit ``backend`` pin, lowercased, or ''.
+
+    The runtime kwargs carry the entry itself under ``_raw_cfg``; a pin there
+    selects the family even for a model whose name says nothing (a local
+    directory, an alias).
+    """
+    if not isinstance(config, dict):
+        return ""
+    b = config.get("backend")
+    if not b and isinstance(config.get("_raw_cfg"), dict):
+        b = config["_raw_cfg"].get("backend")
+    return str(b or "").strip().lower()
+
+
+def _detect_audio_gen_type(model_name: str, config: dict = None) -> str:
+    if _pinned_audio_backend(config) in ('acemusic', 'ace-music', 'ace_music'):
+        return 'ace_music'
     n = model_name.lower()
+    # ACE-Music (ACE-Music/ACE-Music-V1-Flash) is not ACE-Step: a different
+    # model with its own service, so it is told apart before the ACE-Step test.
+    if 'ace-music' in n or 'acemusic' in n or 'ace_music' in n:
+        return 'ace_music'
     # Stable Audio is NOT AudioLDM. It was mapped here to 'audioldm', which
     # loads AudioLDM2Pipeline -- a different architecture with a different
     # projection model and a different sample rate -- so a configured
@@ -375,7 +396,7 @@ def _generate_audio(pipe, model_name: str, request: AudioGenerationRequest, task
     """Run generation and return (audio_bytes, ext)."""
     import numpy as np, io as _io
 
-    model_type = _detect_audio_gen_type(model_name)
+    model_type = _detect_audio_gen_type(model_name, getattr(pipe, 'config', None))
 
     if model_type in ('musicgen', 'audiogen'):
         pipe.set_generation_params(
@@ -431,6 +452,49 @@ def _generate_audio(pipe, model_name: str, request: AudioGenerationRequest, task
             guidance_scale=(float(request.cfg_coef) if 'cfg_coef' in _sent
                             and request.cfg_coef is not None else 15.0),
             seed=request.seed,
+        )
+        task_registry.raise_if_cancelled(task_id)
+        return wav, 'wav'
+
+    elif model_type == 'ace_music':
+        # Upstream's own service writes the song and returns a finished wav
+        # (48 kHz stereo, loudness-matched). Only what the CLIENT sent is
+        # forwarded: the shared defaults are MusicGen's (10 s, cfg 3.0), and
+        # ACE-Music's are its evaluated recipe -- with no duration the model
+        # plans the length from the lyrics. Empty lyrics are an instrumental
+        # upstream, so nothing is rewritten here.
+        _sent = getattr(request, 'model_fields_set', set())
+        _aud_progress_reset(0, unit="s")
+
+        def _am_progress(done, total):
+            if total and _aud_progress.get("total") != int(total):
+                _aud_progress["total"] = int(total)
+            _aud_progress_step(int(done))
+            try:
+                task_registry.step(task_id, int(done),
+                                   int(total) if total else None)
+            except Exception:
+                pass
+
+        def _am_check():
+            task_registry.raise_if_cancelled(task_id)
+
+        wav = pipe.generate(
+            prompt=request.prompt or "",
+            lyrics=getattr(request, 'lyrics', None) or "",
+            duration=(float(request.duration) if 'duration' in _sent
+                      and request.duration else None),
+            seed=request.seed,
+            steps=getattr(request, 'steps', None),
+            cfg_scale=(float(request.cfg_coef) if 'cfg_coef' in _sent
+                       and request.cfg_coef is not None else None),
+            abc=getattr(request, 'abc', None),
+            score=getattr(request, 'score', None),
+            bpm=getattr(request, 'bpm', None),
+            keyscale=getattr(request, 'keyscale', None),
+            timesignature=getattr(request, 'timesignature', None),
+            on_progress=_am_progress,
+            check_cancelled=_am_check,
         )
         task_registry.raise_if_cancelled(task_id)
         return wav, 'wav'
@@ -551,7 +615,7 @@ async def get_audio_progress(request_id: Optional[str] = None):
 async def audio_generate(request: AudioGenerationRequest, http_request: Request = None):
     """
     Generate music, sound effects, or ambient audio.
-    Compatible models: MusicGen, AudioGen, AudioLDM2, StableAudio.
+    Compatible models: MusicGen, AudioGen, AudioLDM2, StableAudio, ACE-Step, ACE-Music.
 
     A caller may name this request (``request_id`` in the body, or an
     ``X-Request-Id`` header) and then poll
@@ -572,8 +636,8 @@ async def audio_generate(request: AudioGenerationRequest, http_request: Request 
 
     if pipe is None:
         device = _derive_device()
-        model_type = _detect_audio_gen_type(model_name)
         _ag_cfg = model_info.get('config') or {}
+        model_type = _detect_audio_gen_type(model_name, _ag_cfg)
         from codai.tasks import loading_task
         try:
             with loading_task(model_name, model_type="audio"):
@@ -592,6 +656,13 @@ async def audio_generate(request: AudioGenerationRequest, http_request: Request 
                     from codai.api.acestep_worker import AceStep
                     pipe = await asyncio.get_event_loop().run_in_executor(
                         None, AceStep, model_name, _ag_cfg)
+                elif model_type == 'ace_music':
+                    # ACE-Music runs as upstream's own service (a native
+                    # program plus a python 3.13 venv with vLLM), never in
+                    # this venv; see codai/api/acemusic_worker.py.
+                    from codai.api.acemusic_worker import AceMusic
+                    pipe = await asyncio.get_event_loop().run_in_executor(
+                        None, AceMusic, model_name, _ag_cfg)
                 else:
                     pipe = await asyncio.get_event_loop().run_in_executor(
                         None, _load_audioldm, model_name, device, _ag_cfg)

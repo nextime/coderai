@@ -163,3 +163,128 @@ Both variants resolve the venv the same way at runtime, so neither needs an
 environment variable: the worker uses `/opt/coderai/acestep_venv` (local image)
 or `/opt/coderai/venvs/acestep` (pod images) when one is there, and
 `~/.coderai/acestep_venv` otherwise.
+
+---
+
+# Text to music: ACE Music V1 Flash
+
+[ACE Music](https://acemusic.ai) V1 Flash (`ACE-Music/ACE-Music-V1-Flash`) writes
+whole songs, up to 10 minutes of 48 kHz stereo, sung in about 30 languages or
+instrumental. A looped language model writes a **plan** (tempo, key, metre,
+length, language), an optional **ABC score**, then music tokens; a DiT and an
+audio decoder render them. It sits beside ACE-Step on the same endpoint and
+does not replace it.
+
+It is selected by a model name containing `ace-music` / `acemusic`, or by
+`"backend": "acemusic"` on the entry (needed when the path is a local
+directory or the name says nothing):
+
+```json
+{
+  "path": "ACE-Music/ACE-Music-V1-Flash",
+  "alias": "ACE-Music",
+  "backend": "acemusic",
+  "model_type": "audio_gen_models",
+  "capabilities": ["audio_generation", "music"],
+  "load_mode": "on-request",
+  "enabled": true
+}
+```
+
+```bash
+curl -s http://localhost:8000/v1/audio/generate \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"ACE-Music",
+       "prompt":"Synth pop, bright female vocal, 118 BPM",
+       "lyrics":"[Verse]\nNeon on the water\n\n[Chorus]\nStay a little longer",
+       "duration":60, "seed":42}'
+```
+
+| field | ACE-Music | notes |
+|---|---|---|
+| `prompt` | required | the description: genre, instruments, voice, mood, tempo |
+| `lyrics` | empty = instrumental | section tags (`[Verse]`, `[Chorus]`); upstream turns empty or tag-only lyrics into `[Instrumental]` itself |
+| `duration` | the model decides | seconds, 0.08–600; without it the plan fits the length to the lyrics |
+| `seed` | random | same seed = same song only with the same weights, precision and backend |
+| `steps` | 15 (AB3) | DiT steps, 1–100 |
+| `cfg_coef` | 1.0 | DiT guidance, 1–20 (sent as upstream's `cfg_scale`) |
+| `abc` | true | write an ABC score before the music |
+| `score` | — | an ABC score to follow (a cover); needs `K:` and one complete bar |
+| `bpm`, `keyscale`, `timesignature` | from the plan | override the plan's tempo, key (`"A minor"`) and beats per bar |
+
+As with ACE-Step, `duration` and `cfg_coef` are forwarded only when the client
+sends them; the endpoint's shared defaults are MusicGen's. There is **no
+language field**: upstream has no such control, the model detects the language
+from the lyrics and writes it into the plan. Output is a WAV, 48 kHz stereo,
+loudness-matched to −16 LUFS by upstream. Progress is reported in seconds of
+audio rendered against the planned length, and a cancelled request stops the
+song upstream.
+
+## How it runs
+
+Upstream ships two parts: a native program, `acemusic serve` (HTTP, queue, and
+the launch plan chosen for the GPU), and a Python model executor it starts from
+the interpreter named by `ACEMUSIC_PYTHON`. `codai/api/acemusic_worker.py`
+drives that service over its **documented HTTP API** (upstream `docs/API.md`)
+instead of wrapping the Python package in a service script: the HTTP API is
+what upstream's own page, app and CLI use, the executor's stdin/stdout
+protocol is internal, and the per-GPU plan (language-model precision, vLLM's
+KV cache and memory share, staged or streamed) lives in the native service.
+
+Installed on the first request, never into the server's venv:
+
+- a **python 3.13** venv at `~/.coderai/acemusic_venv` (`CODERAI_ACEMUSIC_VENV`
+  overrides; `/opt/coderai/acemusic_venv` or `/opt/coderai/venvs/acemusic` is
+  used when an image bakes one) from `requirements-acemusic.txt`: the
+  `acemusic` package at the commit of release v0.1.1 with its `pytorch` and
+  `vllm` extras, pinned to the versions upstream's `uv.lock` resolves;
+- the release's `acemusic` program for Linux x86-64, checked against a pinned
+  SHA-256 and placed in that venv's `bin/` (`CODERAI_ACEMUSIC_BIN` names
+  another copy). Program and package move together: they speak one protocol.
+
+The service runs with `XDG_CONFIG_HOME`/`XDG_DATA_HOME` under
+`~/.coderai/acemusic` (`CODERAI_ACEMUSIC_HOME`), so its settings and its song
+library (`songs/`) stay out of the user's `~/.config`; its output goes to the
+coderai log, prefixed `[acemusic]`; its update check at start is turned off; each song is deleted from
+its library once coderai has the WAV.
+
+Weights come through the HF cache. Only the language model that will load is
+fetched (plus `dit/` and `decoder/`, not the drafter or the MLX folders), so
+the program is asked first (`acemusic hardware --json`) which precision it
+recommends for this GPU, and that precision is then passed as `--precision`.
+The model page's switches override it: `load_in_8bit` → `int8`, `load_in_4bit`
+→ `int4`; an entry `precision` of `bf16`, `int8`, `int4`, `fp8` or `mxfp8` is
+honoured too. An offload strategy (`cpu`, `sequential`, `model`, `disk`) starts
+it `--staged`: the language model finishes and leaves the GPU before the audio
+models load. `args` on the entry is appended to `acemusic serve` as is, e.g.
+`["--gpu-memory-utilization", "0.5"]` on a shared card. `service_url` (or
+`CODERAI_ACEMUSIC_SERVICE_URL`) points at an `acemusic serve` running
+elsewhere, reached through a tunnel since upstream binds loopback only.
+
+The handle returns from loading only once `/api/info` reports `ready`, so the
+VRAM measured across the load is the real footprint; eviction calls
+`cleanup()`, which posts `/api/shutdown` and then signals the process group.
+
+## Licence
+
+The weights are under the **ACE Music v1 Flash Community License** (TimeDomain,
+Inc.); upstream's code is Apache-2.0. coderai downloads the weights at run time
+and does not redistribute them, but whoever *serves* the model is the licensee
+and should read the licence. In short:
+
+- **Attribution**: a product or service that uses the model and is available to
+  anyone beyond you and your employees must show "ACE Music" linked to
+  https://acemusic.ai (in an API without its own interface: in its help or
+  version output and its documentation, and on its project page).
+- **Commercial use** is allowed below USD 500,000 annual revenue (of you and
+  your affiliates, and of a business you host it for).
+- **A music-generation service** — offering the model to others as an API,
+  SDK, hosting service or site whose main purpose is generating music — needs
+  a separate written licence from the licensor, whatever the revenue. Not
+  needed for music generated inside a product whose main purpose is something
+  else, for a production service where you direct each generation and deliver
+  only finished outputs, or for a free non-monetised research or demo service.
+- Anyone you let use it must be bound to terms at least as protective as the
+  licence's restrictions and its Acceptable Use Policy (no imitating a real
+  singer without consent, no training other models on its outputs, …), and a
+  hosted service must offer a way to report infringing or abusive outputs.
