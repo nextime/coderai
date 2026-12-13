@@ -1088,7 +1088,20 @@ class EngineSupervisor:
                         proc.wait(timeout=3)
                     except Exception:
                         pass
+            self._reap_spawned(engine)
         return True
+
+    @staticmethod
+    def _reap_spawned(engine) -> None:
+        """Stop any engine server the stopped process left behind (a detached
+        Strata is not its child and outlives a kill): codai.models.spawned."""
+        if getattr(engine, "remote", False):
+            return
+        try:
+            from codai.models import spawned
+            spawned.reap(str(engine.name))
+        except Exception as exc:
+            print(f"[front] reaping {engine.name}'s engine servers failed: {exc}", flush=True)
 
     def _push_assignment_if_changed(self, client) -> None:
         """When models.json changes (admin add/remove model), re-compute the
@@ -1768,6 +1781,7 @@ class EngineSupervisor:
                         except Exception:
                             pass
                 self.registry.update_state(engine_id, healthy=False)
+                self._reap_spawned(engine)
                 print(f"[front] restarting engine#{engine_id} ({engine.name}) on request",
                       flush=True)
                 self._spawn(engine)

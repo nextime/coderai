@@ -211,6 +211,7 @@ def ensure_service(cfg, model: str, ctx: Optional[int] = None,
                "detached": launch.detached, "launch": launch, "host": connect,
                "port": port, "root": root}
         _services[svc_key] = svc
+        _record_spawned(svc_key, svc)
 
     def _tail():
         joined = " | ".join(l.strip()[:300] for l in list(tail) if l.strip())
@@ -259,6 +260,39 @@ def _alive(svc) -> bool:
     return svc["proc"].poll() is None
 
 
+def _record_spawned(svc_key: str, svc: dict) -> None:
+    """Put a started server in this process's ledger (codai.models.spawned), so
+    it is stopped even if this process forgets it or dies first. Only what a
+    stop needs: never the bearer."""
+    from codai.models import spawned
+    # A first start in this process: whatever a previous incarnation of this
+    # engine left running is nobody's now.
+    global _reaped
+    if not _reaped:
+        _reaped = True
+        try:
+            spawned.reap(keep=set(_services))
+        except Exception as exc:
+            print(f"[spawned] reaping leftovers failed: {exc}", flush=True)
+    launch = svc["launch"]
+    try:
+        stop = svc["adapter"].stop_argv(svc["cfg"], svc["root"], launch) if svc["detached"] else None
+    except Exception:
+        stop = None
+    env = {k: v for k, v in (launch.env or {}).items()
+           if "KEY" not in k.upper() and "TOKEN" not in k.upper()}
+    spawned.record(svc_key, {
+        "host": svc["host"], "port": svc["port"],
+        "cgroup": str(launch.cgroup) if launch.cgroup is not None else None,
+        "detached": bool(svc["detached"]),
+        "child_pid": svc["proc"].pid,
+        "stop_argv": stop, "stop_cwd": str(launch.cwd or svc["root"]), "stop_env": env,
+    })
+
+
+_reaped = False
+
+
 def stop_service(svc_key: str) -> bool:
     """Stop the engine for ``svc_key`` and wait until it is gone (the VRAM eviction path)."""
     with _lock:
@@ -290,6 +324,20 @@ def stop_service(svc_key: str) -> bool:
                 except Exception:
                     pass
         gone = proc.poll() is not None
+    # Whatever is still in its memory cgroup (a server the stop command did not
+    # end, a helper it started) goes with it.
+    group = getattr(svc["launch"], "cgroup", None)
+    if group is not None:
+        from codai.models import spawned
+        if spawned.cgroup_procs(group):
+            print(f"[{label}] processes left in {group} after the stop; killing the group",
+                  flush=True)
+            emptied = spawned.kill_cgroup(group)
+            gone = emptied and (not _port_open(svc["host"], svc["port"]) if svc["detached"]
+                                else svc["proc"].poll() is not None)
+    if gone:
+        from codai.models import spawned
+        spawned.forget(svc_key)
     print(f"[{label}] server for {svc_key.split('::', 1)[-1]} "
           + ("stopped" if gone else "did NOT exit; its VRAM is still held"), flush=True)
     return gone

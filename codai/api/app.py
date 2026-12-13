@@ -901,10 +901,16 @@ async def internal_reload_config(request: Request):
         from codai.models.manager import multi_model_manager as _mmm
         done = []
         loops = set(stale_loop_models(_mmm.models))
-        for key in list(dict.fromkeys(list(loops) + stale_launch_models(_mmm.models))):
+        _assigned = data.get("assigned")
+        stale = stale_launch_models(
+            _mmm.models, forget_unlisted=True,
+            # An empty assignment means "no restriction" (one engine), not
+            # "serve nothing": never unload everything on it.
+            assigned=set(_assigned) if isinstance(_assigned, list) and _assigned else None)
+        for key in list(dict.fromkeys(list(loops) + stale)):
             if _mmm.unload_model(key):
                 done.append(key)
-                what = "loop setting" if key in loops else "launch settings"
+                what = "loop setting" if key in loops else "launch settings or listing"
                 print(f"[reload] {key}: {what} changed — unloaded; the next "
                       "request loads it with the new settings", flush=True)
         return done

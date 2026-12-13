@@ -28,8 +28,19 @@ def launch_signature(entry: Optional[dict], engine: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def stale_launch_models(models: dict, entry_for=None) -> list:
-    """Keys of loaded engine models whose launch settings changed since load."""
+def _route_key(entry: dict) -> str:
+    return str(entry.get("alias") or entry.get("path") or entry.get("id") or "")
+
+
+def stale_launch_models(models: dict, entry_for=None, *, forget_unlisted: bool = False,
+                        assigned=None) -> list:
+    """Keys of loaded engine models whose launch settings changed since load.
+
+    ``forget_unlisted``: also those this engine no longer serves at all -- the
+    entry was removed or disabled, or ``assigned`` (the front's assignment for
+    this engine, route keys) no longer names it. Left loaded, such a model was
+    forgotten by every listing, never idle-unloaded, and its engine server kept
+    its VRAM (zeiss, 2026-12-13)."""
     if entry_for is None:
         from codai.models.manager import _model_entry_for as entry_for
     out = []
@@ -45,7 +56,13 @@ def stale_launch_models(models: dict, entry_for=None) -> list:
         except TypeError:
             entry = entry_for(name)
         if entry is None:
-            continue          # no longer listed: removal is handled elsewhere
+            if forget_unlisted:
+                out.append(key)
+            continue
+        if forget_unlisted and (entry.get("enabled") is False
+                                or (assigned is not None and _route_key(entry) not in assigned)):
+            out.append(key)
+            continue
         if launch_signature(entry, engine) != launched:
             out.append(key)
     return out
