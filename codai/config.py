@@ -141,7 +141,12 @@ class ServerConfig:
     #   - engine_always_on: engine names that keep the old behaviour, e.g.
     #     ["radeon"] when the first request must not pay the engine start.
     # engine_on_demand: false restores the old behaviour for every engine
-    # (all started at boot, never stopped when idle).
+    # (all started at boot, never stopped when idle). Environment overrides:
+    # CODERAI_ENGINE_ON_DEMAND=0/1 wins; on a RunPod pod (RUNPOD_POD_ID) the
+    # default is off, so a pod that reports ready has its engines up.
+    # An engine running a server subprocess (llama-server, vLLM, a managed MoE
+    # engine) is never idle-stopped; runtime model registrations are replayed
+    # to an engine when it starts.
     engine_on_demand: bool = True
     engine_idle_stop_s: float = 300.0     # stop an idle on-demand engine after this (0 = never)
     engine_start_timeout_s: float = 300.0  # how long a request waits for an engine to start

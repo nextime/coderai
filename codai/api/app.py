@@ -686,6 +686,21 @@ async def internal_engine_state():
             admission[_k] = _v
     except Exception:
         admission = {}
+    # Server subprocesses this engine owns (llama-server, vLLM, managed MoE
+    # engines). Counted from the modules' own tables, and only if a module was
+    # ever imported -- nothing is imported here to find out. The front never
+    # idle-stops an engine with one running: some are launched detached and
+    # would outlive the engine, holding VRAM nothing knows how to free.
+    services = 0
+    try:
+        import sys as _sys
+        for _mn in ("codai.api.llamasrv_worker", "codai.api.vllm_worker",
+                    "codai.api.managed_engine_worker"):
+            _m = _sys.modules.get(_mn)
+            if _m is not None:
+                services += len(getattr(_m, "_services", None) or {})
+    except Exception:
+        services = 0
     gpu_reserved = None
     try:
         from codai.models import gpu_lock as _gl
@@ -693,8 +708,11 @@ async def internal_engine_state():
     except Exception:
         gpu_reserved = None
     return {"ok": True, "pid": _os.getpid(), "loaded_models": loaded,
-            "engine": _os.environ.get("CODERAI_ENGINE_NAME") or "",
+            # The same key gpu_lock._notify_siblings sends as "from", so a
+            # sibling's adopted entry and its release notice match.
+            "engine": _os.environ.get("CODERAI_ENGINE_NAME") or str(_os.getpid()),
             "gpu_reserved": gpu_reserved,
+            "services": services,
             "loaded_info": loaded_info, "load": load, "admission": admission,
             "vram": vram, "tasks": tasks, "cooling": cooling, "paused": paused}
 

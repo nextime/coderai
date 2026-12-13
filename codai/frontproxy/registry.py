@@ -138,6 +138,8 @@ class Engine:
     # engine wait out this window in the front instead of failing on a refused
     # connection.
     booting: bool = False
+    # Server subprocesses the engine reports owning (/internal/engine-state).
+    services: int = 0
 
     def __post_init__(self):
         if not self.url:

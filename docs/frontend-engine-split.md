@@ -72,6 +72,19 @@ on idle engines that the largest model could have used. So by default:
 - An engine that starts while a co-located sibling holds the GPU for training
   picks up that reservation from the sibling's `/internal/engine-state`.
 
+- An engine that still owns a server subprocess (llama-server, vLLM, a
+  managed MoE engine) is never stopped, whatever its loaded-model list says.
+- Models registered at runtime (`/v1/models/register` through the front, or
+  entries a cluster head pushes) are replayed to an engine when it starts,
+  before requests waiting for it are let through.
+- A GPU reservation held by a co-located sibling (training) is re-read after
+  the engine starts listening, and a load blocked only by a sibling's
+  reservation re-asks that sibling every 30 s — a reserve or release notice
+  lost while the engine was down cannot leave it wrong for long.
+- Environment overrides: `CODERAI_ENGINE_ON_DEMAND=0|1` wins over the config;
+  on a RunPod pod (`RUNPOD_POD_ID` set) the default is off, so a pod that
+  reports ready has its engines running.
+
 The first request to a stopped engine pays its start (Python + torch import,
 typically tens of seconds). List latency-sensitive engines in
 `engine_always_on`, or set `engine_on_demand: false` to go back to every engine

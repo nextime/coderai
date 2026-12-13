@@ -150,6 +150,10 @@ class EngineSupervisor:
         self._restart_lock = threading.RLock()
         self._restart_times = {}         # engine_id -> [exit epoch,...] (crash-loop window)
         self._quarantined = set()        # engine_ids taken out of respawn (GPU lost, etc.)
+        # Called (poll thread) with an engine on its first successful poll after
+        # a spawn, before requests waiting for it are released. The front sets it
+        # to replay runtime model registrations (codai/frontproxy/app.py).
+        self.on_engine_ready = None
         # Serialise terminal writes across engine pump threads + track whether the
         # last thing we printed was an in-place tqdm progress line (so the next
         # normal line finalises it with a newline).
@@ -715,7 +719,10 @@ class EngineSupervisor:
         except Exception as exc:
             reason = f"pump error: {exc!r}"
         alive = proc.poll() is None
-        if not alive and getattr(engine, "parked", False) and engine.proc is proc:
+        # Judged by the PROCESS, not the engine: a request may already have woken
+        # the engine again, and its new process must not make the deliberate
+        # stop of this one read as a crash.
+        if not alive and getattr(proc, "_coderai_idle_stop", False):
             try:
                 self._emit_log(tag, f"[pump] engine stopped (on demand, idle) "
                                     f"rc={proc.returncode}")
@@ -864,6 +871,19 @@ class EngineSupervisor:
 
     # ------------------------------------------------------------ on-demand engines
     def _on_demand_enabled(self) -> bool:
+        """server.engine_on_demand, with two overrides from the environment:
+        CODERAI_ENGINE_ON_DEMAND=0/1 wins outright, and on a RunPod pod
+        (RUNPOD_POD_ID set) the default is OFF. A pod reports ready from its
+        front, and a pool sends it work on that word: an engine still parked
+        behind a "ready" pod turns its first request into an engine boot,
+        which is exactly the cold start the warm pod was rented to avoid. A
+        pod is rented for its GPU; the host RAM an idle engine holds is not
+        what it is short of."""
+        env = (os.environ.get("CODERAI_ENGINE_ON_DEMAND") or "").strip().lower()
+        if env:
+            return env in ("1", "true", "yes", "on")
+        if (os.environ.get("RUNPOD_POD_ID") or "").strip():
+            return False
         return bool(getattr(self.config.server, "engine_on_demand", True))
 
     def _idle_stop_s(self) -> float:
@@ -943,6 +963,8 @@ class EngineSupervisor:
         with self._restart_lock:
             if not engine.parked or self._stopped.is_set():
                 return False
+            if engine.id in self._quarantined:
+                return False          # crash-looped: only a manual restart revives it
             if not _port_is_free(engine.port):
                 print(f"[front] engine '{engine.name}': port {engine.port} is in use "
                       f"by another process — starting it anyway; it will fail to "
@@ -954,6 +976,19 @@ class EngineSupervisor:
             self._restart_times.pop(engine.id, None)
             self._spawn(engine)
         return True
+
+    def _engine_ready(self, engine) -> None:
+        cb = self.on_engine_ready
+        if cb is None:
+            return
+        try:
+            cb(engine)
+        except Exception as exc:
+            print(f"[front] engine '{engine.name}' start hook failed: {exc}",
+                  flush=True)
+
+    def is_quarantined(self, engine) -> bool:
+        return engine.id in self._quarantined
 
     @staticmethod
     def _active_tasks(engine) -> bool:
@@ -977,6 +1012,7 @@ class EngineSupervisor:
             or poll_stale
             or int(getattr(engine, "inflight", 0) or 0) > 0
             or engine.loaded_models
+            or int(getattr(engine, "services", 0) or 0) > 0
             or getattr(engine, "loading", None)
             or self._active_tasks(engine)
             or engine.draining
@@ -1012,6 +1048,11 @@ class EngineSupervisor:
                     return False
                 engine.parked = True
             proc = engine.proc
+            if proc is not None:
+                try:
+                    proc._coderai_idle_stop = True     # read by _pump_logs
+                except Exception:
+                    pass
             print(f"[front] stopping on-demand engine '{engine.name}' ({reason}); "
                   f"it starts again on the next request", flush=True)
             self.registry.update_state(engine.id, healthy=False, loaded_models=[],
@@ -1019,6 +1060,7 @@ class EngineSupervisor:
             engine.vram = None
             engine.loading = None
             engine.booting = False
+            engine.services = 0
             self._health.pop(engine.id, None)
             if proc is not None and proc.poll() is None:
                 try:
@@ -1028,8 +1070,10 @@ class EngineSupervisor:
                         proc.terminate()
                     except Exception:
                         pass
+                # Long enough for the engine's atexit hooks to stop any server
+                # subprocess it still owns (normally none: see _engine_busy).
                 try:
-                    proc.wait(timeout=10)
+                    proc.wait(timeout=30)
                 except Exception:
                     pass
                 if proc.poll() is None:
@@ -1446,7 +1490,7 @@ class EngineSupervisor:
                     if r.status_code == 200:
                         d = r.json()
                         healthy = True
-                        engine.booting = False
+                        _was_booting = bool(engine.booting)
                         loaded = d.get("loaded_models") or []
                         # Cooling indicator: the FRONT's thermal supervisor owns the
                         # pause state (it's what pauses ALL engines on a global CPU
@@ -1469,6 +1513,18 @@ class EngineSupervisor:
                             tasks=d.get("tasks") or [],
                             cooling=_cooling,
                         )
+                        # First answer since this process was spawned: hand it
+                        # what it must know before taking requests (runtime model
+                        # registrations an earlier process -- or a sibling --
+                        # was taught), THEN let waiting requests through: the
+                        # front holds them while `booting` is set.
+                        try:
+                            engine.services = int(d.get("services") or 0)
+                        except (TypeError, ValueError):
+                            engine.services = 0
+                        if _was_booting:
+                            self._engine_ready(engine)
+                        engine.booting = False
                         # Backstop: the engine answered, so it's no longer GIL-blocked
                         # loading. Clear the log-parsed loading state (the real task,
                         # if any, now comes through the poll).
@@ -1625,6 +1681,7 @@ class EngineSupervisor:
             hist.append(now)
             if maxn > 0 and len(hist) >= maxn:
                 self._quarantined.add(engine.id)
+                engine.booting = False      # nothing is starting: nobody may wait on it
                 self.registry.update_state(engine.id, healthy=False)
                 print(f"[front] engine#{engine.id} ({engine.name}) exited {len(hist)}x "
                       f"in {window:.0f}s (code {code}) — QUARANTINED, not respawning. "

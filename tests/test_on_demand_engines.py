@@ -407,3 +407,238 @@ def test_an_engine_started_late_adopts_a_siblings_gpu_reservation(monkeypatch):
         assert not gpu_lock.reserved()
     finally:
         gpu_lock.set_sibling("nvidia", None)
+
+
+# ================================================== review follow-ups (0.6.128)
+def _gl_reset(gl):
+    with gl._cv:
+        gl._sibling_reasons.clear()
+    gl._url_names.clear()
+
+
+def test_a_lost_release_does_not_hold_loads_for_the_whole_timeout(monkeypatch):
+    """A sibling reserved, then its release POST found nobody listening (this
+    engine was booting): the stale entry is re-checked, not waited out."""
+    import httpx
+    from codai.models import gpu_lock as gl
+    _gl_reset(gl)
+    monkeypatch.setenv("CODERAI_COSITED_URLS", "http://127.0.0.1:9")
+    gl.set_sibling("nvidia", "lora-training:x")          # adopted earlier
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: types.SimpleNamespace(
+        status_code=200, json=lambda: {"engine": "nvidia", "gpu_reserved": None}))
+    try:
+        t0 = time.monotonic()
+        assert gl.wait_until_free(timeout=60, context="test") is True
+        assert time.monotonic() - t0 < 5
+        assert not gl.reserved()
+    finally:
+        _gl_reset(gl)
+
+
+def test_a_sibling_that_stopped_holds_nothing(monkeypatch):
+    import httpx
+    from codai.models import gpu_lock as gl
+    _gl_reset(gl)
+    monkeypatch.setenv("CODERAI_COSITED_URLS", "http://127.0.0.1:9")
+    state = {"up": True}
+
+    def _get(url, **kw):
+        if not state["up"]:
+            raise httpx.ConnectError("refused")
+        return types.SimpleNamespace(status_code=200, json=lambda: {
+            "engine": "nvidia-gguf", "gpu_reserved": "lora-training:y"})
+
+    monkeypatch.setattr(httpx, "get", _get)
+    try:
+        assert gl.sync_from_siblings() == 1 and gl.reserved()
+        state["up"] = False                       # idle-stopped mid-reservation
+        assert gl.refresh_from_siblings()["cleared"] == 1
+        assert not gl.reserved()
+    finally:
+        _gl_reset(gl)
+
+
+def test_a_reserve_sent_during_the_boot_window_is_adopted_after_bind(monkeypatch):
+    """The first sync found nothing; the sibling reserved before this engine
+    listened (its POST was refused); the post-bind resync adopts it, and asks a
+    busy sibling again instead of giving up after one timeout."""
+    import socket
+    import httpx
+    from codai.models import gpu_lock as gl
+    _gl_reset(gl)
+    monkeypatch.setenv("CODERAI_COSITED_URLS", "http://127.0.0.1:9")
+    calls = {"n": 0}
+
+    def _get(url, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadTimeout("busy")         # GIL-busy sibling
+        return types.SimpleNamespace(status_code=200, json=lambda: {
+            "engine": "nvidia", "gpu_reserved": "lora-training:z"})
+
+    monkeypatch.setattr(httpx, "get", _get)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        res = gl.resync_after_bind(srv.getsockname()[1], wait_s=5,
+                                   _sleep=lambda s: None)
+        assert res["adopted"] == 1 and calls["n"] == 2
+        assert gl.current_reason() == "lora-training:z"
+    finally:
+        srv.close()
+        _gl_reset(gl)
+
+
+def test_runtime_registrations_are_replayed_to_an_engine_that_starts(monkeypatch):
+    from codai.frontproxy import app as app_mod
+    from codai.frontproxy.app import FrontProxy
+    fp = FrontProxy.__new__(FrontProxy)
+    fp._runtime_regs = []
+    fp.internal_token = "itok"
+    posts = []
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, content=None, headers=None):
+            posts.append((url, content, dict(headers)))
+            return types.SimpleNamespace(status_code=200, text="")
+
+    monkeypatch.setattr(app_mod.httpx, "Client", _Client)
+    body = json.dumps({"path": "org/model", "model_type": "text_models"}).encode()
+    fp.remember_registration(body, {"Authorization": "Bearer k", "x-other": "no"})
+    fp.remember_registration(body, {"Authorization": "Bearer k"})   # deduped
+    e = _engines()[2]
+    assert fp.replay_registrations(e) == 1
+    url, content, hdrs = posts[0]
+    assert url == e.url + "/v1/models/register" and content == body
+    assert hdrs["Authorization"] == "Bearer k" and "x-other" not in hdrs
+    assert hdrs["x-coderai-internal"] == "itok"
+    # Remote nodes and the system worker are never replayed to.
+    sysw = Engine(id=900, gpu=None, port=47999, role="system", name="system")
+    assert fp.replay_registrations(sysw) == 0
+
+
+def test_the_start_hook_runs_before_waiting_requests_are_released(monkeypatch,
+                                                                  cleanup):
+    """One real poll-loop iteration: the replay hook sees the engine still
+    `booting` (requests are held), and `booting` clears only after it."""
+    from codai.frontproxy import engine_supervisor as es
+    sup = _Sup(_cfg(proxy_status_timeout=0.1))
+    cleanup.append(sup)
+    sup.discovery = None
+    sup._discovery_sig = None
+    e = _running(sup)
+    e.booting = True
+    seen = []
+
+    def _hook(engine):
+        seen.append(engine.booting)
+        sup._stopped.set()
+
+    sup.on_engine_ready = _hook
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def get(self, url):
+            return types.SimpleNamespace(status_code=200, json=lambda: {
+                "loaded_models": [], "services": 2})
+
+        def post(self, *a, **k):
+            return types.SimpleNamespace(status_code=200)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(es.httpx, "Client", _Client)
+    sup._poll_loop()
+    assert seen == [True]
+    assert e.booting is False and e.healthy and e.services == 2
+
+
+def test_an_engine_owning_a_server_subprocess_is_never_idle_stopped(cleanup):
+    sup = _Sup(_cfg(engine_idle_stop_s=1))
+    cleanup.append(sup)
+    e = _running(sup, services=1)
+    assert sup._maybe_idle_stop(e) is False and not e.parked
+
+
+def test_a_quarantined_engine_fails_fast_instead_of_waiting(cleanup):
+    sup = _Sup(_cfg(engine_start_timeout_s=300))
+    cleanup.append(sup)
+    e = _engines()[2]
+    e.on_demand = True
+    e.booting = True
+    e.healthy = False
+    sup.registry.add(e)
+    sup._quarantined.add(e.id)
+    front = _front(sup)
+    assert front._engine_waiting(e) is False
+    t0 = time.monotonic()
+    asyncio.run(front._engine_up(e))
+    assert time.monotonic() - t0 < 1.0
+    # ...and a parked engine that was quarantined is not woken behind its back.
+    e.parked = True
+    assert sup.wake(e) is False and sup.spawned == []
+
+
+def test_a_deliberate_stop_is_logged_as_such_even_after_a_quick_wake(cleanup):
+    sup = _Sup(_cfg())
+    cleanup.append(sup)
+    e = _running(sup)
+    old = subprocess.Popen(["sh", "-c", "echo hello; sleep 60"], stdout=subprocess.PIPE,
+                           text=True, start_new_session=True)
+    sup._procs.append(old)
+    e.proc = old
+    lines = []
+    sup._emit_log = lambda tag, line: lines.append(line)
+    t = threading.Thread(target=sup._pump_logs, args=("strata", old, [], e))
+    t.start()
+    assert sup._park(e, "test") is True
+    sup.wake(e, "next request")                  # new process before the pump ends
+    t.join(10)
+    assert e.proc is not old and not e.parked
+    assert any("stopped (on demand, idle)" in l for l in lines), lines
+    assert not any("log stream ended" in l for l in lines), lines
+
+
+def test_on_a_runpod_pod_engines_are_not_on_demand_by_default(monkeypatch, cleanup):
+    monkeypatch.setenv("RUNPOD_POD_ID", "pod123")
+    monkeypatch.delenv("CODERAI_ENGINE_ON_DEMAND", raising=False)
+    sup = _Sup(_cfg())
+    cleanup.append(sup)
+    engines = _engines()
+    _boot(sup, engines, monkeypatch)
+    assert sup.spawned == ["nvidia", "nvidia-gguf", "strata", "system"]
+    # The explicit environment override still wins, either way.
+    monkeypatch.setenv("CODERAI_ENGINE_ON_DEMAND", "1")
+    assert sup._on_demand_enabled() is True
+    monkeypatch.delenv("RUNPOD_POD_ID")
+    monkeypatch.setenv("CODERAI_ENGINE_ON_DEMAND", "0")
+    assert sup._on_demand_enabled() is False
+
+
+def test_background_job_endpoints_run_on_the_always_on_primary():
+    """compose / heretic / lora / quant / runpod-scale jobs are kept in
+    per-module dicts the idle check cannot see: they are safe only because a
+    non-inference path is routed to the primary, which is never stopped."""
+    from codai.frontproxy import router
+    reg = EngineRegistry()
+    for e in _engines():
+        reg.add(e)
+    reg.update_state(0, healthy=True)
+    for e in reg.all()[1:]:
+        e.on_demand = e.parked = True
+    for path in ("/v1/video/compose", "/v1/heretic/jobs", "/v1/loras/train",
+                 "/v1/runpod/scale", "/v1/models/register"):
+        assert router.pick_engine(reg, path, "POST", None) is reg.get(0), path

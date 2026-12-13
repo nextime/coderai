@@ -171,6 +171,13 @@ class FrontProxy:
         self.registry = EngineRegistry()
         self.supervisor: Optional[EngineSupervisor] = None
         self._node_files: dict = {}
+        # Runtime model registrations (/v1/models/register through this front,
+        # and entries a cluster head pushed): in memory, per engine PROCESS. An
+        # engine started later -- on demand, after an idle stop, or after a
+        # crash -- would not know them, so they are replayed to every engine on
+        # its first answer after a spawn. [(json bytes, auth headers)], in order,
+        # one per distinct body.
+        self._runtime_regs: list = []
         # Per-run secret shared only with the engines (passed via env at spawn). The
         # front stamps every engine request with it and engines reject requests that
         # lack it, so nothing on localhost can talk to an engine bypassing the front.
@@ -288,6 +295,53 @@ class FrontProxy:
             out[k] = v
         return out
 
+    # ------------------------------------------------- runtime registrations
+    _MAX_RUNTIME_REGS = 500
+
+    def remember_registration(self, body: bytes, headers) -> None:
+        """Keep a successful /v1/models/register body (and the credentials it
+        was accepted with) for replay to engines that start later."""
+        if not body:
+            return
+        auth = {k: v for k, v in dict(headers or {}).items()
+                if k.lower() in ("authorization", "cookie")}
+        regs = [r for r in self._runtime_regs if r[0] != body]
+        regs.append((bytes(body), auth))
+        self._runtime_regs = regs[-self._MAX_RUNTIME_REGS:]
+
+    def replay_registrations(self, engine) -> int:
+        """Register every remembered runtime model on ``engine`` (sync: runs on
+        the supervisor's poll thread, before requests waiting for the engine are
+        released). Registration is idempotent on the engine, so replaying what
+        it already knows is harmless. Returns how many bodies were accepted."""
+        if (getattr(engine, "remote", False)
+                or getattr(engine, "role", "engine") != "engine"
+                or not self._runtime_regs):
+            return 0
+        ok = 0
+        with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0)) as c:
+            for body, auth in list(self._runtime_regs):
+                hdrs = dict(auth)
+                hdrs["content-type"] = "application/json"
+                if self.internal_token:
+                    hdrs["x-coderai-internal"] = self.internal_token
+                try:
+                    r = c.post(engine.url + "/v1/models/register", content=body,
+                               headers=hdrs)
+                    if r.status_code == 200:
+                        ok += 1
+                    else:
+                        print(f"[front] replaying a model registration to "
+                              f"'{engine.name}': HTTP {r.status_code} "
+                              f"{(r.text or '')[:160]}", flush=True)
+                except Exception as exc:
+                    print(f"[front] replaying a model registration to "
+                          f"'{engine.name}' failed: {exc}", flush=True)
+        if ok:
+            print(f"[front] engine '{engine.name}': replayed {ok} runtime model "
+                  f"registration(s)", flush=True)
+        return ok
+
     # ------------------------------------------------------- on-demand engines
     def _engine_start_timeout(self) -> float:
         try:
@@ -304,6 +358,11 @@ class FrontProxy:
         if engine is None or getattr(engine, "remote", False):
             return False
         if not getattr(engine, "on_demand", False):
+            return False
+        sup = self.supervisor
+        if sup is not None and sup.is_quarantined(engine):
+            # Crash-looped and taken out of respawn: nothing is coming up, so
+            # waiting would only hold the caller for engine_start_timeout_s.
             return False
         if engine.parked:
             return True
@@ -745,13 +804,23 @@ class FrontProxy:
                 _last = (_attempt >= _MAX_TRIES - 1)
                 # An on-demand engine still starting: hold the stream open with
                 # status chunks until it answers (bounded), then forward.
+                # With load-status updates off the wait still is not silent at
+                # the socket: an SSE comment line, like the direct path's
+                # "silent" mode -- no event for parsers, but the relay sees
+                # bytes during a start that can take minutes.
                 if self._engine_waiting(engine):
                     _up = _asyncio.ensure_future(
                         self._engine_up(engine, f"request for {model or path}"))
-                    while not _up.done():
-                        if _status_on:
-                            yield _status_sse("starting engine " + engine.name)
-                        await _asyncio.wait({_up}, timeout=_RETRY_WAIT)
+                    try:
+                        while not _up.done():
+                            if _status_on:
+                                yield _status_sse("starting engine " + engine.name)
+                            else:
+                                yield ": starting engine " + engine.name + "\n\n"
+                            await _asyncio.wait({_up}, timeout=_RETRY_WAIT)
+                    finally:
+                        if not _up.done():
+                            _up.cancel()
                 # Connection-level failure means the engine isn't accepting yet
                 # (just (re)starting): wait + retry instead of relaying an instant
                 # "unreachable" (which lands as a single empty SSE chunk).
@@ -2633,6 +2702,10 @@ class FrontProxy:
         if method == "POST" and _router.is_inference_path(path):
             body_bytes = await request.body()
             model = self._peek_model(body_bytes, request.headers.get("content-type", ""))
+        _is_register = (method == "POST"
+                        and path.split("?", 1)[0].rstrip("/") == "/v1/models/register")
+        if _is_register:
+            body_bytes = await request.body()      # small JSON; kept for replay
 
         # Work-parallel fan-out (codai/cluster/fanout.py): a model configured to
         # distribute has its n images / input list / sentences / audio chunks /
@@ -2806,6 +2879,11 @@ class FrontProxy:
             self._rate_release(_rate_tok)
             return JSONResponse(
                 {"error": f"Engine#{engine.id} unreachable: {exc}"}, status_code=502)
+
+        if _is_register and rp_resp.status_code == 200 and body_bytes:
+            # Accepted by one engine process; every other engine (stopped on
+            # demand, or restarted later) learns it when it next starts.
+            self.remember_registration(body_bytes, dict(request.headers))
 
         # Released from TWO places, and neither alone is enough.
         #
@@ -3161,6 +3239,7 @@ def build_app(config, config_dir=None) -> FastAPI:
                                             models_path=front._models_path,
                                             internal_token=front.internal_token,
                                             debug=front.debug_engine)
+        front.supervisor.on_engine_ready = front.replay_registrations
         front.supervisor.start()
         front.start_broker()
 
@@ -3385,6 +3464,10 @@ def build_app(config, config_dir=None) -> FastAPI:
             if payload:
                 hdrs = {"x-coderai-internal": front.internal_token,
                         "authorization": request.headers.get("authorization", "")}
+                # Engines that are stopped (on demand) or restart later learn
+                # these when they start.
+                front.remember_registration(json.dumps(payload).encode(),
+                                            {"authorization": hdrs["authorization"]})
                 for e in targets:
                     try:
                         r = await front._long.post(e.url + "/v1/models/register",

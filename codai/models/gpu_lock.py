@@ -35,38 +35,112 @@ def local_reason():
     return _local_reason
 
 
-def sync_from_siblings(timeout: float = 3.0) -> int:
-    """Adopt the reservations co-located siblings hold right now. Called once as
-    an engine starts: the reserve notice is a one-shot POST, so an engine that
-    was not running when training began (an on-demand engine) would otherwise
-    load a model into the training's VRAM. Returns how many it adopted."""
-    urls = _cosited_urls()
-    if not urls:
-        return 0
+#: url -> the engine name the sibling at that url reported. A sibling that
+#: is no longer running holds nothing, so its entry can be cleared by url.
+_url_names = {}
+
+#: How often a load blocked only by SIBLING reservations re-asks those siblings
+#: whether they still hold the card. The reserve/release notices are one-shot
+#: POSTs; one lost while this engine was not listening (an on-demand engine in
+#: its boot window) must not leave a load waiting for the full timeout.
+RECHECK_S = 30.0
+
+
+def _query_sibling(u, timeout):
+    """('ok', state) | ('down', None) for a sibling that is not running |
+    ('unknown', None) when it did not answer in time (busy) or errored."""
     try:
         import httpx
     except Exception:
-        return 0
+        return "unknown", None
     tok = os.environ.get("CODERAI_INTERNAL_TOKEN") or ""
-    n = 0
-    for u in urls:
-        try:
-            r = httpx.get(f"{u}/internal/engine-state",
-                          headers={"x-coderai-internal": tok}, timeout=timeout)
-            if r.status_code != 200:
-                continue
-            d = r.json() or {}
-        except Exception:
-            continue            # a sibling that is not running holds nothing
+    try:
+        r = httpx.get(f"{u}/internal/engine-state",
+                      headers={"x-coderai-internal": tok}, timeout=timeout)
+    except httpx.ConnectError:
+        return "down", None
+    except Exception:
+        return "unknown", None
+    if r.status_code != 200:
+        return "unknown", None
+    try:
+        return "ok", (r.json() or {})
+    except Exception:
+        return "unknown", None
+
+
+def refresh_from_siblings(timeout: float = 10.0) -> dict:
+    """Make this engine's view of sibling reservations match what the siblings
+    report NOW: adopt a reservation a sibling holds (a lost reserve notice), and
+    clear one a sibling no longer holds or that belongs to a sibling that is not
+    running (a lost release notice). A sibling that does not answer in time is
+    left as it was -- busy is not free. Returns {"adopted": n, "cleared": n,
+    "unanswered": [urls]}."""
+    out = {"adopted": 0, "cleared": 0, "unanswered": []}
+    for u in _cosited_urls():
+        status, d = _query_sibling(u, timeout)
+        if status == "unknown":
+            out["unanswered"].append(u)
+            continue
+        if status == "down":
+            name = _url_names.get(u)
+            with _cv:
+                for key in (name, u):
+                    if key and key in _sibling_reasons:
+                        _sibling_reasons.pop(key, None)
+                        out["cleared"] += 1
+                _cv.notify_all()
+            continue
+        name = str(d.get("engine") or u)
+        _url_names[u] = name
         reason = d.get("gpu_reserved")
-        if reason:
-            # Keyed by the sibling's engine name: that is the "from" its own
-            # release notice will carry, so the release clears this entry.
-            set_sibling(str(d.get("engine") or u), reason)
-            print(f"  [gpu-lock] sibling {d.get('engine') or u} holds the GPU "
-                  f"({reason}) — loads here wait for it", flush=True)
-            n += 1
-    return n
+        with _cv:
+            had = _sibling_reasons.get(name)
+        if reason and had != reason:
+            set_sibling(name, reason)
+            out["adopted"] += 1
+            print(f"  [gpu-lock] sibling {name} holds the GPU ({reason}) — "
+                  f"loads here wait for it", flush=True)
+        elif not reason and had:
+            set_sibling(name, None)
+            out["cleared"] += 1
+            print(f"  [gpu-lock] sibling {name} no longer holds the GPU "
+                  f"(release notice was missed) — cleared", flush=True)
+    return out
+
+
+def sync_from_siblings(timeout: float = 10.0) -> int:
+    """Adopt the reservations co-located siblings hold right now (see
+    :func:`refresh_from_siblings`). Returns how many it adopted."""
+    if not _cosited_urls():
+        return 0
+    return refresh_from_siblings(timeout)["adopted"]
+
+
+def resync_after_bind(port: int, wait_s: float = 900.0, retries: int = 3,
+                      retry_s: float = 10.0, _sleep=time.sleep) -> dict:
+    """Run once this engine accepts connections on ``port``: from then on the
+    siblings' notices reach it, so a sync now closes the boot window in which a
+    reserve or release POST found nobody listening. Siblings that were too
+    busy to answer are asked again a few times. Meant for a daemon thread."""
+    import socket
+    deadline = time.time() + max(0.0, wait_s)
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=2.0):
+                break
+        except OSError:
+            _sleep(1.0)
+    res = refresh_from_siblings()
+    for _ in range(max(0, retries)):
+        if not res["unanswered"]:
+            break
+        _sleep(retry_s)
+        nxt = refresh_from_siblings()
+        nxt["adopted"] += res["adopted"]
+        nxt["cleared"] += res["cleared"]
+        res = nxt
+    return res
 
 
 def current_reason() -> str:
@@ -109,8 +183,11 @@ def wait_until_free(timeout: float = 900.0, context: str = "") -> bool:
     print(f"  [gpu-lock] {context or 'model load'} waiting — GPU reserved ({_r})",
           flush=True)
     deadline = time.time() + max(0.0, timeout)
-    with _cv:
-        while reserved():
+    next_check = time.time()          # re-ask siblings at once, then every RECHECK_S
+    while True:
+        with _cv:
+            if not reserved():
+                break
             if _local_thread is not None and threading.get_ident() == _local_thread:
                 return True
             remaining = deadline - time.time()
@@ -118,7 +195,17 @@ def wait_until_free(timeout: float = 900.0, context: str = "") -> bool:
                 print(f"  [gpu-lock] wait timed out after {timeout:.0f}s "
                       f"({_r}) — proceeding", flush=True)
                 return False
-            _cv.wait(timeout=min(remaining, 5.0))
+            sibling_only = _local_reason is None and bool(_sibling_reasons)
+            if not (sibling_only and time.time() >= next_check):
+                _cv.wait(timeout=min(remaining, 5.0, max(0.1, next_check - time.time()))
+                         if sibling_only else min(remaining, 5.0))
+                continue
+        # Outside the lock: HTTP must not block the notices that would free us.
+        next_check = time.time() + RECHECK_S
+        try:
+            refresh_from_siblings()
+        except Exception:
+            pass
     print(f"  [gpu-lock] GPU free — {context or 'model load'} proceeding", flush=True)
     return True
 

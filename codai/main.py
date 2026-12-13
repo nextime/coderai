@@ -891,6 +891,14 @@ def main():
         try:
             from codai.models import gpu_lock as _gpu_lock
             _gpu_lock.sync_from_siblings()
+            # ...and again once this engine is listening: a reserve/release
+            # notice sent between the sync above and the bind found nobody.
+            import threading as _gl_threading
+            _gl_port = int(getattr(args, "internal_port", None)
+                           or config.server.internal_port_base)
+            _gl_threading.Thread(target=_gpu_lock.resync_after_bind,
+                                 args=(_gl_port,), daemon=True,
+                                 name="gpu-lock-resync").start()
         except Exception as _e:
             print(f"  [gpu-lock] sibling reservation sync skipped: {_e}")
 
