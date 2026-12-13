@@ -131,3 +131,28 @@ def test_zero_keeps_available_minus_the_reserve(delegated):
 def test_a_bad_fixed_size_refuses(delegated):
     with pytest.raises(RuntimeError, match="ram_cgroup_gb"):
         cgroup_limit_gib(StrataConfig(ram_keep_gb="8", ram_cgroup_gb=-1))
+
+
+def test_a_fixed_size_without_a_reserve_still_gets_its_group(delegated, tmp_path, monkeypatch):
+    # The live workaround for the reserve being counted inside the group was
+    # ram_keep_gb off + ram_cgroup_gb: under "auto" that ran Strata with no group
+    # at all and no reserve. A fixed size now asks for the group by itself, and
+    # inside it Strata keeps only its working set.
+    monkeypatch.setattr(strata, "_mem_total_gib", lambda: 54.8)
+    cfg = StrataConfig(ram_keep_gb="off", ram_cgroup_gb=31, data_dir=str(tmp_path / "d"))
+    assert use_cgroup(cfg)
+    launch = _launch(cfg, tmp_path)
+    assert int((launch.cgroup / "memory.max").read_text()) == 31 * engine_cgroup.GiB
+    assert launch.env["STRATA_RAM_KEEP_GIB"] == "5"
+
+
+def test_no_reserve_and_no_size_stays_outside(delegated):
+    assert not use_cgroup(StrataConfig(ram_keep_gb="off"))
+
+
+def test_the_generic_group_follows_a_fixed_size_too(delegated):
+    from codai.config import LlamAmpereConfig
+    assert engine_cgroup.wanted(LlamAmpereConfig(ram_cgroup="auto", ram_keep_gb="engine",
+                                                 ram_cgroup_gb=20), "llamampere")
+    assert not engine_cgroup.wanted(LlamAmpereConfig(ram_cgroup="auto", ram_keep_gb="engine"),
+                                    "llamampere")

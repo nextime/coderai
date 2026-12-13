@@ -155,7 +155,9 @@ def wanted(cfg, engine: str, default: str = "off") -> bool:
         return True
     if raw != "auto":
         raise RuntimeError(f"{engine}: ram_cgroup must be auto, on or off (got {raw!r})")
-    return have and keep_gib(cfg, engine) is not None
+    # A fixed ram_cgroup_gb asks for the group by its size, whatever the reserve.
+    return have and (keep_gib(cfg, engine) is not None
+                     or _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine) > 0)
 
 
 def limit_gib(cfg, engine: str) -> Optional[float]:

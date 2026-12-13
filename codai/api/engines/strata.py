@@ -209,7 +209,11 @@ def use_cgroup(cfg) -> bool:
         return True
     if raw != "auto":
         raise RuntimeError(f"strata: ram_cgroup must be auto, on or off (got {raw!r})")
-    return have and ram_keep_gib(cfg) is not None
+    # A fixed size is a cgroup asked for by its size: it applies whatever the
+    # reserve setting. Without this, the way to stop the reserve being counted
+    # inside the group (ram_keep_gb off + ram_cgroup_gb) ran Strata with no group
+    # at all and no reserve, sizing itself from the whole host's free RAM.
+    return have and (ram_keep_gib(cfg) is not None or fixed_cgroup_gib(cfg) > 0)
 
 
 def cgroup_limit_gib(cfg) -> Optional[float]:
