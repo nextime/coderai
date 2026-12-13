@@ -540,10 +540,81 @@ def native_context_length(model_file: str) -> int:
         return 0
 
 
+#: ``(path, mtime) -> flags`` read from a server binary's --help, so a launch
+#: does not run the binary twice for the same build.
+_help_flags: dict = {}
+
+#: Optional flags a model setting maps to. A build that lacks one would exit at
+#: once on an unknown flag, so each is passed only when the binary lists it.
+OPTIONAL_FLAGS = ("--moe-ram-mib", "--moe-ram-headroom-mib", "--moe-ram-reserve-mib")
+
+
+def server_flags(binary) -> Optional[set]:
+    """Which of OPTIONAL_FLAGS this llama-server build takes, from its --help.
+
+    None when the binary can't be asked (missing, hung): callers then leave the
+    optional flags out rather than guess."""
+    try:
+        st = os.stat(str(binary))
+    except OSError:
+        return None
+    k = (str(binary), st.st_mtime_ns)
+    if k in _help_flags:
+        return _help_flags[k]
+    try:
+        r = subprocess.run([str(binary), "--help"], capture_output=True, text=True,
+                           timeout=30)
+        text = (r.stdout or "") + (r.stderr or "")
+    except Exception:
+        return None
+    flags = {f for f in OPTIONAL_FLAGS if f in text}
+    _help_flags[k] = flags
+    return flags
+
+
+def ram_tier_argv(cfg, flags: Optional[set]) -> List[str]:
+    """The MoE hot-expert RAM tier flags for this model (``ram_tier``).
+
+    ``ram_tier``: "off" (default), "auto" (the engine sizes it from the RAM it
+    may use) or a number of MiB. ``ram_tier_headroom_mib`` and
+    ``ram_tier_reserve_mib`` (0 = the engine's default) tune the budget. Nothing
+    is passed when the build has no RAM tier: a model asking for it is then
+    served without one, and the launch log says so."""
+    tier = str(getattr(cfg, "ram_tier", "") or "off").strip().lower()
+    if tier in ("", "off", "0", "none", "false"):
+        return []
+    if tier != AUTO:
+        try:
+            mib = int(float(tier))
+        except ValueError:
+            print(f"[llamasrv] ram_tier={tier!r} is not off, auto or a number of MiB; "
+                  f"no RAM tier", flush=True)
+            return []
+        if mib <= 0:
+            return []
+        tier = str(mib)
+    if not flags or "--moe-ram-mib" not in flags:
+        print("[llamasrv] ram_tier is set but this llama-server build has no "
+              "--moe-ram-mib; served without a RAM tier", flush=True)
+        return []
+    out = ["--moe-ram-mib", tier]
+    for attr, flag in (("ram_tier_headroom_mib", "--moe-ram-headroom-mib"),
+                       ("ram_tier_reserve_mib", "--moe-ram-reserve-mib")):
+        try:
+            v = int(getattr(cfg, attr, 0) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if v > 0 and flag in flags:
+            out += [flag, str(v)]
+    return out
+
+
 def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
-               ctx: Optional[int] = None, mmproj: Optional[str] = None) -> List[str]:
+               ctx: Optional[int] = None, mmproj: Optional[str] = None,
+               flags: Optional[set] = None) -> List[str]:
     """The ``llama-server`` command line. Split out so a test can read it without
-    building or launching anything."""
+    building or launching anything. ``flags``: the optional flags the build takes
+    (server_flags); None passes none of them."""
     cmd = [str(binary), "--host", host, "--port", str(port), "-m", model_file]
     if key:
         cmd += ["--api-key", key]
@@ -612,6 +683,10 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
     mm = (mmproj or "").strip()
     if mm and not any(t in ("--mmproj", "-mm") for t in extra_argv):
         cmd += ["--mmproj", mm]
+
+    # A --moe-ram-mib written in extra_args by hand wins.
+    if "--moe-ram-mib" not in extra_argv:
+        cmd += ram_tier_argv(cfg, flags)
 
     if extra_argv:
         cmd += extra_argv
@@ -699,7 +774,8 @@ def ensure_service(cfg, model_file: Optional[str] = None,
         url = f"http://{connect_host}:{port}"
         key = (getattr(cfg, "api_key", "") or "").strip() or secrets.token_urlsafe(24)
 
-        cmd = build_argv(cfg, binary, resolved, port, host, key, ctx, mmproj)
+        cmd = build_argv(cfg, binary, resolved, port, host, key, ctx, mmproj,
+                         flags=server_flags(binary))
         env = os.environ.copy()
         # The fork server's CUDA runtime/cublas/NCCL libs (the pip CUDA 12 stack)
         # are scoped to THIS subprocess, not the whole container: the pod image

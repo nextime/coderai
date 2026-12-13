@@ -372,6 +372,36 @@ from the model's `loop` block wins over the same name there.
 why not, what the file says), `POST /admin/api/models/loop {"model", "loop"}` (validated;
 `{}` turns it off), and the `loop` field of `POST /admin/api/model-configure`.
 
+## MoE RAM tier (`llamampere`, per model)
+
+For a MoE whose CPU-side experts are bigger than the RAM the server may use,
+the experts that miss the VRAM cache are otherwise faulted in through the mmap
+and the page cache thrashes (1-2 tok/s). With a RAM tier the most-used host
+experts are page-locked in RAM (ranked by the model's `--moe-profile`, else
+round-robin) and the rest are read from the file with O_DIRECT. It is lossless.
+
+Set it on the model page (MoE RAM tier) or in the entry's `llamampere` block:
+
+```json
+"llamampere": {"ram_tier": "auto", "ram_tier_reserve_mib": 4096}
+```
+
+`ram_tier` is `off` (default), `auto` (sized from the RAM available to the
+process, cgroup-aware) or a number of MiB; `ram_tier_headroom_mib` and
+`ram_tier_reserve_mib` (page cache kept for host tensors still read through the
+mapping) default to the engine's values. The flags are passed only when the
+server build lists `--moe-ram-mib` in its `--help`; a `--moe-ram-mib` in
+`extra_args` wins. It is meant for `-cmoe`/`--load-mode mmap` launches; the
+engine turns it off by itself when the experts are already page-locked.
+
+## Context past the native window: YaRN only when needed
+
+`rope_scaling` defaults to stretching with YaRN only when the served `ctx` is
+larger than the GGUF's own `context_length` (factor = ctx / native,
+`--yarn-orig-ctx` = native). At or below the native window nothing is added,
+so short-context quality is untouched. `"none"` never stretches; a
+`--rope-scaling` in `extra_args` wins.
+
 ## In the full image, and on a host that runs it
 
 The image ships CUDA *runtime* libraries and no toolchain — no `nvcc`, no `cmake` — so a

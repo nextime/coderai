@@ -1171,6 +1171,15 @@ class LlamaSrvConfig:
     # the native window is passed as is). A --rope-scaling already in
     # extra_args wins.
     rope_scaling: str = ""
+    # MoE hot-expert RAM tier (llamAmpere --moe-ram-mib): the most-used host
+    # experts the VRAM cache does not hold are page-locked in RAM and the rest are
+    # read from the file with O_DIRECT, so a MoE whose host experts exceed the RAM
+    # it may use does not thrash the page cache. "off" (default), "auto" (sized
+    # from the available RAM) or a number of MiB. Lossless. Passed only when the
+    # server build has the flag. headroom/reserve: 0 = the engine's default.
+    ram_tier: str = "off"
+    ram_tier_headroom_mib: int = 0
+    ram_tier_reserve_mib: int = 0
     # llama-server is told to require this bearer. Blank mints a random one per
     # launch: the port is loopback, but a local process should not be able to
     # drive another process's model by guessing a port.

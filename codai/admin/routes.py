@@ -3294,6 +3294,14 @@ async def api_model_configure(request: Request, username: str = Depends(require_
         if _k not in data and isinstance(_prev_entry.get(_k), dict):
             entry[_k] = _prev_entry[_k]
 
+    # MoE hot-expert RAM tier (llamAmpere --moe-ram-mib), per model. Lives in the
+    # entry's llamampere block next to the other launch levers; only its three
+    # keys are touched, so the rest of a hand-written block survives the save.
+    if "ram_tier" in data:
+        err = _apply_ram_tier(entry, data.get("ram_tier"))
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+
     # Looped inference (codai/models/looping.py). Validated here, against the
     # engine and the model file, so a setting the engine cannot honour is
     # refused at save with the reason instead of failing (or being ignored) at
@@ -6767,3 +6775,50 @@ async def api_lipsync_engine_remove(request: Request,
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _apply_ram_tier(entry: dict, src) -> str:
+    """Write the model page's RAM-tier fields into ``entry["llamampere"]``.
+
+    ``src``: {"tier": "off"|"auto"|MiB, "headroom_mib": int, "reserve_mib": int}
+    or a bare tier value. Returns an error text, or '' when written. "off"
+    removes the keys (and an emptied block)."""
+    if not isinstance(src, dict):
+        src = {"tier": src}
+    tier = str(src.get("tier") if src.get("tier") is not None else "off").strip().lower()
+    if tier in ("", "0", "none", "false"):
+        tier = "off"
+    if tier not in ("off", "auto"):
+        try:
+            mib = int(float(tier))
+        except ValueError:
+            return f"RAM tier must be off, auto or a number of MiB (got {tier!r})"
+        if mib <= 0:
+            tier = "off"
+        else:
+            tier = str(mib)
+    nums = {}
+    for k, key in (("headroom_mib", "ram_tier_headroom_mib"),
+                   ("reserve_mib", "ram_tier_reserve_mib")):
+        v = src.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            n = int(float(v))
+        except (TypeError, ValueError):
+            return f"RAM tier {k.replace('_', ' ')} must be a number of MiB"
+        if n < 0:
+            return f"RAM tier {k.replace('_', ' ')} must not be negative"
+        if n:
+            nums[key] = n
+    blk = dict(entry.get("llamampere") or {}) if isinstance(entry.get("llamampere"), dict) else {}
+    for key in ("ram_tier", "ram_tier_headroom_mib", "ram_tier_reserve_mib"):
+        blk.pop(key, None)
+    if tier != "off":
+        blk["ram_tier"] = tier
+        blk.update(nums)
+    if blk:
+        entry["llamampere"] = blk
+    else:
+        entry.pop("llamampere", None)
+    return ""

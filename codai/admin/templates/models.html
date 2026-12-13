@@ -546,7 +546,7 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem">
         <div class="form-row" style="margin:0">
           <label class="form-label">Compute backend</label>
-          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat();_updateLoopVisibility()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
+          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat();_updateLoopVisibility();_updateRamTierVisibility()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
             <option value="auto">Auto-detect</option>
             <option value="nvidia">NVIDIA (CUDA)</option>
             <option value="vulkan">Vulkan</option>
@@ -669,6 +669,24 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
               on). Anchor layer: for the loop trainer's anchor tool only, leave blank when serving. A knob the model's
               architecture does not read is refused rather than ignored.</span>
           </details>
+        </div>
+      </div>
+      <!-- MoE hot-expert RAM tier (llamAmpere --moe-ram-mib). Engine-gated: llamAmpere only. -->
+      <div id="cfg-ramtier-row" style="margin-top:.75rem;display:none;border:1px solid var(--border,#333);border-radius:8px;padding:.6rem">
+        <label class="form-label" style="font-weight:600;margin:0">MoE RAM tier <span class="muted" style="font-weight:400">(hot experts pinned in RAM)</span></label>
+        <span class="form-hint" style="font-size:11px;display:block;margin:.2rem 0 .4rem">
+          For a MoE model whose CPU-side experts are bigger than the RAM it may use: the most-used experts
+          the VRAM cache does not hold are page-locked in RAM, the rest are read from the file with direct I/O
+          instead of thrashing the page cache. Lossless. <b>Auto</b> sizes it from the available RAM.
+          Needs a llamAmpere build with <code>--moe-ram-mib</code> (otherwise the model is served without it).
+          Applies at the model's next load.</span>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem">
+          <div><label class="form-label" style="font-size:12px">Tier</label>
+            <input type="text" id="cfg-ramtier" class="form-input" placeholder="off | auto | MiB"></div>
+          <div><label class="form-label" style="font-size:12px">Headroom MiB</label>
+            <input type="number" id="cfg-ramtier-headroom" class="form-input" min="0" step="256" placeholder="engine default"></div>
+          <div><label class="form-label" style="font-size:12px">Page-cache reserve MiB</label>
+            <input type="number" id="cfg-ramtier-reserve" class="form-input" min="0" step="256" placeholder="engine default"></div>
         </div>
       </div>
       <div class="form-row" id="cfg-engine-row" style="margin-top:.75rem;display:none">
@@ -4769,6 +4787,7 @@ function openCfgModal(idx, cfgIdx){
   _populateCluster(m, s);
   _populateColibri(m, s);
   _populateLoop(m, s);
+  _populateRamTier(s);
   _populateRunpod(s);
   _populateHost(s);
   document.getElementById('cfg-sysprompt').value = s.system_prompt || '';
@@ -5485,6 +5504,28 @@ function _collectColibri(){
   return o;
 }
 
+// ---- MoE RAM tier (llamAmpere --moe-ram-mib) ------------------------------
+function _populateRamTier(s){
+  const b = (s && s.llamampere) || {};
+  document.getElementById('cfg-ramtier').value = b.ram_tier || '';
+  document.getElementById('cfg-ramtier-headroom').value = b.ram_tier_headroom_mib || '';
+  document.getElementById('cfg-ramtier-reserve').value = b.ram_tier_reserve_mib || '';
+  _updateRamTierVisibility();
+}
+function _updateRamTierVisibility(){
+  const row = document.getElementById('cfg-ramtier-row');
+  if (!row) return;
+  const be = ((document.getElementById('cfg-backend') || {}).value || 'auto').toLowerCase();
+  const v = (document.getElementById('cfg-ramtier').value || '').trim().toLowerCase();
+  // Shown for the llamAmpere engine, or while a tier is set (so it can be turned off).
+  row.style.display = (be === 'llamampere' || (v && v !== 'off')) ? '' : 'none';
+}
+function _collectRamTier(){
+  const t = (document.getElementById('cfg-ramtier').value || '').trim();
+  return {tier: t || 'off',
+          headroom_mib: document.getElementById('cfg-ramtier-headroom').value || null,
+          reserve_mib: document.getElementById('cfg-ramtier-reserve').value || null};
+}
 // ---- Looping (looped inference) ------------------------------------------
 // Engines that can loop (mirrors codai/models/looping.py LOOP_ENGINES).
 const _LOOP_ENGINES = {llamampere: 'llamAmpere'};
@@ -6017,6 +6058,7 @@ async function saveModelConfig(){
     ds4:               _collectDs4(),
     colibri:           _collectColibri(),
     loop:              _collectLoop(),
+    ram_tier:          _collectRamTier(),
     system_prompt:     document.getElementById('cfg-sysprompt').value.trim() || null,
     parser:            document.getElementById('cfg-parser').value,
     tools_closer_prompt: document.getElementById('cfg-tools').checked,

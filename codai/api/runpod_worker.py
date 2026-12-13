@@ -1260,7 +1260,8 @@ _ENGINE_FORWARDED_FIELDS = {
     # fork tree and CUDA arch are baked into the image, so they never forward.
     "llamampere": ("ctx", "n_gpu_layers", "parallel", "flash_attn",
                    "cache_type_k", "cache_type_v", "extra_args", "extra_env",
-                   "model_id", "ready_timeout_s", "rope_scaling"),
+                   "model_id", "ready_timeout_s", "rope_scaling",
+                   "ram_tier", "ram_tier_headroom_mib", "ram_tier_reserve_mib"),
     # The managed MoE engines: how to RUN, never how to build (the source
     # revision, release and CUDA archs are the image's).
     "strata": ("ctx", "parallel", "drafting", "kv", "extra_args", "extra_env",
