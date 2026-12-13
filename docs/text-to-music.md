@@ -262,8 +262,29 @@ models load. `args` on the entry is appended to `acemusic serve` as is, e.g.
 elsewhere, reached through a tunnel since upstream binds loopback only.
 
 The handle returns from loading only once `/api/info` reports `ready`, so the
-VRAM measured across the load is the real footprint; eviction calls
-`cleanup()`, which posts `/api/shutdown` and then signals the process group.
+VRAM measured across the load (recorded like any other model's) is the real
+footprint; eviction calls `cleanup()`, which posts `/api/shutdown`, then
+SIGTERM, then SIGKILL to the service process.
+
+Lifetime and concurrency:
+
+- The service runs in the **engine's own process group**, so when the front
+  idle-stops or kills an engine its group signal reaches the service too; the
+  service's model executor watches its parent and follows it down. A running
+  service is counted in the engine's `services`, so the front does not
+  idle-stop an engine that holds one. On the engine's own exit the services
+  are stopped in parallel within ~22 s, inside the front's 30 s grace.
+- A handle whose service is gone is not restarted behind the manager's back:
+  the request is failed, or — when the audio-gen path notices first — the
+  model is loaded again through the normal, measured route.
+- A second request arriving while the first load is still warming waits for
+  it. A port taken between choosing it and the service binding it is retried
+  on a new port (three attempts).
+- Installs take a file lock beside the venv (`.acemusic_venv.lock`), so two
+  engines never pip-install or download into the same place at once. The
+  venv and the binary record what they were built from in
+  `.coderai-acemusic.json`: a change of `_PINS` or `RELEASE` reinstalls them,
+  and a binary whose bytes no longer match its recorded hash is replaced.
 
 ## Licence
 

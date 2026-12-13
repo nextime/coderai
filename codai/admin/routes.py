@@ -2692,15 +2692,17 @@ async def api_model_load(request: Request, username: str = Depends(require_admin
             multi_model_manager.models_in_vram.add(model_key)
             multi_model_manager.record_vram_delta(model_key, _snap)
         elif model_type == "audio_gen":
-            from codai.api.audio_gen import _load_musicgen, _load_audioldm, _detect_audio_gen_type, _derive_device
+            from codai.api.audio_gen import _load_audio_gen_model
             model_key = f"audio_gen:{path}"
-            device = _derive_device()
             _snap = multi_model_manager.vram_before_load()
-            gen_type = _detect_audio_gen_type(path)
-            if gen_type in ("musicgen", "audiogen"):
-                pipe = await asyncio.to_thread(_load_musicgen, path, device)
-            else:
-                pipe = await asyncio.to_thread(_load_audioldm, path, device)
+            # The request path's own loader: it routes ACE-Step and ACE-Music
+            # (by name or by the entry's `backend` pin) to their workers.
+            # The runtime config first, because the worker reads its switches
+            # and the raw entry from it.
+            _ag_cfg = (multi_model_manager.config.get(model_key)
+                       or multi_model_manager.config.get(path)
+                       or model_cfg or {})
+            pipe = await asyncio.to_thread(_load_audio_gen_model, path, _ag_cfg)
             if pipe is None:
                 raise RuntimeError("Audio gen model failed to load")
             multi_model_manager.models[model_key] = pipe

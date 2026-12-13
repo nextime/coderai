@@ -58,15 +58,15 @@ def test_a_pipeline_config_that_is_not_a_dict_does_not_break_detection():
     assert _detect_audio_gen_type("facebook/musicgen-small", object()) == "musicgen"
 
 
-def test_the_loader_builds_the_ace_music_handle():
-    import inspect
-
+def test_the_loader_builds_the_ace_music_handle(monkeypatch):
     from codai.api import audio_gen
-    src = inspect.getsource(audio_gen.audio_generate)
-    branch = src[src.index("elif model_type == 'ace_music':"):]
-    branch = branch[:branch.index("else:")]
-    assert "acemusic_worker" in branch and "AceMusic" in branch
-    assert "_load_musicgen" not in branch
+    built = []
+    monkeypatch.setattr(am, "AceMusic", lambda name, cfg: built.append((name, cfg)) or "handle")
+    monkeypatch.setattr(audio_gen, "_load_audioldm",
+                        lambda *a: pytest.fail("ACE-Music loaded as AudioLDM"))
+    cfg = {"_raw_cfg": {"backend": "acemusic"}}
+    assert audio_gen._load_audio_gen_model("/models/songs", cfg) == "handle"
+    assert built == [("/models/songs", cfg)]
 
 
 # --------------------------------------------------------------------------- #
@@ -310,12 +310,17 @@ class _FakeProc:
         self.returncode = returncode
         self.stdout = iter(lines)
         self.pid = 999999
+        self.signals = []
 
     def poll(self):
         return self.returncode
 
     def wait(self, timeout=None):
         return self.returncode
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        self.returncode = -sig
 
 
 @pytest.fixture
@@ -333,6 +338,10 @@ def started(monkeypatch, tmp_path):
 
     def popen(cmd, **kw):
         spawned["cmd"], spawned["kw"] = cmd, kw
+        spawned.setdefault("all", []).append(cmd)
+        procs = spawned.get("procs")
+        if procs:
+            return procs.pop(0)
         return spawned.get("proc") or _FakeProc()
 
     monkeypatch.setattr(am.subprocess, "Popen", popen)
@@ -352,7 +361,9 @@ def test_the_service_is_spawned_from_the_venv_and_waited_for(monkeypatch, starte
     assert cmd[cmd.index("--models") + 1] == "/hf/int8"      # downloaded for that one
     assert "--staged" in cmd and cmd[-2:] == ["--loop-depth", "1"]
     assert kw["env"]["ACEMUSIC_PYTHON"] == "/v/bin/python"
-    assert kw["start_new_session"] is True
+    # In the ENGINE's process group: the front's group signal must reach it.
+    assert not kw.get("start_new_session") and "process_group" not in kw
+    assert "preexec_fn" not in kw
 
 
 def test_a_service_that_fails_to_load_says_why(monkeypatch, started):
@@ -554,3 +565,264 @@ def test_a_local_path_pinned_to_acemusic_takes_the_ace_music_branch():
     req = AudioGenerationRequest(model="songs", prompt="folk")
     out, ext = _generate_audio(pipe, "/AI/models/songs", req)
     assert ext == "wav" and pipe.calls
+
+
+# --------------------------------------------------------------------------- #
+# review fixes: lifetime, idle-stop, concurrency, installs, ports, errors
+# --------------------------------------------------------------------------- #
+
+def test_stop_signals_the_service_only_never_the_shared_group(monkeypatch):
+    """The service shares the engine's process group: a group signal from
+    here would hit the engine itself."""
+    proc = _FakeProc()
+    monkeypatch.setattr(am, "_services", {"m": {"proc": proc, "url": "http://x:1"}})
+    monkeypatch.setattr(am.os, "killpg", lambda *a: pytest.fail("signalled the group"))
+    monkeypatch.setitem(__import__("sys").modules, "requests", types.SimpleNamespace(
+        post=lambda *a, **k: (_ for _ in ()).throw(OSError("down"))))
+    am.stop_service("m")
+    assert proc.signals == [am.signal.SIGTERM]
+    assert am._services == {}
+
+
+def test_stop_all_fits_inside_the_fronts_idle_stop_grace():
+    # the front waits 30 s after SIGTERM before SIGKILLing the engine's group
+    assert sum(am._STOP_ALL_WAITS) < 30
+
+
+def test_stop_all_stops_services_in_parallel(monkeypatch):
+    seen = []
+    monkeypatch.setattr(am, "_services", {"a": {}, "b": {}})
+    monkeypatch.setattr(am, "stop_service", lambda name, waits=None: seen.append((name, waits)))
+    am.stop_all()
+    assert sorted(seen) == [("a", am._STOP_ALL_WAITS), ("b", am._STOP_ALL_WAITS)]
+
+
+def test_engine_state_counts_the_music_services(monkeypatch):
+    """The front never idle-stops an engine whose `services` is above 0."""
+    import asyncio
+    import sys
+    from codai.api import app
+    monkeypatch.setitem(sys.modules, "codai.api.acemusic_worker",
+                        types.SimpleNamespace(_services={"a": 1}))
+    monkeypatch.setitem(sys.modules, "codai.api.acestep_worker",
+                        types.SimpleNamespace(_services={"b": 1, "c": 1}))
+    for name in ("codai.api.llamasrv_worker", "codai.api.vllm_worker",
+                 "codai.api.managed_engine_worker"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    assert asyncio.run(app.internal_engine_state())["services"] == 3
+
+
+def test_a_gone_service_fails_instead_of_restarting_behind_an_eviction(monkeypatch):
+    import requests
+
+    class Down(_FakeHttp):
+        def post(self, url, json=None, timeout=None):
+            raise requests.ConnectionError("refused")
+
+    h = _handle(monkeypatch, Down())
+    monkeypatch.setattr(am, "ensure_service",
+                        lambda *a, **k: pytest.fail("restarted the service"))
+    with pytest.raises(RuntimeError, match="not running"):
+        h.generate(prompt="x")
+
+
+def test_a_handle_knows_when_its_service_is_gone(monkeypatch):
+    h = _handle(monkeypatch, _FakeHttp())
+    h.url = "http://127.0.0.1:5555"
+    proc = _FakeProc()
+    monkeypatch.setattr(am, "_services", {h.model_name: {"proc": proc, "url": h.url}})
+    assert h.alive()
+    proc.returncode = 0
+    assert not h.alive()
+    monkeypatch.setattr(am, "_services", {})
+    assert not h.alive()
+    h.url = "http://tunnel:9000"                   # a remote service_url
+    assert h.alive()
+
+
+def test_a_warming_service_is_waited_for_not_killed(monkeypatch, started):
+    """Two first requests at once: the second must wait for the first's load."""
+    proc = _FakeProc()
+    am._services["m"] = {"proc": proc, "url": "http://127.0.0.1:7777",
+                         "tail": [], "launch": None, "port": 7777}
+    states = iter(["warming", "warming", "ready"])
+    monkeypatch.setattr(am, "_readiness", lambda url: next(states))
+    monkeypatch.setattr(am, "stop_service", lambda *a, **k: pytest.fail("killed it"))
+    assert am.ensure_service("m", {}) == "http://127.0.0.1:7777"
+    assert "cmd" not in started                    # nothing new spawned
+    assert proc.signals == []
+
+
+def test_a_port_lost_before_bind_is_retried_on_a_new_port(monkeypatch, started):
+    ports = iter([6001, 6002])
+    monkeypatch.setattr(am, "_free_port", lambda: next(ports))
+    started["procs"] = [
+        _FakeProc(returncode=1, lines=["Error: Address already in use (os error 98)"]),
+        _FakeProc(),
+    ]
+    monkeypatch.setattr(am, "_readiness",
+                        lambda url: "ready" if url.endswith(":6002") else None)
+    assert am.ensure_service("m", {}) == "http://127.0.0.1:6002"
+    assert [c[c.index("--port") + 1] for c in started["all"]] == ["6001", "6002"]
+
+
+def test_other_early_exits_are_not_retried(monkeypatch, started):
+    started["procs"] = [_FakeProc(returncode=1, lines=["error: models not found"])]
+    monkeypatch.setattr(am, "_readiness", lambda url: None)
+    with pytest.raises(RuntimeError, match="models not found"):
+        am.ensure_service("m", {})
+    assert len(started["all"]) == 1
+
+
+def test_a_failed_events_read_stops_the_song(monkeypatch):
+    http = _FakeHttp(pages=[_Resp(500, {"error": "engine exited"})])
+    with pytest.raises(RuntimeError, match=r"events failed \(500\): engine exited"):
+        _handle(monkeypatch, http).generate(prompt="x")
+    assert any(u.endswith(f"/api/sessions/{'a' * 32}/stop") for u, _ in http.posts)
+
+
+# ---- installs: lock, temp files, stamps ----------------------------------- #
+
+def test_the_install_lock_excludes_another_holder(tmp_path):
+    import threading
+    venv = tmp_path / "venv"
+    order = []
+    held = threading.Event()
+
+    def other():
+        with am.install_lock(venv):
+            order.append("other")
+
+    with am.install_lock(venv):
+        t = threading.Thread(target=other)
+        t.start()
+        t.join(timeout=0.5)
+        assert t.is_alive()             # blocked on our lock
+        order.append("first")
+    t.join(timeout=5)
+    assert order == ["first", "other"]
+    assert (tmp_path / ".venv.lock").exists()
+
+
+def test_a_binary_install_leaves_no_temp_file_behind(tmp_path):
+    import hashlib
+    data = _archive()
+    dest = tmp_path / "bin" / "acemusic"
+    am.install_binary(dest, url="u", sha256=hashlib.sha256(data).hexdigest(),
+                      fetch=lambda u, p: Path(p).write_bytes(data))
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["acemusic"]
+
+
+def _fake_installed_binary(venv, content=b"#!/bin/sh\n"):
+    path = venv / "bin" / "acemusic"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    path.chmod(0o755)
+    return path
+
+
+def test_the_binary_is_current_only_for_this_release_and_its_bytes(tmp_path):
+    venv = tmp_path / "v"
+    path = _fake_installed_binary(venv)
+    am.write_stamp(venv, binary_release=am.RELEASE, archive_sha256=am._BINARY_SHA256,
+                   binary_sha256=am.file_sha256(path))
+    assert am.binary_is_current(venv, path)
+    path.write_bytes(b"tampered")
+    assert not am.binary_is_current(venv, path)
+    am.write_stamp(venv, binary_release="v0.0.9", binary_sha256=am.file_sha256(path))
+    assert not am.binary_is_current(venv, path)
+
+
+def test_an_old_release_binary_is_reinstalled_and_stamped(monkeypatch, tmp_path):
+    venv = tmp_path / "v"
+    path = _fake_installed_binary(venv)
+    am.write_stamp(venv, binary_release="v0.1.0", archive_sha256="old",
+                   binary_sha256=am.file_sha256(path))
+    monkeypatch.delenv("CODERAI_ACEMUSIC_BIN", raising=False)
+    installed = []
+
+    def fake_install(dest):
+        installed.append(dest)
+        Path(dest).write_bytes(b"new program")
+        return dest
+
+    monkeypatch.setattr(am, "install_binary", fake_install)
+    assert am._ensure_binary(venv) == path
+    assert installed == [path]
+    stamp = am.read_stamp(venv)
+    assert stamp["binary_release"] == am.RELEASE
+    assert stamp["binary_sha256"] == am.file_sha256(path)
+    # and now it is current: no second install
+    am._ensure_binary(venv)
+    assert len(installed) == 1
+
+
+def test_a_venv_built_from_other_pins_is_reinstalled(monkeypatch, tmp_path):
+    venv = tmp_path / "v"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    am.write_stamp(venv, pins="digest-of-old-pins", release="v0.1.0")
+    monkeypatch.setattr(am, "resolve_venv_dir", lambda: venv)
+    monkeypatch.setattr(am, "_bootstrapped", True)     # even a warm process re-checks
+    monkeypatch.setattr(am, "_pip_ok", lambda py: True)  # old deps import fine
+    installs = []
+    monkeypatch.setattr(am, "_install", installs.append)
+    am._bootstrap_venv()
+    assert installs == [venv / "bin" / "python"]
+    assert am.read_stamp(venv)["pins"] == am.pins_digest()
+    am._bootstrap_venv()
+    assert len(installs) == 1
+
+
+def test_a_current_venv_is_left_alone(monkeypatch, tmp_path):
+    venv = tmp_path / "v"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    am.write_stamp(venv, pins=am.pins_digest())
+    monkeypatch.setattr(am, "resolve_venv_dir", lambda: venv)
+    monkeypatch.setattr(am, "_bootstrapped", False)
+    monkeypatch.setattr(am, "_pip_ok", lambda py: True)
+    monkeypatch.setattr(am, "_install", lambda py: pytest.fail("reinstalled"))
+    am._bootstrap_venv()
+
+
+def test_changing_the_pins_changes_the_digest(monkeypatch):
+    before = am.pins_digest()
+    monkeypatch.setattr(am, "_PINS", am._PINS + ("extra==1",))
+    assert am.pins_digest() != before
+
+
+# ---- admin load and VRAM bookkeeping -------------------------------------- #
+
+def test_admin_load_uses_the_routing_loader():
+    import inspect
+    from codai.admin import routes
+    src = inspect.getsource(routes)
+    block = src[src.index('elif model_type == "audio_gen":'):]
+    block = block[:block.index('elif model_type == "tts":')]
+    assert "_load_audio_gen_model" in block
+    assert "_load_audioldm" not in block and "_load_musicgen" not in block
+
+
+def test_the_ace_step_entry_is_routed_by_the_shared_loader(monkeypatch):
+    import sys
+    from codai.api import audio_gen
+    fake = types.SimpleNamespace(AceStep=lambda name, cfg: ("acestep", name))
+    monkeypatch.setitem(sys.modules, "codai.api.acestep_worker", fake)
+    monkeypatch.setattr(audio_gen, "_load_audioldm",
+                        lambda *a: pytest.fail("ACE-Step loaded as AudioLDM"))
+    assert audio_gen._load_audio_gen_model("ACE-Step/ACE-Step-v1-3.5B", {}) == (
+        "acestep", "ACE-Step/ACE-Step-v1-3.5B")
+
+
+def test_a_loaded_audio_model_has_its_vram_recorded(monkeypatch):
+    from codai.api import audio_gen
+    rec = []
+    mgr = types.SimpleNamespace(models={}, models_in_vram=set(), current_model_key=None,
+                                active_in_vram=None,
+                                record_vram_delta=lambda key, snap: rec.append((key, snap)))
+    monkeypatch.setattr(audio_gen, "multi_model_manager", mgr)
+    audio_gen._register_loaded("audio_gen:ACE-Music", "handle", 21.5)
+    assert mgr.models["audio_gen:ACE-Music"] == "handle"
+    assert "audio_gen:ACE-Music" in mgr.models_in_vram
+    assert rec == [("audio_gen:ACE-Music", 21.5)]

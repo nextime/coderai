@@ -695,7 +695,11 @@ async def internal_engine_state():
     try:
         import sys as _sys
         for _mn in ("codai.api.llamasrv_worker", "codai.api.vllm_worker",
-                    "codai.api.managed_engine_worker"):
+                    "codai.api.managed_engine_worker",
+                    # The music workers' services hold the models' VRAM in
+                    # a process of their own; counted so the engine that
+                    # owns one is never idle-stopped out from under it.
+                    "codai.api.acemusic_worker", "codai.api.acestep_worker"):
             _m = _sys.modules.get(_mn)
             if _m is not None:
                 services += len(getattr(_m, "_services", None) or {})

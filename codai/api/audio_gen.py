@@ -611,6 +611,50 @@ async def get_audio_progress(request_id: Optional[str] = None):
     }
 
 
+def _load_audio_gen_model(model_name: str, config: dict = None):
+    """Load any audio-gen model by family. Shared by the request path and the
+    admin "load" action, so both route an ACE-Step or ACE-Music entry to its
+    worker instead of trying it as an AudioLDM pipeline."""
+    config = config or {}
+    device = _derive_device()
+    model_type = _detect_audio_gen_type(model_name, config)
+    if model_type in ('musicgen', 'audiogen'):
+        return _load_musicgen(model_name, device, config)
+    elif model_type == 'stable_audio':
+        return _load_stable_audio(model_name, device, config)
+    elif model_type == 'ace_step':
+        # ACE-Step ships its own package pinning a stack this venv cannot
+        # hold, so it runs in an isolated venv behind a local HTTP service,
+        # like CrisperWhisper and Canary. The handle exposes cleanup(), so a
+        # model swap evicts it and frees its VRAM like any other model.
+        from codai.api.acestep_worker import AceStep
+        return AceStep(model_name, config)
+    elif model_type == 'ace_music':
+        # ACE-Music runs as upstream's own service (a native program plus a
+        # python 3.13 venv with vLLM), never in this venv; see
+        # codai/api/acemusic_worker.py.
+        from codai.api.acemusic_worker import AceMusic
+        return AceMusic(model_name, config)
+    else:
+        return _load_audioldm(model_name, device, config)
+
+
+def _register_loaded(model_key: str, pipe, vram_snapshot) -> None:
+    """Book a loaded audio-gen model like every other model: in the pool, in
+    VRAM, with its footprint measured across the load. For a worker (ACE-Step,
+    ACE-Music) the load returns only once the service is ready, so the
+    device-wide free-VRAM delta is the service's footprint, and eviction then
+    knows what freeing it is worth."""
+    multi_model_manager.models[model_key] = pipe
+    multi_model_manager.current_model_key = model_key
+    try:
+        multi_model_manager.active_in_vram = model_key
+        multi_model_manager.models_in_vram.add(model_key)
+        multi_model_manager.record_vram_delta(model_key, vram_snapshot)
+    except Exception as exc:
+        print(f"  [audio] could not record the VRAM of {model_key}: {exc}", flush=True)
+
+
 @router.post("/v1/audio/generate", response_model=AudioGenerationResponse, summary="Generate audio, music or SFX")
 async def audio_generate(request: AudioGenerationRequest, http_request: Request = None):
     """
@@ -634,42 +678,31 @@ async def audio_generate(request: AudioGenerationRequest, http_request: Request 
     model_key = model_info['model_key']
     pipe = model_info.get('model_object')
 
+    if pipe is not None and callable(getattr(pipe, 'alive', None)):
+        # A worker handle whose service died or was stopped elsewhere. It is
+        # loaded again here, through the same measured path as a first load,
+        # rather than restarted silently from inside the handle.
+        try:
+            _alive = pipe.alive()
+        except Exception:
+            _alive = False
+        if not _alive:
+            print(f"  [audio] {model_name}: its service is gone; loading it again",
+                  flush=True)
+            multi_model_manager.models.pop(model_key, None)
+            pipe = None
+
     if pipe is None:
-        device = _derive_device()
         _ag_cfg = model_info.get('config') or {}
-        model_type = _detect_audio_gen_type(model_name, _ag_cfg)
         from codai.tasks import loading_task
+        _snap = multi_model_manager.vram_before_load()
         try:
             with loading_task(model_name, model_type="audio"):
-                if model_type in ('musicgen', 'audiogen'):
-                    pipe = await asyncio.get_event_loop().run_in_executor(
-                        None, _load_musicgen, model_name, device, _ag_cfg)
-                elif model_type == 'stable_audio':
-                    pipe = await asyncio.get_event_loop().run_in_executor(
-                        None, _load_stable_audio, model_name, device, _ag_cfg)
-                elif model_type == 'ace_step':
-                    # ACE-Step ships its own package pinning a stack this venv
-                    # cannot hold, so it runs in an isolated venv behind a
-                    # local HTTP service, like CrisperWhisper and Canary. The
-                    # handle cached here exposes cleanup(), so a model swap
-                    # evicts it and frees its VRAM like any other model.
-                    from codai.api.acestep_worker import AceStep
-                    pipe = await asyncio.get_event_loop().run_in_executor(
-                        None, AceStep, model_name, _ag_cfg)
-                elif model_type == 'ace_music':
-                    # ACE-Music runs as upstream's own service (a native
-                    # program plus a python 3.13 venv with vLLM), never in
-                    # this venv; see codai/api/acemusic_worker.py.
-                    from codai.api.acemusic_worker import AceMusic
-                    pipe = await asyncio.get_event_loop().run_in_executor(
-                        None, AceMusic, model_name, _ag_cfg)
-                else:
-                    pipe = await asyncio.get_event_loop().run_in_executor(
-                        None, _load_audioldm, model_name, device, _ag_cfg)
+                pipe = await asyncio.get_event_loop().run_in_executor(
+                    None, _load_audio_gen_model, model_name, _ag_cfg)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to load audio gen model: {e}")
-        multi_model_manager.models[model_key] = pipe
-        multi_model_manager.current_model_key = model_key
+        _register_loaded(model_key, pipe, _snap)
 
     # Claims the caller's own id when they named one, so
     # /v1/audio/progress?request_id=... follows THIS request.

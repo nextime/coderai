@@ -41,6 +41,7 @@ manager evicts it.
 """
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -247,23 +248,115 @@ def _install(py: Path) -> None:
     subprocess.run(install_command(py, None), check=True, env=env)
 
 
+def pins_digest() -> str:
+    """Identifies what the venv was built from: a change of pins means rebuild."""
+    return hashlib.sha256("\n".join(_PINS).encode()).hexdigest()
+
+
+def _stamp_path(venv: Path) -> Path:
+    return Path(venv) / ".coderai-acemusic.json"
+
+
+def read_stamp(venv: Path) -> dict:
+    try:
+        return json.loads(_stamp_path(venv).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+
+
+def write_stamp(venv: Path, **fields) -> None:
+    """Merge ``fields`` into the stamp, atomically (a temp file, then rename)."""
+    data = read_stamp(venv)
+    data.update(fields)
+    path = _stamp_path(venv)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".stamp.", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@contextlib.contextmanager
+def install_lock(venv: Path):
+    """An exclusive file lock across PROCESSES for installing into ``venv``.
+
+    Several engines can reach a first ACE-Music request at once; without it
+    two pip runs share one site-packages and two downloads race to one
+    binary. Taken beside the venv (``.<name>.lock``) so it exists before the
+    venv does. Where that directory cannot be written (a baked, read-only
+    image) nothing is installed anyway, so the lock is skipped.
+    """
+    import fcntl
+    venv = Path(venv)
+    path = venv.parent / f".{venv.name}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+")
+    except OSError as exc:
+        _log(f"no install lock at {path} ({exc}); continuing without it")
+        yield
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def venv_is_current(venv: Path) -> bool:
+    """Was this venv built from today's pins?
+
+    A venv without a stamp predates stamping: stale when it can be rebuilt,
+    accepted as it is when it cannot (a baked, read-only image -- which should
+    bake the stamp with it).
+    """
+    stamp = read_stamp(venv)
+    if "pins" in stamp:
+        return stamp["pins"] == pins_digest()
+    return not os.access(str(venv), os.W_OK)
+
+
 def _bootstrap_venv() -> Path:
     global _bootstrapped
     venv = resolve_venv_dir()
     py = _venv_python(venv)
-    if _bootstrapped and py.exists():
+    if _bootstrapped and py.exists() and venv_is_current(venv):
         return py
-    if py.exists() and _pip_ok(py):
-        _bootstrapped = True
-        return py
-    if not py.exists():
-        _log(f"creating isolated python {_PY_VERSION} venv at {venv} ...")
-        _create_venv(venv)
-    if not _pip_ok(py):
+    with install_lock(venv):
+        # Re-checked under the lock: another process may have just built it.
+        current = py.exists() and venv_is_current(venv)
+        if current and _pip_ok(py):
+            _bootstrapped = True
+            return py
+        if not py.exists():
+            _log(f"creating isolated python {_PY_VERSION} venv at {venv} ...")
+            _create_venv(venv)
+        elif not current:
+            _log(f"venv at {venv} was built from other pins (release {RELEASE} "
+                 f"needs these); reinstalling")
         _install(py)
         if not _pip_ok(py):
             raise RuntimeError("ACE-Music venv install did not yield importable deps "
                                "(acemusic.engine, torch, vllm, soundfile)")
+        write_stamp(venv, pins=pins_digest(), release=RELEASE)
     _bootstrapped = True
     return py
 
@@ -283,7 +376,10 @@ def install_binary(dest: Path, url: str = _BINARY_URL,
 
     ``fetch(url, path)`` writes the archive to ``path`` (injectable for tests).
     Only the one regular file named ``acemusic`` is taken from the archive,
-    whatever else it holds and however its members are named.
+    whatever else it holds and however its members are named. The program is
+    written to a temp file of this process's own (mkstemp) beside ``dest``
+    and renamed over it, so a reader never sees half a binary; callers hold
+    :func:`install_lock` so two installers never interleave.
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +392,7 @@ def install_binary(dest: Path, url: str = _BINARY_URL,
         archive = Path(tmp) / "acemusic.tar.gz"
         _log(f"downloading the acemusic {RELEASE} program from {url}")
         fetch(url, str(archive))
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        digest = file_sha256(archive)
         if digest != sha256:
             raise RuntimeError(f"acemusic archive checksum mismatch: got {digest}, "
                                f"expected {sha256} ({url})")
@@ -306,21 +402,52 @@ def install_binary(dest: Path, url: str = _BINARY_URL,
             if member is None:
                 raise RuntimeError(f"no 'acemusic' program in {url}")
             src = tar.extractfile(member)
-            part = dest.with_name(dest.name + ".part")
-            with open(part, "wb") as out:
-                shutil.copyfileobj(src, out)
-        os.chmod(part, 0o755)
-        os.replace(part, dest)
+            fd, part = tempfile.mkstemp(dir=str(dest.parent),
+                                        prefix=f".{dest.name}.", suffix=".part")
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(part, 0o755)
+                os.replace(part, dest)
+            except BaseException:
+                try:
+                    os.unlink(part)
+                except OSError:
+                    pass
+                raise
     return dest
+
+
+def binary_is_current(venv: Path, path: Path) -> bool:
+    """The installed program is this RELEASE's, byte for byte as installed."""
+    if not (path.is_file() and os.access(path, os.X_OK)):
+        return False
+    stamp = read_stamp(venv)
+    if "binary_sha256" not in stamp:
+        # Predates stamping: reinstall when we can, accept when we cannot.
+        return not os.access(str(path.parent), os.W_OK)
+    return (stamp.get("binary_release") == RELEASE
+            and stamp.get("archive_sha256") == _BINARY_SHA256
+            and stamp["binary_sha256"] == file_sha256(path))
 
 
 def _ensure_binary(venv: Path) -> Path:
     path = binary_path(venv)
-    if path.is_file() and os.access(path, os.X_OK):
-        return path
     if os.environ.get("CODERAI_ACEMUSIC_BIN"):
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
         raise RuntimeError(f"CODERAI_ACEMUSIC_BIN={path} is not an executable file")
-    return install_binary(path)
+    if binary_is_current(venv, path):
+        return path
+    with install_lock(venv):
+        if binary_is_current(venv, path):
+            return path
+        if path.exists():
+            _log(f"{path} is not the {RELEASE} program; reinstalling")
+        install_binary(path)
+        write_stamp(venv, binary_release=RELEASE, archive_sha256=_BINARY_SHA256,
+                    binary_sha256=file_sha256(path))
+    return path
 
 
 # --------------------------------------------------------------------------- #
@@ -500,69 +627,135 @@ def ensure_service(model_name: str, config: dict = None,
 
     with _lock:
         svc = _services.get(model_name)
-        if svc and svc["proc"].poll() is None and _readiness(svc["url"]) == "ready":
-            return svc["url"]
-        if svc:
-            stop_service(model_name)
+        if svc and svc["proc"].poll() is None:
+            if _readiness(svc["url"]) == "ready":
+                return svc["url"]
+            # Alive but not ready: another caller's first load, still warming.
+            # Wait for it -- killing it would throw away its load and start a
+            # second one that then races the first for the same VRAM.
+        else:
+            if svc:
+                _services.pop(model_name, None)
+            py = _bootstrap_venv()
+            binary = _ensure_binary(resolve_venv_dir())
+            state = state_dir()
+            write_settings(state)
+            env = service_env(py, state, config)
+            precision = lm_precision(config) or recommended_precision(binary, env)
+            models = models_dir(model_name, config, precision)
+            out = state / "songs"
+            out.mkdir(parents=True, exist_ok=True)
+            staged = str(_cfg(config, "offload_strategy") or "") in (
+                "cpu", "sequential", "model", "disk")
+            launch = {"binary": binary, "models": models, "out": out,
+                      "precision": precision, "staged": staged,
+                      "extra": _cfg(config, "args"), "env": env, "cwd": str(state)}
+            svc = _spawn(model_name, launch)
+    return _wait_ready(model_name, svc, ready_timeout)
 
-        py = _bootstrap_venv()
-        binary = _ensure_binary(resolve_venv_dir())
-        state = state_dir()
-        write_settings(state)
-        env = service_env(py, state, config)
-        precision = lm_precision(config) or recommended_precision(binary, env)
-        models = models_dir(model_name, config, precision)
-        out = state / "songs"
-        out.mkdir(parents=True, exist_ok=True)
-        port = _free_port()
-        url = f"http://127.0.0.1:{port}"
-        staged = str(_cfg(config, "offload_strategy") or "") in (
-            "cpu", "sequential", "model", "disk")
-        cmd = serve_command(binary, models, out, port, precision, staged,
-                            _cfg(config, "args"))
-        _log(f"starting {ATTRIBUTION}: {' '.join(cmd)}")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1, env=env, cwd=str(state),
-                                start_new_session=True)
-        tail = collections.deque(maxlen=15)
-        threading.Thread(target=_pump_logs, args=(proc, tail), daemon=True).start()
-        _services[model_name] = {"proc": proc, "port": port, "url": url}
 
-    def _tail_msg():
-        joined = " | ".join(l.strip()[:300] for l in list(tail) if l.strip())
+#: How many times a service that lost its port to another program (between
+#: _free_port() closing the probe socket and the service binding) is started
+#: again on a fresh port before the failure is reported.
+_PORT_ATTEMPTS = 3
+_PORT_IN_USE = ("address already in use", "addrinuse", "port in use",
+                "is in use", "os error 98")
+
+
+def _lost_port(tail) -> bool:
+    text = " ".join(tail).lower()
+    return any(k in text for k in _PORT_IN_USE)
+
+
+def _spawn(model_name: str, launch: dict, attempt: int = 1) -> dict:
+    """Start ``acemusic serve`` on a fresh port and register it. Call under _lock.
+
+    The service stays in THIS process's process group (no new session), as
+    the other isolated workers do: when the front stops an idle engine it
+    signals the engine's whole group, and that reaches the service too. The
+    service's own model executor sits in a group of its own and watches its
+    parent, so it follows the service down even when the service is killed.
+    """
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    cmd = serve_command(launch["binary"], launch["models"], launch["out"], port,
+                        launch["precision"], launch["staged"], launch["extra"])
+    _log(f"starting {ATTRIBUTION}: {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1, env=launch["env"],
+                            cwd=launch["cwd"])
+    tail = collections.deque(maxlen=15)
+    threading.Thread(target=_pump_logs, args=(proc, tail), daemon=True).start()
+    svc = {"proc": proc, "port": port, "url": url, "tail": tail,
+           "launch": launch, "attempt": attempt}
+    _services[model_name] = svc
+    return svc
+
+
+def _wait_ready(model_name: str, svc: dict, ready_timeout: float) -> str:
+    """Return once the service reports ``ready``: models loaded and warmed.
+
+    coderai measures a model's VRAM across the load, and that window closes
+    here. Several callers may wait on one service; each follows the entry in
+    _services, so a respawn on a new port is picked up by all of them.
+    """
+    def _tail_msg(s):
+        joined = " | ".join(l.strip()[:300] for l in list(s.get("tail") or ()) if l.strip())
         return f". Last output: {joined}" if joined else ""
 
-    # Return only once the models are loaded and warmed: coderai measures a
-    # model's VRAM across the load, and that window closes here.
     deadline = time.time() + ready_timeout
     while time.time() < deadline:
-        if proc.poll() is not None:
-            _services.pop(model_name, None)
-            raise RuntimeError(f"ACE-Music service exited (code {proc.returncode}) "
-                               f"before ready" + _tail_msg())
-        state_now = _readiness(url)
+        with _lock:
+            cur = _services.get(model_name)
+            if cur is not None and cur is not svc:
+                svc = cur                 # replaced (respawned) by another waiter
+            proc = svc["proc"]
+            if proc.poll() is not None:
+                time.sleep(0.2)           # let the log pump catch the last lines
+                if (svc.get("launch") and svc.get("attempt", 1) < _PORT_ATTEMPTS
+                        and _lost_port(svc.get("tail") or ())):
+                    _log(f"port {svc['port']} was taken before the service bound "
+                         f"it; starting again on another")
+                    svc = _spawn(model_name, svc["launch"], svc.get("attempt", 1) + 1)
+                    continue
+                if _services.get(model_name) is svc:
+                    _services.pop(model_name, None)
+                raise RuntimeError(f"ACE-Music service exited (code {proc.returncode}) "
+                                   f"before ready" + _tail_msg(svc))
+        state_now = _readiness(svc["url"])
         if state_now == "ready":
-            _log(f"service ready for {model_name} at {url}")
-            return url
+            _log(f"service ready for {model_name} at {svc['url']}")
+            return svc["url"]
         if state_now == "failed":
-            msg = _tail_msg()
+            msg = _tail_msg(svc)
             stop_service(model_name)
+            out = (svc.get("launch") or {}).get("out", "the songs folder")
             raise RuntimeError("ACE-Music service failed to load its models "
                                "(its output is in this log, prefixed [acemusic]; "
                                f"model-process logs under {out})" + msg)
         time.sleep(2)
+    msg = _tail_msg(svc)
     stop_service(model_name)
-    raise RuntimeError(f"ACE-Music service for {model_name} did not become ready"
-                       + _tail_msg())
+    raise RuntimeError(f"ACE-Music service for {model_name} did not become ready" + msg)
 
 
-def stop_service(model_name: str) -> None:
+#: Waits for a stop: (after /api/shutdown, after SIGTERM, after SIGKILL).
+#: Eviction can afford upstream's own 30 s save-and-exit; an engine that is
+#: itself being stopped has 30 s in all before the front SIGKILLs its group,
+#: so stop_all() fits inside that.
+_STOP_WAITS = (35.0, 15.0, 5.0)
+_STOP_ALL_WAITS = (12.0, 8.0, 2.0)
+
+
+def stop_service(model_name: str, waits=None) -> None:
     """Shut the service down and free its VRAM.
 
     POST /api/shutdown first: the service then saves, ends its model processes
-    and exits. SIGTERM is its other graceful path; SIGKILL to the whole process
-    group is the last resort.
+    and exits. SIGTERM is its other graceful path; SIGKILL the last resort.
+    Signals go to the service process only: it shares the ENGINE's process
+    group, so a group signal here would hit the engine itself.
     """
+    waits = waits or _STOP_WAITS
     with _lock:
         svc = _services.pop(model_name, None)
     if not svc:
@@ -571,20 +764,21 @@ def stop_service(model_name: str) -> None:
     if proc.poll() is None:
         try:
             import requests
-            requests.post(svc["url"] + "/api/shutdown", json={}, timeout=5)
-            proc.wait(timeout=60)
+            requests.post(svc["url"] + "/api/shutdown", json={},
+                          timeout=min(5.0, waits[0]))
         except Exception:
             pass
-    for sig, wait in ((signal.SIGTERM, 45), (signal.SIGKILL, 10)):
+        try:
+            proc.wait(timeout=waits[0])
+        except Exception:
+            pass
+    for sig, wait in ((signal.SIGTERM, waits[1]), (signal.SIGKILL, waits[2])):
         if proc.poll() is not None:
             break
         try:
-            os.killpg(proc.pid, sig)
+            proc.send_signal(sig)
         except Exception:
-            try:
-                proc.send_signal(sig)
-            except Exception:
-                pass
+            pass
         try:
             proc.wait(timeout=wait)
         except Exception:
@@ -593,8 +787,14 @@ def stop_service(model_name: str) -> None:
 
 
 def stop_all() -> None:
-    for name in list(_services.keys()):
-        stop_service(name)
+    """Stop every service at once, so the total stays within one service's waits."""
+    threads = [threading.Thread(target=stop_service, args=(name, _STOP_ALL_WAITS),
+                                daemon=True)
+               for name in list(_services.keys())]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=sum(_STOP_ALL_WAITS) + 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -668,10 +868,13 @@ class AceMusic:
         except Exception as exc:
             if not _is_connection_error(exc):
                 raise
-            # Stopped by an eviction between requests: one restart is cheaper
-            # than failing the song.
-            self.url = ensure_service(self.model_name, self.config)
-            return self.http.post(self.url + "/api/sessions", json=body, timeout=60)
+            # The service is gone -- evicted, or crashed. It is NOT started
+            # again from here: that would load the models behind the manager's
+            # back, after it freed their VRAM for something else. The handle
+            # is stale; the manager loads a fresh one on the next request.
+            raise RuntimeError(
+                f"the ACE-Music service at {self.url} is not running (it was "
+                f"stopped or evicted); load the model again") from exc
 
     def generate(self, *, prompt: str, lyrics: str = "", duration=None, seed=None,
                  steps=None, cfg_scale=None, abc=None, score=None, bpm=None,
@@ -716,6 +919,9 @@ class AceMusic:
                 raise RuntimeError(f"ACE-Music song did not finish in {timeout:.0f} s")
             r = self.http.get(f"{base}/events?since={seen}", timeout=30)
             if r.status_code != 200:
+                # Stop the song first: left running it would go on holding
+                # the service's queue and GPU for a result nobody collects.
+                self._stop(base)
                 raise RuntimeError(f"ACE-Music events failed ({r.status_code}): "
                                    f"{_error_text(r)}")
             page = r.json()
@@ -756,6 +962,20 @@ class AceMusic:
                            json={"action": "delete_song", "id": sid}, timeout=10)
         except Exception:
             pass
+
+    def alive(self) -> bool:
+        """Is the service this handle talks to still there?
+
+        A handle outlives its service when the service crashes or is stopped
+        from elsewhere; the audio-gen path then loads a new one through its
+        normal, VRAM-measured route instead of using this one.
+        """
+        with _lock:
+            svc = _services.get(self.model_name)
+        if svc is None:
+            # A remote service_url has no local entry.
+            return not self.url.startswith("http://127.0.0.1:")
+        return svc["proc"].poll() is None and svc["url"] == self.url
 
     def cleanup(self):
         try:
