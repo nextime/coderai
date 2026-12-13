@@ -120,9 +120,15 @@ RUN set -eux; \
 # fix it: the path has to be searched AND the library named, hence `-lcuda`.
 # Measured here twice -- and with a non-fatal build both attempts read as "the
 # image built fine" while the engine quietly had no binary.
+# coderai's carried llamAmpere patches (the MoE RAM tier and the quantizer workers,
+# also sent upstream), applied to the clone before it is built -- the same series
+# the pod image and the local engine use (packaging/runpod/llamampere-patches).
+COPY packaging/runpod/apply_llamampere_patches.sh /tmp/llamampere-patching/
+COPY packaging/runpod/llamampere-patches /tmp/llamampere-patching/llamampere-patches
 RUN set -eux; \
     if [ "${BUILD_LLAMAMPERE}" = "1" ]; then \
       ( git clone --depth 1 --branch "${LLAMAMPERE_REF}" "${LLAMAMPERE_REPO}" /tmp/llamasrv-src \
+        && bash /tmp/llamampere-patching/apply_llamampere_patches.sh /tmp/llamasrv-src \
         && cmake -S /tmp/llamasrv-src -B /tmp/llamasrv-build \
              -DCMAKE_BUILD_TYPE=Release \
              -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -134,7 +140,7 @@ RUN set -eux; \
         && cmake --build /tmp/llamasrv-build -j "$(nproc)" --target llama-server \
         && mkdir -p /opt/coderai/llamampere/bin \
         && cp /tmp/llamasrv-build/bin/llama-server /opt/coderai/llamampere/bin/llama-server \
-        && printf 'repo=%s\nref=%s\ncuda_architectures=%s\n' \
+        && printf 'repo=%s\nref=%s\ncuda_architectures=%s\npatches=coderai llamampere-patches\n' \
              "${LLAMAMPERE_REPO}" "${LLAMAMPERE_REF}" "${LLAMAMPERE_ARCHS}" \
              > /opt/coderai/llamampere/BUILD_INFO \
         && mkdir -p /opt/coderai/llamampere/convert \

@@ -39,6 +39,9 @@ ARG CUDA_ARCHS=80;86;89;90;120
 # ---------------------------------------------------------------- build stage
 FROM ${CUDA_DEVEL} AS server
 ARG CUDA_ARCHS
+# Parallel compile jobs; blank = every core. A host that is busy with other work sets
+# fewer (BUILD_JOBS=4), since each nvcc job for five architectures takes GBs of RAM.
+ARG BUILD_JOBS=
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake git python3 python3-pip python3-venv \
         ca-certificates libcurl4-openssl-dev \
@@ -68,7 +71,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache set -eux; \
         -DLLAMA_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_UI=OFF \
         -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DBUILD_SHARED_LIBS=OFF; \
-    cmake --build /build -j"$(nproc)" --target llama-server; \
+    cmake --build /build -j"${BUILD_JOBS:-$(nproc)}" --target llama-server; \
     find /build -name llama-server -type f -exec cp {} /llama-server \; ; \
     test -x /llama-server; \
     /llama-server --version 2>&1 | head -5 || true
@@ -104,6 +107,10 @@ COPY --from=server /src/data /opt/coderai/llamampere/data
 # Their Python deps (numpy, safetensors) are in profiles/llamampere.txt.
 COPY --from=server /src/convert_loop_adapter.py /src/convert_loop_adapter_qwen4exp.py /opt/coderai/llamampere/convert/
 COPY --from=server /src/gguf-py /opt/coderai/llamampere/convert/gguf-py
+# The fork's runtime data: MoE expert profiles (--moe-profile) and the env files
+# its launchers source. A model entry names them by this path; a tree without a
+# data/ directory ships an empty one (see the build stage).
+COPY --from=server /src/data /opt/coderai/llamampere/data
 RUN chmod 755 /opt/coderai/llamampere/bin/llama-server
 
 # The worker reads this instead of deriving a path from the configured tree: the
