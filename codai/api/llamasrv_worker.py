@@ -705,7 +705,7 @@ def ensure_service(cfg, model_file: Optional[str] = None,
         # The working directory must EXIST. `_install_dir` is the source/build
         # tree, which is absent in a capability image: the binary was compiled in
         # at build time and no tree was ever cloned, so cwd'ing there is a fatal
-        # FileNotFoundError ("No such file or directory: .../llamAmpere-v0.6.4").
+        # FileNotFoundError ("No such file or directory: .../llamAmpere-v0.8.2.3").
         # When the binary came from the env (baked), run from its own directory,
         # which always exists; fall back to the tree only when it is really there.
         _tree_dir = _install_dir(cfg)

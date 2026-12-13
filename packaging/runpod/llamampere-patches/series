@@ -1,0 +1,2 @@
+# coderai carried patches for llamAmpere v0.8.2.3, applied in order by ../apply_llamampere_patches.sh
+0001-moe-hot-expert-RAM-tier-moe-ram-mib-page-lock-ranked.patch

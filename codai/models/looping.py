@@ -656,8 +656,10 @@ def adapter_max_passes(adapter_file: str, sidecar: Optional[str]) -> int:
 def find_converter(script: str, engine_cfg=None) -> Path:
     """The engine's converter script, from the engine's own source tree.
 
-    Looked for in ``CODERAI_LLAMAMPERE_SRC``, then the engine's build tree
-    (``<install>/src``), then beside a prebuilt binary. When none has it and
+    Looked for in ``CODERAI_LLAMAMPERE_SRC``, then where an image bakes them
+    (``convert/`` under ``CODERAI_LLAMAMPERE_DIR``, or two levels above a
+    prebuilt binary: ``/opt/coderai/llamampere/{bin/llama-server,convert/}``),
+    then the engine's build tree (``<install>/src``). When none has it and
     the engine is built from a repo with auto_build on, the pinned tree is
     fetched (as a build would). The script must come from the SAME tree the
     server was built from: it encodes the tensor layout that server reads.
@@ -667,12 +669,16 @@ def find_converter(script: str, engine_cfg=None) -> Path:
     env_src = os.environ.get("CODERAI_LLAMAMPERE_SRC", "").strip()
     if env_src:
         roots.append(Path(env_src).expanduser())
+    eng_dir = os.environ.get("CODERAI_LLAMAMPERE_DIR", "").strip()
+    if eng_dir:
+        roots.append(Path(eng_dir).expanduser() / "convert")
     if engine_cfg is not None:
-        roots.append(w._install_dir(engine_cfg) / "src")
         b = w._env_bin_for(engine_cfg)
         if b:
             bp = Path(b).expanduser().resolve()
-            roots += [bp.parent, bp.parent.parent, bp.parent.parent / "src"]
+            roots += [bp.parent.parent / "convert", bp.parent, bp.parent.parent,
+                      bp.parent.parent / "src"]
+        roots.append(w._install_dir(engine_cfg) / "src")
     for r in roots:
         if (r / script).is_file():
             return r / script

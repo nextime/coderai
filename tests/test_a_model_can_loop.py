@@ -621,3 +621,70 @@ def test_the_feature_is_documented():
                 "LLAMA_LOOP_CD_OMEGA", "LLAMA_LOOP_SPLIT_PHYS",
                 "LLAMA_LOOP_ANCHOR_LAYER"):
         assert var in doc, var
+
+
+# ------------------------------------------------- the converters in images --
+
+def test_baked_converters_are_found_beside_the_binary(monkeypatch, tmp_path):
+    """An image has no source tree: the converters are baked at
+    <engine>/convert next to <engine>/bin/llama-server, and found from the
+    binary's variable alone."""
+    from codai.config import LlamAmpereConfig
+    eng = tmp_path / "llamampere"
+    (eng / "bin").mkdir(parents=True)
+    (eng / "convert" / "gguf-py").mkdir(parents=True)
+    (eng / "bin" / "llama-server").write_text("")
+    for s in looping.CONVERTERS.values():
+        (eng / "convert" / s[0]).write_text("")
+    monkeypatch.delenv("CODERAI_LLAMAMPERE_SRC", raising=False)
+    monkeypatch.delenv("CODERAI_LLAMAMPERE_DIR", raising=False)
+    monkeypatch.setenv("CODERAI_LLAMAMPERE_BIN", str(eng / "bin" / "llama-server"))
+    cfg = LlamAmpereConfig(install_dir=str(tmp_path / "none"), auto_build=False)
+    for script, _kind in looping.CONVERTERS.values():
+        assert looping.find_converter(script, cfg) == (eng / "convert" / script).resolve()
+
+
+@pytest.mark.parametrize("dockerfile", [
+    "packaging/runpod/Dockerfile.capability-llamampere",
+    "packaging/linux/Dockerfile.oci",
+    "packaging/linux/Dockerfile.update-llama",
+])
+def test_every_image_bakes_the_converters_and_gguf_py(dockerfile):
+    text = (ROOT / dockerfile).read_text()
+    assert "convert_loop_adapter" in text and "gguf-py" in text
+    assert "/opt/coderai/llamampere/convert" in text or "/llamampere/convert" in text
+
+
+def test_the_converters_python_deps_are_declared():
+    prof = (ROOT / "packaging" / "runpod" / "profiles" / "llamampere.txt").read_text()
+    req = (ROOT / "requirements.txt").read_text()
+    for dep in ("numpy", "safetensors", "pyyaml"):
+        assert dep in prof, f"{dep} missing from the llamampere pod profile"
+        assert dep in req, f"{dep} missing from requirements.txt"
+
+
+def test_the_pod_image_applies_the_carried_patches():
+    sh = (ROOT / "packaging" / "runpod" / "build_capability_image.sh").read_text()
+    block = sh[sh.index('if [[ "$PROFILE" == "llamampere" ]]'):]
+    assert block.index('"$SRC_ROOT/" "$DST/"') < block.index('apply_llamampere_patches.sh "$DST"') \
+        < block.index("SOURCE_STAMP"), "patch after staging, before the stamp"
+    series = ROOT / "packaging" / "runpod" / "llamampere-patches" / "series"
+    names = [l.strip() for l in series.read_text().splitlines()
+             if l.strip() and not l.lstrip().startswith("#")]
+    assert names and all((series.parent / n).is_file() for n in names)
+
+
+def test_one_llamampere_release_everywhere():
+    """The config, every image build arg and the docs name the same release,
+    and the retired one is gone."""
+    import subprocess
+    from codai.config import LlamAmpereConfig
+    ref = LlamAmpereConfig().git_ref
+    assert ref == "v0.8.2.3"
+    hits = subprocess.run(["git", "grep", "-n", "0\\.6\\.4", "--", ".", ":!third_party"],
+                          cwd=ROOT, capture_output=True, text=True).stdout
+    assert not hits.strip(), hits
+    for f in ("packaging/linux/Dockerfile.oci", "packaging/linux/Dockerfile.update-llama"):
+        assert f"ARG LLAMAMPERE_REF={ref}" in (ROOT / f).read_text(), f
+    assert f'LLAMAMPERE_REF:-{ref}' in (ROOT / "packaging/linux/build_oci_image.sh").read_text()
+    assert f"llamAmpere-{ref}" in (ROOT / "packaging/runpod/build_capability_image.sh").read_text()

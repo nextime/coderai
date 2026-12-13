@@ -87,7 +87,7 @@ def test_a_config_written_under_the_old_key_still_configures_the_engine():
     """THE SILENT ONE. Defaults load, the engine reports itself disabled, and
     every model pinned to it stops being served with no error anywhere."""
     from codai.config import _engine_block, LlamAmpereConfig
-    old = {"llamasrv_fork": {"enabled": True, "git_ref": "v0.6.4",
+    old = {"llamasrv_fork": {"enabled": True, "git_ref": "v0.8.2.3",
                              "cache_type_k": "sjkvarn4"}}
     blk = _engine_block(old, LlamAmpereConfig)
     assert blk.get("enabled") is True

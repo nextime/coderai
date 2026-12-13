@@ -101,7 +101,9 @@ fi
 # builds the SAME code rather than cloning. Stage the fork's `src/` (the CMake
 # root), without build/, git history or any weights.
 if [[ "$PROFILE" == "llamampere" ]]; then
-    FORK_DIR="${CODERAI_LLAMAMPERE_DIR:-/storage/dot_coderai/llamasrv/llamAmpere-v0.6.4}"
+    # Default: where the local `llamampere` engine builds the pinned release
+    # (codai/api/llamasrv_worker.default_install_dir()/<repo>-<git_ref>).
+    FORK_DIR="${CODERAI_LLAMAMPERE_DIR:-${CODERAI_LLAMASRV_DIR:-$HOME/.coderai/llamasrv}/llamAmpere-v0.8.2.3}"
     SRC_ROOT="$FORK_DIR/src"
     DST=packaging/runpod/llamampere-src
     if [[ ! -f "$SRC_ROOT/CMakeLists.txt" ]]; then
@@ -114,6 +116,10 @@ if [[ "$PROFILE" == "llamampere" ]]; then
           --exclude '*.gguf' --exclude '*.gguf.*' --exclude '*.safetensors' \
           --exclude '*.bin' --exclude '__pycache__/' \
           "$SRC_ROOT/" "$DST/"
+    # coderai's carried patches (llamampere-patches/series), onto the STAGED copy
+    # only -- the local tree is never modified. Fails the build if any patch does
+    # not apply, rather than baking an unpatched engine.
+    bash packaging/runpod/apply_llamampere_patches.sh "$DST"
     # The fork's web-UI build fetches a prebuilt bundle from HF and fatally
     # fails validation when the "latest" bundle drops a file it expects. The
     # local engine built past that because it had already fetched a GOOD bundle

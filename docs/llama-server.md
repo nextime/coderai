@@ -271,7 +271,7 @@ question nobody has.
   "llamasrv":      { "enabled": true, "tree": "bindings" },
   "llamampere": { "enabled": true, "tree": "repo",
                      "repo_url": "https://github.com/JakeATX/llamAmpere",
-                     "git_ref": "v0.6.4", "cuda_architectures": "86" }
+                     "git_ref": "v0.8.2.3", "cuda_architectures": "86" }
 }
 ```
 ```json
@@ -302,8 +302,8 @@ model, exactly** — the engine builds the unlooped graph and loads none of the 
 Only llamAmpere implements it, so it is engine-gated: a model with looping enabled on any
 other engine (stock `llamasrv`, the in-process path, vLLM, a managed MoE engine, a remote
 `service_url`) is **refused** — at save with a 400 the models page shows, and at load —
-rather than served unlooped. It needs a llamAmpere release with loop support (the loop
-converters below ship in its tree); the default `git_ref` may predate it.
+rather than served unlooped. The pinned release (`v0.8.2.3`) has loop support and ships
+the loop converters used below.
 
 ```json
 // models.json
@@ -343,8 +343,12 @@ architecture at all (one that is not is refused, not ignored).
 
 **Adapter acquisition.** A Hugging Face checkpoint is downloaded through the shared hub
 cache together with its `.json` sidecar (`loop_config`), then converted **once** with the
-converter from the engine's own source tree (`CODERAI_LLAMAMPERE_SRC`, else
-`<install_dir>/<tree>/src`, else fetched like a build). The conversion shows on the Tasks
+converter from the engine's own tree: `CODERAI_LLAMAMPERE_SRC` if set, else the copy the
+images bake next to the binary (`/opt/coderai/llamampere/convert/`: both
+`convert_loop_adapter*.py` and the fork's `gguf-py`; found via `CODERAI_LLAMAMPERE_DIR` or the
+binary's path), else `<install_dir>/<repo>-<ref>/src`, else the pinned tree is fetched like a
+build. The converters run with coderai's own python and need `numpy`, `safetensors` and
+`pyyaml` (in `requirements.txt` and the llamampere pod profile). The conversion shows on the Tasks
 page ("Conversion") and lands in a `loop-adapters/` folder **next to the model** (under the
 GGUF model directory when the model lives in the Hugging Face cache); never in the config
 directory. Its name carries a key over the base file (path, size, mtime), the checkpoint and
@@ -358,7 +362,10 @@ saved, and in every engine when the front pushes the models.json reload to it (d
 once that engine is idle) — so the next request launches it with the new setting. A server
 is also never reused across different loop settings: `ensure_service` compares the launch
 environment and relaunches. If a model stays loaded anyway (an engine that missed the push),
-unload it from the models page. The engine's own `extra_env` still applies; a `LLAMA_LOOP_*`
+unload it from the models page. Two model entries on the **same GGUF** with different loop
+settings share one server (it is keyed by engine and file): loading one after the other
+restarts that server with the other's settings, so they swap rather than run side by side.
+The engine's own `extra_env` still applies; a `LLAMA_LOOP_*`
 from the model's `loop` block wins over the same name there.
 
 **API.** `GET /admin/api/models/loop?model=<id>` (setting, whether the engine can loop and
@@ -394,7 +401,7 @@ the app overlay cannot refresh.
 |---|---|---|
 | `BUILD_LLAMAMPERE` | `1` | compile the fork at all |
 | `LLAMAMPERE_REPO` | `https://github.com/JakeATX/llamAmpere` | which fork |
-| `LLAMAMPERE_REF` | `v0.6.4` | the pinned tag — never a branch |
+| `LLAMAMPERE_REF` | `v0.8.2.3` | the pinned tag — never a branch |
 | `LLAMAMPERE_ARCHS` | `86` | baked SASS targets |
 
 Two things about a baked binary are worth being blunt about.
@@ -419,7 +426,7 @@ matches the image (same Ubuntu, glibc and CUDA) and drop it at the path the work
 from the config, `~/.coderai/llamasrv/<repo>-<ref>/build/bin/llama-server`:
 
 ```bash
-REF=v0.6.4
+REF=v0.8.2.3
 DIR=~/.coderai/llamasrv/llamAmpere-$REF
 git clone --depth 1 --branch $REF https://github.com/JakeATX/llamAmpere $DIR/src
 docker run --rm -v $DIR:/work nvidia/cuda:12.6.3-devel-ubuntu24.04 bash -c '

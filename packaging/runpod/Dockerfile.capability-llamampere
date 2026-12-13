@@ -25,10 +25,11 @@
 #                built for one architecture must not be rented onto another card.
 #
 # Build (the script stages the fork tree first):
-#   CODERAI_LLAMAMPERE_DIR=/storage/dot_coderai/llamasrv/llamAmpere-v0.6.4 \
+#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.8.2.3 \
 #     CUDA_ARCHS=86 packaging/runpod/build_capability_image.sh llamampere
 # The staged tree lands at packaging/runpod/llamampere-src (the fork's `src/`,
-# which holds CMakeLists.txt); this Dockerfile COPYs it as /src.
+# which holds CMakeLists.txt), with coderai's carried patches applied
+# (apply_llamampere_patches.sh); this Dockerfile COPYs it as /src.
 # ---------------------------------------------------------------------------
 
 ARG CORE_BASE=coderai-capability-base-light:latest
@@ -92,6 +93,12 @@ RUN --mount=type=cache,target=/root/.cache/pip set -eux; \
 
 COPY --from=server /llama-server /opt/coderai/llamampere/bin/llama-server
 COPY --from=server /src-commit /opt/coderai/llamampere/SOURCE_COMMIT
+# The loop-adapter converters and the fork's own gguf-py they import, from the
+# SAME tree the server was built from (they encode the tensor layout it reads).
+# codai/models/looping.find_converter looks for them in <binary>/../../convert.
+# Their Python deps (numpy, safetensors) are in profiles/llamampere.txt.
+COPY --from=server /src/convert_loop_adapter.py /src/convert_loop_adapter_qwen4exp.py /opt/coderai/llamampere/convert/
+COPY --from=server /src/gguf-py /opt/coderai/llamampere/convert/gguf-py
 RUN chmod 755 /opt/coderai/llamampere/bin/llama-server
 
 # The worker reads this instead of deriving a path from the configured tree: the
@@ -147,6 +154,12 @@ b = w._env_bin_for(LlamAmpereConfig());\
 assert b == os.environ['CODERAI_LLAMAMPERE_BIN'], b;\
 assert os.path.isfile(b), b;\
 print('llamampere worker resolves the compiled-in fork binary:', b)"
+RUN python -c "\
+from codai.config import LlamAmpereConfig;\
+from codai.models.looping import find_converter;\
+[print('loop converter:', find_converter(s, LlamAmpereConfig())) for s in \
+ ('convert_loop_adapter.py', 'convert_loop_adapter_qwen4exp.py')];\
+import numpy, safetensors.numpy"
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s \
