@@ -2938,6 +2938,19 @@ def _cluster_node_named(name: str):
     return None
 
 
+#: Blocks of a models.json entry that the models page does not edit, kept
+#: across a save that does not send them. The per-model engine overrides are
+#: written by hand or through the API; ``loop`` is edited on the page, and kept
+#: when a scripted caller leaves it out.
+def _carried_over_blocks() -> tuple:
+    from codai.config import LlamAmpereConfig
+    return (("llamasrv", "llamampere") + tuple(LlamAmpereConfig.LEGACY_ENGINE_KEYS)
+            + ("strata", "qwenflash", "magnitude", "maya", "glmflashlite", "loop"))
+
+
+_CARRIED_OVER_BLOCKS = _carried_over_blocks()
+
+
 @router.post("/admin/api/model-configure", summary="Update a model's configuration")
 async def api_model_configure(request: Request, username: str = Depends(require_admin)):
     """Save per-model configuration and register/update in models.json."""
@@ -3056,8 +3069,17 @@ async def api_model_configure(request: Request, username: str = Depends(require_
         key = m_entry.get("path", m_entry.get("id", ""))
         return key in paths_to_remove or (fnames_to_remove and _os.path.basename(key) in fnames_to_remove)
 
+    # The entry is rebuilt below from what the form sends. What the form does
+    # NOT edit -- per-model engine blocks written by hand or through the API,
+    # and the loop block when a caller omits it -- is carried over from the
+    # entry being replaced; otherwise saving any field from the models page
+    # would silently drop them.
+    _prev_entry: dict = {}
     for cat in valid | {"gguf_models"}:
         lst = config_manager.models_data.get(cat, [])
+        if not _prev_entry:
+            _prev_entry = next((m for m in lst if isinstance(m, dict)
+                                and _should_remove(m)), {}) or {}
         config_manager.models_data[cat] = [m for m in lst if not _should_remove(m)]
 
     # Auto-estimate used_vram_gb from file size if not provided. For a not-yet-
@@ -3267,6 +3289,34 @@ async def api_model_configure(request: Request, username: str = Depends(require_
             entry[_blk] = blk
         else:
             entry.pop(_blk, None)
+
+    for _k in _CARRIED_OVER_BLOCKS:
+        if _k not in data and isinstance(_prev_entry.get(_k), dict):
+            entry[_k] = _prev_entry[_k]
+
+    # Looped inference (codai/models/looping.py). Validated here, against the
+    # engine and the model file, so a setting the engine cannot honour is
+    # refused at save with the reason instead of failing (or being ignored) at
+    # the next load. An empty/disabled block is dropped.
+    _loop_warnings: list = []
+    if "loop" in data:
+        from codai.models import looping as _looping
+        try:
+            _lblk, _loop_warnings = _looping.validate_for_save(
+                data.get("loop"), path, entry.get("backend") or "")
+        except (_looping.LoopConfigError, _looping.LoopUnsupportedError) as exc:
+            raise HTTPException(status_code=400, detail=f"Looping: {exc}")
+        if _lblk:
+            entry["loop"] = _lblk
+        else:
+            entry.pop("loop", None)
+    elif isinstance(entry.get("loop"), dict):
+        # Carried over unseen: say if it no longer fits (a backend change).
+        from codai.models import looping as _looping
+        try:
+            _looping.validate_for_save(entry["loop"], path, entry.get("backend") or "")
+        except (_looping.LoopConfigError, _looping.LoopUnsupportedError) as exc:
+            _loop_warnings.append(f"the model's loop setting was kept, but {exc}")
 
     # Serve this model from somewhere else instead of loading it here: any
     # OpenAI-compatible endpoint (another coderai, llama-server, vLLM, a rented
@@ -3612,7 +3662,141 @@ async def api_model_configure(request: Request, username: str = Depends(require_
             colibri_cfg=getattr(config_manager.config, "colibri", None))
         for w in warnings:
             print(f"  [admin] engine-pin warning: {w}")
+    warnings = list(warnings) + [f"Looping: {w}" for w in _loop_warnings]
     return {"success": True, "applied_live": applied, "warnings": warnings}
+
+
+# ---------------------------------------------------------------------------
+# Looped inference (codai/models/looping.py): the per-model `loop` block, as an
+# API of its own so it is scriptable without resending a whole model config.
+# ---------------------------------------------------------------------------
+
+#: model -> state of the last "prepare" (download + convert ahead of a load).
+_LOOP_PREPARE: dict = {}
+
+
+def _loop_entries(model: str) -> list:
+    """Every models.json copy of this model's entry (one per category)."""
+    from codai.models.manager import _model_entry_for, _names_of_entry
+    first = _model_entry_for(model)
+    if not first:
+        return []
+    cid = first.get("config_id")
+    out = []
+    for lst in (config_manager.models_data or {}).values():
+        if not isinstance(lst, list):
+            continue
+        for m in lst:
+            if not isinstance(m, dict):
+                continue
+            if m is first or (cid and m.get("config_id") == cid) or (
+                    not cid and (model or "").strip().lower() in _names_of_entry(m)):
+                out.append(m)
+    return out
+
+
+@router.get("/admin/api/models/loop", summary="A model's looped-inference setting")
+async def api_model_loop_get(model: str, username: str = Depends(require_admin)):
+    """The model's ``loop`` block, whether its engine can loop (and why not),
+    what its file says about looping, and the state of the last prepare."""
+    from codai.models import looping
+    if config_manager is None:
+        raise HTTPException(status_code=503, detail="Config manager not initialized")
+    entries = _loop_entries(model)
+    if not entries:
+        raise HTTPException(status_code=404, detail=f"no configured model {model!r}")
+    out = await asyncio.to_thread(looping.describe, entries[0], model)
+    out["prepare"] = _LOOP_PREPARE.get(model)
+    return out
+
+
+@router.post("/admin/api/models/loop", summary="Set a model's looped-inference setting")
+async def api_model_loop_set(request: Request, username: str = Depends(require_admin)):
+    """Body: ``{"model": "<id|alias|path>", "loop": {...}}``. ``loop: {}`` or
+    ``{"enabled": false}`` turns it off. Refused (400) with the reason when the
+    engine cannot loop or the model/adapter cannot do what is asked. Takes
+    effect on the model's next load; a loaded model is unloaded so that is the
+    next request."""
+    from codai.models import looping
+    if config_manager is None:
+        raise HTTPException(status_code=503, detail="Config manager not initialized")
+    data = await request.json()
+    model = str(data.get("model") or "").strip()
+    entries = _loop_entries(model)
+    if not entries:
+        raise HTTPException(status_code=404, detail=f"no configured model {model!r}")
+    first = entries[0]
+    try:
+        blk, warnings = await asyncio.to_thread(
+            looping.validate_for_save, data.get("loop"),
+            str(first.get("path") or ""), str(first.get("backend") or ""))
+    except (looping.LoopConfigError, looping.LoopUnsupportedError) as exc:
+        raise HTTPException(status_code=400, detail=f"Looping: {exc}")
+    for e in entries:
+        if blk:
+            e["loop"] = dict(blk)
+        else:
+            e.pop("loop", None)
+    config_manager.save_models()
+    try:
+        from codai.main import apply_model_entry_live
+        apply_model_entry_live(first, list(first.get("model_types")
+                                           or [first.get("model_type") or "text_models"]))
+    except Exception as exc:
+        print(f"  [admin] loop: live apply skipped ({exc}); the engines reload "
+              "models.json and unload the model", flush=True)
+    return {"success": True, "loop": blk, "warnings": warnings}
+
+
+@router.post("/admin/api/models/loop/prepare",
+             summary="Download and convert a model's loop adapter now")
+async def api_model_loop_prepare(request: Request, username: str = Depends(require_admin)):
+    """Run the adapter download and conversion ahead of the first load (it is
+    otherwise done by that load). Returns at once; poll GET /admin/api/models/loop
+    for ``prepare``. The result is cached next to the model and reused by the
+    engine."""
+    import os
+    import time
+    from codai.models import looping
+    if config_manager is None:
+        raise HTTPException(status_code=503, detail="Config manager not initialized")
+    data = await request.json()
+    model = str(data.get("model") or "").strip()
+    entries = _loop_entries(model)
+    if not entries:
+        raise HTTPException(status_code=404, detail=f"no configured model {model!r}")
+    entry = entries[0]
+    try:
+        spec = looping.spec_from_block(entry.get("loop"))
+    except looping.LoopConfigError as exc:
+        raise HTTPException(status_code=400, detail=f"Looping: {exc}")
+    if spec is None or not spec.adapter:
+        raise HTTPException(status_code=400,
+                            detail="Looping: nothing to prepare (looping is off, or "
+                                   "the model needs no adapter)")
+    cur = _LOOP_PREPARE.get(model) or {}
+    if cur.get("status") == "running":
+        return {"started": False, "prepare": cur}
+    base = os.path.expanduser(str(entry.get("path") or ""))
+    if not (base.lower().endswith(".gguf") and os.path.isfile(base)):
+        raise HTTPException(status_code=400,
+                            detail="Looping: the model's GGUF is not on local disk "
+                                   "yet; it is prepared at its first load instead")
+    eng = getattr(config_manager.config, "llamampere", None)
+    state = {"status": "running", "started_at": time.time(), "message": ""}
+    _LOOP_PREPARE[model] = state
+
+    def _run():
+        try:
+            plan = looping.prepare(spec, base, engine_cfg=eng, model_name=model)
+            state.update(status="done", model_file=plan.model_file,
+                         env=plan.env, kind=plan.kind)
+        except Exception as exc:
+            state.update(status="error", message=str(exc)[:500])
+        state["ended_at"] = time.time()
+
+    _t.Thread(target=_run, name=f"loop-prepare-{model}", daemon=True).start()
+    return {"started": True, "prepare": state}
 
 
 @router.get("/admin/api/accel-presets", summary="List acceleration / distillation presets")

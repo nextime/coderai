@@ -3214,7 +3214,7 @@ print(response.choices[0].message.content)
 
 ## Endpoint Index
 
-Every HTTP route the server defines — **261** of them — generated from the
+Every HTTP route the server defines — **271** of them — generated from the
 decorators in `codai/` by [`tools/gen_endpoint_index.py`](tools/gen_endpoint_index.py).
 `Source` names the module(s) that own the route: one owned by `frontproxy/*` is served
 by the torch-free front, one owned by `api/*` by an engine process, and a route listed
@@ -3281,6 +3281,13 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `POST` | `/v1/files/upload` | Upload media (content-addressed) | `api/uploads` |
 | `GET` | `/v1/files/{filename}` | Download a generated file | `api/app` |
 | `GET` | `/v1/health` | Liveness alias under the `/v1` prefix | `api/app` |
+| `GET` | `/v1/heretic/jobs` | List Heretic jobs | `api/heretic` |
+| `POST` | `/v1/heretic/jobs` | Start a Heretic job | `api/heretic` |
+| `GET` | `/v1/heretic/jobs/{job_id}` | A Heretic job | `api/heretic` |
+| `POST` | `/v1/heretic/jobs/{job_id}/cancel` | Cancel a Heretic job | `api/heretic` |
+| `POST` | `/v1/heretic/jobs/{job_id}/export` | Export another trial | `api/heretic` |
+| `POST` | `/v1/heretic/jobs/{job_id}/resume` | Resume a Heretic job | `api/heretic` |
+| `GET` | `/v1/heretic/presets` | Heretic presets | `api/heretic` |
 | `POST` | `/v1/images/deblur` | Deblur an image | `api/images` |
 | `POST` | `/v1/images/depth` | Estimate a depth map | `api/images` |
 | `POST` | `/v1/images/edits` | Edit an image (instruction / img2img) | `api/images` |
@@ -3451,6 +3458,9 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `POST` | `/admin/api/model-unmark-download` | Remove a model from the download list | `admin/routes` |
 | `POST` | `/admin/api/model-upload` | Upload a model file | `admin/routes` |
 | `GET` | `/admin/api/models` | List configured models | `admin/routes` |
+| `GET` | `/admin/api/models/loop` | A model's looped-inference setting | `admin/routes` |
+| `POST` | `/admin/api/models/loop` | Set a model's looped-inference setting | `admin/routes` |
+| `POST` | `/admin/api/models/loop/prepare` | Download and convert a model's loop adapter now | `admin/routes` |
 | `DELETE` | `/admin/api/models/{model_identifier}` | Remove a configured model | `admin/routes` |
 | `POST` | `/admin/api/ocr/build-venv` | Build a Paddle/Surya isolated venv | `admin/routes` |
 | `GET` | `/admin/api/ocr/build-venv/status` | OCR isolated-venv build status | `admin/routes` |
@@ -3463,7 +3473,7 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `GET` | `/admin/api/runpod/gpu-types` | List RunPod GPU types + prices | `admin/routes` |
 | `POST` | `/admin/api/runpod/pod-adopt` | Take an unmanaged RunPod pod under local management | `admin/routes` |
 | `GET` | `/admin/api/runpod/pod-logs` | Fetch a RunPod pod's container/vLLM logs | `admin/routes` |
-| `POST` | `/admin/api/runpod/pod-release` | Terminate one RunPod pod by id, now | `admin/routes` |
+| `POST` | `/admin/api/runpod/pod-release` | Terminate one RunPod pod by id, now (or after draining it) | `admin/routes` |
 | `POST` | `/admin/api/runpod/seed-volumes` | Pre-fill a model's regional volumes | `admin/routes` |
 | `GET` | `/admin/api/runpod/stats` | RunPod pod usage + spend stats | `admin/routes` |
 | `GET` | `/admin/api/runpod/status` | RunPod account pods + live cost | `admin/routes` |

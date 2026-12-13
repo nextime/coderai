@@ -72,7 +72,7 @@ RUN set -eux; \
 # author never tested yields plausible output instead of an error.
 ARG BUILD_LLAMAMPERE=1
 ARG LLAMAMPERE_REPO=https://github.com/JakeATX/llamAmpere
-ARG LLAMAMPERE_REF=v0.6.4
+ARG LLAMAMPERE_REF=v0.8.2.3
 ARG LLAMAMPERE_ARCHS=86
 # Static ggml, for the same reason rpc-server is built that way: ONE file is
 # copied into the image, so a shared build would leave libggml-cuda.so behind in
@@ -101,6 +101,9 @@ RUN set -eux; \
         && printf 'repo=%s\nref=%s\ncuda_architectures=%s\n' \
              "${LLAMAMPERE_REPO}" "${LLAMAMPERE_REF}" "${LLAMAMPERE_ARCHS}" \
              > /wheels/llamampere/BUILD_INFO \
+        && mkdir -p /wheels/llamampere/convert \
+        && cp /tmp/fork-src/convert_loop_adapter*.py /wheels/llamampere/convert/ \
+        && cp -a /tmp/fork-src/gguf-py /wheels/llamampere/convert/gguf-py \
         && rm -rf /tmp/fork-src /tmp/fork-build ) \
       || echo "WARNING: the fork llama-server was not built; llamampere unavailable"; \
     fi
@@ -124,6 +127,10 @@ RUN set -eux; \
       mkdir -p /opt/coderai/llamampere/bin; \
       install -m 755 /tmp/llama-wheels/llamampere/bin/llama-server /opt/coderai/llamampere/bin/llama-server; \
       cp -f /tmp/llama-wheels/llamampere/BUILD_INFO /opt/coderai/llamampere/BUILD_INFO 2>/dev/null || true; \
+      if [ -d /tmp/llama-wheels/llamampere/convert ]; then \
+        rm -rf /opt/coderai/llamampere/convert; \
+        cp -a /tmp/llama-wheels/llamampere/convert /opt/coderai/llamampere/convert; \
+      fi; \
     fi; \
     rm -rf /tmp/llama-wheels; \
     # The engines run with LD_LIBRARY_PATH=/opt/coderai/local-libs FIRST, and

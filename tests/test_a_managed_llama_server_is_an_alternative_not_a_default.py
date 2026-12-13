@@ -274,7 +274,7 @@ def test_every_field_survives_a_save(tmp_path, monkeypatch):
     cm.config.llamasrv.enabled = True
     cm.config.llamasrv.tree = "repo"
     cm.config.llamasrv.repo_url = "https://example.invalid/llama-fork"
-    cm.config.llamasrv.git_ref = "v0.6.4"
+    cm.config.llamasrv.git_ref = "v0.8.2.3"
     cm.config.llamasrv.cuda_architectures = "86"
     cm.config.llamasrv.parallel = 12
     cm.config.llamasrv.spec_type = "draft-mtp-adaptive"
@@ -285,7 +285,7 @@ def test_every_field_survives_a_save(tmp_path, monkeypatch):
     reloaded = cm2.config.llamasrv
     assert reloaded.enabled is True
     assert reloaded.tree == "repo"
-    assert reloaded.git_ref == "v0.6.4"
+    assert reloaded.git_ref == "v0.8.2.3"
     assert reloaded.parallel == 12
     assert reloaded.spec_type == "draft-mtp-adaptive"
 
@@ -309,12 +309,12 @@ def test_each_tree_builds_in_its_own_directory():
     half-overwritten build directory looks like a broken fork, not a dirty tree."""
     a = worker._install_dir(LlamaSrvConfig())
     b = worker._install_dir(LlamaSrvConfig(
-        tree="repo", repo_url="https://example.invalid/llama-fork", git_ref="v0.6.4"))
+        tree="repo", repo_url="https://example.invalid/llama-fork", git_ref="v0.8.2.3"))
     c = worker._install_dir(LlamaSrvConfig(
-        tree="repo", repo_url="https://example.invalid/llama-fork", git_ref="v0.6.5"))
+        tree="repo", repo_url="https://example.invalid/llama-fork", git_ref="v0.8.2.4"))
     assert a != b != c and a != c
     assert a.name == "bindings"
-    assert "v0.6.4" in b.name and "llama-fork" in b.name
+    assert "v0.8.2.3" in b.name and "llama-fork" in b.name
 
 
 # ---------------------------------------------------------------------------

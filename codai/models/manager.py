@@ -960,6 +960,11 @@ class ModelManager:
         
     def load_model(self, model_name: str, backend_type: str = "auto", **kwargs):
         """Load the model with the specified backend."""
+        # Looping is read by the engine at launch and only some engines have it.
+        # A model that asks for it on one that does not is refused here, by
+        # name, before any backend is built -- not served unlooped.
+        from codai.models.looping import check_supported as _loop_check
+        _loop_check(model_name, backend_type)
         # DeepSeek V4 via ds4: when enabled, route matching models to the managed
         # ds4-server proxy instead of the in-process nvidia/vulkan backends.
         if ds4_should_handle(model_name):

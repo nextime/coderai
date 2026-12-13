@@ -36,7 +36,7 @@ ARG SAGEATTENTION_ARCH=8.6
 # expect a fallback.
 ARG BUILD_LLAMAMPERE=1
 ARG LLAMAMPERE_REPO=https://github.com/JakeATX/llamAmpere
-ARG LLAMAMPERE_REF=v0.6.4
+ARG LLAMAMPERE_REF=v0.8.2.3
 ARG LLAMAMPERE_ARCHS=86
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -137,6 +137,9 @@ RUN set -eux; \
         && printf 'repo=%s\nref=%s\ncuda_architectures=%s\n' \
              "${LLAMAMPERE_REPO}" "${LLAMAMPERE_REF}" "${LLAMAMPERE_ARCHS}" \
              > /opt/coderai/llamampere/BUILD_INFO \
+        && mkdir -p /opt/coderai/llamampere/convert \
+        && cp /tmp/llamasrv-src/convert_loop_adapter*.py /opt/coderai/llamampere/convert/ \
+        && cp -a /tmp/llamasrv-src/gguf-py /opt/coderai/llamampere/convert/gguf-py \
         && rm -rf /tmp/llamasrv-src /tmp/llamasrv-build ) \
       || echo "WARNING: the fork llama-server was not built; the llamampere engine will be unavailable in this image"; \
     fi

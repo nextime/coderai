@@ -8,7 +8,7 @@
 # lacks: the `spark2_5` model graph (Spark-X2.5 / rizzo-flow decision models) and
 # the SJ-KVaRN `sjkvarn*` KV caches every local `llamampere` entry already uses.
 # Build it (one CUDA arch per tag, like a tuned llamasrv fork):
-#   CODERAI_LLAMAMPERE_DIR=/storage/dot_coderai/llamasrv/llamAmpere-v0.6.4 \
+#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.8.2.3 \
 #     CUDA_ARCHS=86 packaging/runpod/build_capability_image.sh llamampere
 nvidia-cuda-runtime-cu12==12.8.90
 nvidia-cublas-cu12==12.8.4.1
@@ -19,3 +19,9 @@ nvidia-nccl-cu12==2.27.5
 nvidia-ml-py>=12.0.0
 sentencepiece>=0.1.99
 protobuf>=3.20.0
+# The loop-adapter converters baked beside the binary (convert_loop_adapter*.py,
+# run with this venv's python by codai/models/looping.py) read safetensors
+# checkpoints into numpy, and the fork's gguf-py they import needs numpy too.
+numpy>=1.24.0
+safetensors>=0.4.0
+pyyaml>=6.0                 # gguf-py imports yaml at package import

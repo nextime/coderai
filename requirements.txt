@@ -49,6 +49,9 @@ diffusers>=0.42.1  # Stable Diffusion and every other diffusion pipeline.
 # transformers 5.x refuses >=2.0, so the usable window is narrow and pinned.
 huggingface_hub>=1.33.0,<2.0
 safetensors>=0.4.0  # Required by diffusers
+# The llamAmpere loop-adapter converters (codai/models/looping.py) run with this
+# python and import the fork's gguf-py, which imports yaml at package import.
+pyyaml>=6.0
 # Reads GGUF-quantized pipeline COMPONENTS (a Q4_K_M transformer served on the
 # base pipeline's VAE and text encoder — see build_gguf_pipeline_components).
 # diffusers requires it for GGUFQuantizationConfig and says so only when a load

@@ -269,6 +269,9 @@ def apply_model_entry_live(entry, model_types) -> int:
         "offload_strategy", "no_ram", "max_gpu_percent", "mmproj", "quant_backend",
         "engine", "precision", "vae_path", "vae_tiling", "component_quantization",
         "gpu_split", "tensor_split", "split_strategy", "split_secondary_cap_gb",
+        # Looping is read by the engine from its environment at launch, so a
+        # loaded model keeps the old pass count until it is loaded again.
+        "loop",
     )
 
     def _load_sig(c):

@@ -1,0 +1,1517 @@
+From 467219f03430bf3f9e32d34587eaa351ff66f1c5 Mon Sep 17 00:00:00 2001
+From: coderai <coderai@local>
+Date: Sun, 13 Dec 2026 13:31:42 +0200
+Subject: [PATCH] moe: hot-expert RAM tier (--moe-ram-mib): page-lock ranked
+ host experts in place
+
+--moe-ram-mib N|auto|off (LLAMA_ARG_MOE_RAM_MIB) and --moe-ram-headroom-mib page-lock the
+hottest host experts the VRAM cache does not hold, in place on the model's file mapping
+(cudaHostRegister read-only; fallback: private-writable remap + writable registration).
+Ranked by the STRP profile (--moe-profile), else round-robin across layers. Lossless: no
+tensor pointer changes, same kernels on the same bytes. ONEGRAPH borrows only the tier runs
+and stages other copy sources through a pinned mapped buffer; its prefetch skips unpinned
+experts. GGML_MOE_CACHE_FILL_SPLIT defaults to 1 while the tier is on. Default off.
+---
+ common/arg.cpp                     |  25 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   4 +
+ ggml/src/ggml-cuda/moe-onegraph.cu |  20 +-
+ src/CMakeLists.txt                 |   2 +
+ src/llama-context.cpp              |   5 +
+ src/llama-model-loader.cpp         |  47 +--
+ src/llama-model.cpp                |  23 ++
+ src/llama-model.h                  |   5 +
+ src/llama-moe-cache.cpp            |  12 +-
+ src/llama-moe-onegraph.cpp         |  51 +++-
+ src/llama-moe-onegraph.h           |  14 +-
+ src/llama-moe-ramtier-plan.cpp     | 196 ++++++++++++
+ src/llama-moe-ramtier-plan.h       |  89 ++++++
+ src/llama-moe-ramtier.cpp          | 458 +++++++++++++++++++++++++++++
+ src/llama-moe-ramtier.h            |  49 +++
+ tests/CMakeLists.txt               |   1 +
+ tests/test-moe-ramtier.cpp         | 215 ++++++++++++++
+ 17 files changed, 1173 insertions(+), 43 deletions(-)
+ create mode 100644 src/llama-moe-ramtier-plan.cpp
+ create mode 100644 src/llama-moe-ramtier-plan.h
+ create mode 100644 src/llama-moe-ramtier.cpp
+ create mode 100644 src/llama-moe-ramtier.h
+ create mode 100644 tests/test-moe-ramtier.cpp
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index a8d6e46..50bfbcb 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4079,6 +4079,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         "warm the startup card hot set from measured expert usage (fn/fast profile format)",
+         [](common_params &, const std::string & value) { common_set_env("GGML_MOE_CACHE_PROFILE_LOAD", value); }
+     ));
++    // fork (RAMTIER): src/llama-moe-ramtier.h
++    add_opt(common_arg(
++        {"--moe-ram-mib"}, "N|auto|off",
++        "page-lock the hottest host MoE experts the VRAM cache does not hold, in place, up to N MiB of RAM "
++        "(auto = available RAM minus --moe-ram-headroom-mib), ranked by --moe-profile (else round-robin across layers); "
++        "lossless, Linux only, not with the pinned MoE arena or PINHOST (default: off)",
++        [](common_params &, const std::string & value) {
++            const bool digits = !value.empty() && value.size() <= 8 &&
++                    std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
++            if (!(value == "off" || value == "auto" || digits)) {
++                throw std::invalid_argument("--moe-ram-mib expects a MiB count, auto or off");
++            }
++            common_set_env("LLAMA_MOE_RAMTIER_MIB", value);
++        }
++    ).set_env("LLAMA_ARG_MOE_RAM_MIB"));
++    add_opt(common_arg(
++        {"--moe-ram-headroom-mib"}, "N",
++        "RAM the --moe-ram-mib tier leaves free, in MiB (default: max(2 GiB, 5% of the RAM limit))",
++        [](common_params &, int value) {
++            if (value <= 0) {
++                throw std::invalid_argument("--moe-ram-headroom-mib expects a positive MiB count");
++            }
++            common_set_env("LLAMA_MOE_RAMTIER_HEADROOM_MIB", std::to_string(value));
++        }
++    ).set_env("LLAMA_ARG_MOE_RAM_HEADROOM_MIB"));
+     add_opt(common_arg(
+         {"--moe-cpu-split"}, {"--no-moe-cpu-split"},
+         "host CPU threads compute part of each layer's experts that are not in VRAM, instead of copying their "
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3824f3d..67be1a1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -27558,6 +27558,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_host_unpin") == 0) {
+         return (void *)ggml_cuda_host_unpin;
+     }
++    // fork (RAMTIER): undo many registrations with one device drain
++    if (strcmp(name, "ggml_backend_cuda_host_unpin_batch") == 0) {
++        return (void *) ggml_cuda_host_unregister_batch;
++    }
+     // fork (SURGE-cache, elastic KV): buffer type of a device, then map/unmap pages of one of its buffers
+     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_type") == 0) {
+         return (void *) +[](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t {
+diff --git a/ggml/src/ggml-cuda/moe-onegraph.cu b/ggml/src/ggml-cuda/moe-onegraph.cu
+index 2e950b8..d65213b 100644
+--- a/ggml/src/ggml-cuda/moe-onegraph.cu
++++ b/ggml/src/ggml-cuda/moe-onegraph.cu
+@@ -564,6 +564,16 @@ static void og_pf_worker_main(int dev, ggml_moe_og_pf_ring * pf) {
+                 continue;
+             }
+             const int slot = ly.pf_base + set * slot_stride + j;
++            // fork (RAMTIER): prefetch only experts whose bytes are page-locked (with the RAM tier on, the others are
++            // pageable; a demand miss stages them). Without the tier every host expert is pinned: no change.
++            bool pinned_src = true;
++            for (int ip = 0; ip < ly.n_tensors && pinned_src; ++ip) {
++                const void * src_ptr = (const void *) (uintptr_t) (ly.host_base[ip] + (uint64_t) e * ly.host_stride[ip]);
++                pinned_src = ggml_cuda_host_pin_contains(src_ptr, (size_t) ly.copy_bytes[ip]);
++            }
++            if (!pinned_src) {
++                continue;
++            }
+             bool ok = true;
+             uint64_t cbytes = 0;
+             for (int ip = 0; ip < ly.n_tensors; ++ip) {
+@@ -807,8 +817,14 @@ void * ggml_backend_cuda_moe_og_pin_alias(ggml_backend_t backend, void * ptr, si
+         return nullptr;
+     }
+     *dev = dev_ptr;
+-    GGML_LOG_INFO("%s: page-locked %.1f MiB, %s device address (%s)\n", __func__, size/1048576.0,
+-            ptr == *dev ? "same" : "mapped", owned ? "registered here" : "borrowed");
++    // borrowed ranges (the RAM tier can lend thousands) log at debug level
++    if (owned) {
++        GGML_LOG_INFO("%s: page-locked %.1f MiB, %s device address (registered here)\n", __func__, size/1048576.0,
++                ptr == *dev ? "same" : "mapped");
++    } else {
++        GGML_LOG_DEBUG("%s: page-locked %.1f MiB, %s device address (borrowed)\n", __func__, size/1048576.0,
++                ptr == *dev ? "same" : "mapped");
++    }
+     return (void *) token;
+ }
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 4a6e4a7..f49a0ff 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -49,6 +49,8 @@ set(LLAMA_CORE_SOURCES
+     llama-moe-cache.cpp
+     llama-moe-cache-policy.cpp
+     llama-moe-ramlock.cpp
++    llama-moe-ramtier.cpp
++    llama-moe-ramtier-plan.cpp
+     llama-moe-prefetch.cpp
+     llama-moe-onegraph.cpp
+     llama-ink-stream.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a44883b..b479b93 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -55,6 +55,7 @@ struct llama_context::b1_warm_job {
+ #include "llama-vram-ledger.h"
+ #include "llama-ink-headloan.h"
+ #include "llama-ink-host.h"
++#include "llama-moe-ramtier.h"
+ #include "llama-moe-copy-dense.h"
+ #include "llama-b1.h"
+ #include "llama-ple-prefetch.h"
+@@ -2549,6 +2550,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
+                 }
+             }
+             llama_ink_host_prepare(model, ink_buft);
++            // fork (RAMTIER): page-lock the hottest host experts the VRAM cache will not hold, once per model, after the
++            // host experts are final and before the MoE cache is built (its ONEGRAPH borrows these registrations).
++            // No-op unless --moe-ram-mib is set.
++            llama_moe_ramtier_prepare(model, cparams.moe_cache_size != SIZE_MAX ? cparams.moe_cache_size : 0);
+         }
+         if (cparams.moe_cache_size > 0) {
+             // fork (PLOAN / ING-S1): true when the prompt streamer below will lend this cache
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 4e93588..8035f48 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model-loader.h"
++#include "llama-moe-ramtier-plan.h"
+ #include "llama-ait-format.h"
+ 
+ #include "ggml-alloc.h"
+@@ -801,44 +802,14 @@ static void overlay_bank_keep(ggml_context * ctx, const gguf_context * gguf, con
+     }
+     std::ifstream rank_file(rank_path, std::ios::binary);
+     std::vector<char> list((std::istreambuf_iterator<char>(rank_file)), std::istreambuf_iterator<char>());
+-    uint32_t head[6] = {};
+-    if (list.size() < sizeof(head) || memcmp(list.data(), "STRP", 4) != 0) {
+-        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s is not a ranked STRP list (file is %zu bytes, no STRP header)",
+-            rank_path, list.size()));
+-    }
+-    memcpy(head, list.data(), sizeof(head));
+-    const uint32_t n_layer_list = head[2], n_expert_list = head[3], count = head[5];
+-    // Two on-disk forms of the same list: "4-byte" = header + count u32 pairs; "8-byte" = the same plus a trailing u32 per
+-    // (layer, expert) slot holding that slot's list position (UINT32_MAX when unlisted). Accept both, never guess.
+-    const size_t n_slots = (size_t) n_layer_list*n_expert_list;
+-    const size_t pair_bytes = sizeof(head) + (size_t) count*sizeof(uint32_t);
+-    if (head[1] != 1 || n_layer_list == 0 || n_layer_list > 4096 || n_expert_list == 0 || n_expert_list > 4096 ||
+-            count == 0 || count > head[4] || head[4] > n_slots ||
+-            (list.size() != pair_bytes && list.size() != pair_bytes + n_slots*sizeof(uint32_t))) {
+-        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s has a bad STRP header or size (%zu bytes; version %u, %u layers x %u experts, "
+-            "%u listed): expected %zu bytes (4-byte pairs) or %zu bytes (pairs + per-slot rank table)", rank_path, list.size(), head[1],
+-            n_layer_list, n_expert_list, count, pair_bytes, pair_bytes + n_slots*sizeof(uint32_t)));
+-    }
+-    std::vector<uint32_t> rank(n_slots, UINT32_MAX);
+-    for (uint32_t i = 0; i < count; ++i) {
+-        uint32_t p;
+-        memcpy(&p, list.data() + sizeof(head) + (size_t) i*sizeof(p), sizeof(p));
+-        const uint32_t il = p & 0xFFFF, e = p >> 16;
+-        if (il >= n_layer_list || e >= n_expert_list || rank[(size_t) il*n_expert_list + e] != UINT32_MAX) {
+-            throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s entry %u (layer %u expert %u) is out of range or repeated",
+-                rank_path, i, il, e));
+-        }
+-        rank[(size_t) il*n_expert_list + e] = i;
+-    }
+-    if (list.size() != pair_bytes) {
+-        for (size_t i = 0; i < n_slots; ++i) {
+-            uint32_t v;
+-            memcpy(&v, list.data() + pair_bytes + i*sizeof(v), sizeof(v));
+-            if (v != rank[i]) {
+-                throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s per-slot rank table disagrees with its pair list at slot %zu", rank_path, i));
+-            }
+-        }
+-    }
++    // fork (RAMTIER): one STRP parser for the bank keep and the RAM tier (llama-moe-ramtier-plan.cpp)
++    llama_strp_list strp;
++    std::string strp_err;
++    if (!llama_strp_parse(list.data(), list.size(), strp, strp_err)) {
++        throw std::runtime_error(format("LLAMA_MOE_BANK_KEEP: %s %s", rank_path, strp_err.c_str()));
++    }
++    const uint32_t n_layer_list = strp.n_layer, n_expert_list = strp.n_expert;
++    const std::vector<uint32_t> & rank = strp.rank;
+ 
+     // (rank, layer, slot) of every bank expert; unlisted experts rank last
+     struct bank_expert { uint32_t rank; int layer; int slot; };
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 78878f1..166a4f5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1837,6 +1837,8 @@ struct llama_model::impl {
+ 
+     // Release buffer wrappers first, then CUDA registration, OS locks, and backing RAM.
+     std::shared_ptr<void> ink_host_pin;
++    // fork (RAMTIER): declared after the mappings, so it is released (unpinned) before they are unmapped
++    std::shared_ptr<void> moe_ramtier;
+ 
+     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
+     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+@@ -1945,6 +1947,7 @@ llama_model::~llama_model() {
+     // When a tensor borrower shares pimpl, ~impl() preserves the exact reverse teardown order.
+     if (pimpl && pimpl.use_count() == 1) {
+         pimpl->ink_host_pin.reset();
++        pimpl->moe_ramtier.reset(); // fork (RAMTIER)
+     }
+     llama_moe_nvme_global_release(this); // fork (NVMETIER): no-op unless LLAMA_MOE_NVME_TIER=1
+     for (const void * data : moe_bank_registered) {
+@@ -4236,6 +4239,26 @@ void llama_model::ink_host_pin_set(std::shared_ptr<void> state) const {
+     pimpl->ink_host_pin = std::move(state);
+ }
+ 
++std::shared_ptr<void> llama_model::moe_ramtier() const {
++    return pimpl->moe_ramtier;
++}
++
++void llama_model::moe_ramtier_set(std::shared_ptr<void> state) const {
++    pimpl->moe_ramtier = std::move(state);
++}
++
++std::vector<std::pair<const void *, size_t>> llama_model::mapped_ranges() const {
++    std::vector<std::pair<const void *, size_t>> out;
++    for (const impl * p = pimpl.get(); p != nullptr; p = p->tensor_donor.get()) {
++        for (const auto & m : p->mappings) {
++            if (m && !m->released() && m->addr() != nullptr) {
++                out.emplace_back(m->addr(), m->size());
++            }
++        }
++    }
++    return out;
++}
++
+ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> ret;
+     if (pimpl->moe_arena) {
+diff --git a/src/llama-model.h b/src/llama-model.h
+index bb1310f..361bdfe 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1256,6 +1256,11 @@ struct llama_model {
+     const llama_ink_host_buffer * ink_host_buffer() const;
+     std::shared_ptr<void> ink_host_pin() const;
+     void ink_host_pin_set(std::shared_ptr<void> state) const;
++    // fork (RAMTIER): the hot-expert RAM tier of this model (llama-moe-ramtier.h); unpinned before the mappings go
++    std::shared_ptr<void> moe_ramtier() const;
++    void moe_ramtier_set(std::shared_ptr<void> state) const;
++    // fork (RAMTIER): the [addr, addr + size) of the model's live file mappings (a tensor borrower sees its donor's)
++    std::vector<std::pair<const void *, size_t>> mapped_ranges() const;
+ 
+     virtual void load_stats  (llama_model_loader & ml) = 0;
+     virtual void load_hparams(llama_model_loader & ml) = 0;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 1ff76f3..3f8ffc1 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-model.h"
+ #include "llama-moe-nvme.h"
+ #include "llama-moe-onegraph.h"
++#include "llama-moe-ramtier.h"
+ #include "ggml-h2d-budget.h"
+ 
+ #include "ggml-cpp.h"
+@@ -1358,11 +1359,20 @@ struct llama_moe_cache::impl {
+             merged.emplace_back(p.data, p.size);
+             prev_buf = p.buf;
+         }
++        // fork (RAMTIER): with the hot-expert RAM tier on, only its runs are page-locked (borrowed: the model owns
++        // them); the GPU reads the other experts from a staging buffer the host worker fills (same bytes)
++        size_t stage_bytes = 0;
++        if (const llama_moe_ramtier_state * tier = llama_moe_ramtier_get(model)) {
++            merged = tier->runs;
++            stage_bytes = (size_t) GGML_MOE_OG_MAX_IDS * tier->max_expert_bytes;
++            LLAMA_LOG_WARN("%s: [ONEGRAPH] RAM tier on: %zu tier runs (%.2f GiB) instead of every host expert, %.0f MiB staging\n",
++                    __func__, tier->runs.size(), tier->pinned_bytes/1073741824.0, stage_bytes/1048576.0);
++        }
+         og.reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
+             [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
+                    std::vector<std::pair<int32_t, int32_t>> & upd) { return og_serve(rec, copies, upd); },
+             [this](int32_t * table) { og_snapshot(table); },
+-            want_og, og_pf_k, og_pf_budget));
++            want_og, og_pf_k, og_pf_budget, want_og == 1 ? stage_bytes : 0));
+         if (og && og->prefetch_active()) {
+             og_pf_refresh(true);
+             LLAMA_LOG_WARN("%s: [ONEGRAPH-PF] async layer-ahead expert prefetch on: k=%d budget=%d sets=%d (%d bank tail slots/group)\n",
+diff --git a/src/llama-moe-onegraph.cpp b/src/llama-moe-onegraph.cpp
+index 3b0cd71..7d4610f 100644
+--- a/src/llama-moe-onegraph.cpp
++++ b/src/llama-moe-onegraph.cpp
+@@ -35,7 +35,7 @@ bool llama_moe_og::is_explicit() {
+ 
+ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
+                                     const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
+-                                    int mode_val, int32_t pf_k, int32_t pf_budget) {
++                                    int mode_val, int32_t pf_k, int32_t pf_budget, size_t stage_bytes) {
+     if (!main || (mode_val != 1 && mode_val != 2)) {
+         return nullptr;
+     }
+@@ -114,6 +114,20 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
+     }
+     og->ring = (ggml_moe_og_ring *) ggml_backend_buffer_get_base(og->buf_ring);
+     memset(og->ring, 0, sizeof(ggml_moe_og_ring));
++    if (stage_bytes > 0) {
++        // fork (RAMTIER): pinned, mapped staging for the copies from host experts outside the tier
++        og->buf_stage = ggml_backend_buft_alloc_buffer(host_buft, stage_bytes);
++        void * sdev = og->buf_stage && ggml_backend_buffer_get_type(og->buf_stage) == host_buft ?
++                host_alias(main, ggml_backend_buffer_get_base(og->buf_stage), ggml_backend_buffer_get_size(og->buf_stage)) : nullptr;
++        if (sdev == nullptr) {
++            LLAMA_LOG_WARN("%s: [ONEGRAPH] off: no pinned mapped staging (%.0f MiB) for the experts outside the RAM tier\n",
++                    __func__, stage_bytes/1048576.0);
++            return nullptr;
++        }
++        og->stage_host = (uint8_t *) ggml_backend_buffer_get_base(og->buf_stage);
++        og->stage_dev  = (uintptr_t) sdev;
++        og->stage_size = ggml_backend_buffer_get_size(og->buf_stage);
++    }
+     {
+         void * ring_dev = host_alias(main, og->ring, sizeof(ggml_moe_og_ring));
+         if (ring_dev == nullptr) {
+@@ -184,6 +198,10 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
+     LLAMA_LOG_WARN("%s: [ONEGRAPH] on: decode lookups (<= 8 rows) on the GPU, misses copied by the GPU on the host worker's answer "
+             "(%d rows x %d experts, timeout %d ms, %.0f MiB host experts page-locked)\n", __func__, n_rows, n_expert, og->timeout_ms,
+             pinned_bytes/1048576.0);
++    if (og->stage_host) {
++        LLAMA_LOG_WARN("%s: [ONEGRAPH] RAM tier: %zu pinned tier runs read in place, other experts staged through %.0f MiB of "
++                "pinned mapped memory by the host worker\n", __func__, og->aliases.size(), og->stage_size/1048576.0);
++    }
+     return og.release();
+ }
+ 
+@@ -229,9 +247,14 @@ llama_moe_og::~llama_moe_og() {
+         LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags\n",
+                 (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load());
+     }
++    if (n_staged > 0 || n_stage_overflow > 0) {
++        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] RAM tier staging: %llu copies, %.1f MiB staged, %llu overflows\n",
++                (unsigned long long) n_staged, staged_bytes/1048576.0, (unsigned long long) n_stage_overflow);
++    }
+     for (void * p : pinned) {
+         unpin(p);
+     }
++    if (buf_stage)   { ggml_backend_buffer_free(buf_stage); }
+     if (buf_dev)     { ggml_backend_buffer_free(buf_dev); }
+     if (buf_pf_ring) { ggml_backend_buffer_free(buf_pf_ring); }
+     if (buf_ring)    { ggml_backend_buffer_free(buf_ring); }
+@@ -456,6 +479,8 @@ void llama_moe_og::run() {
+                 int32_t reason = 0;
+                 int32_t bad_k = -1, bad_v = 0;
+                 bool mapped = true;
++                size_t stage_off = 0;
++                bool staged = false;
+                 for (auto & c : copies) {
+                     if (c.src == 0 || c.dst == 0 || c.bytes == 0) {
+                         LLAMA_LOG_ERROR("%s: [ONEGRAPH] invalid copy source\n", __func__);
+@@ -464,6 +489,22 @@ void llama_moe_og::run() {
+                         break;
+                     }
+                     void * dev = map_alias(c.src, c.bytes);
++                    if (dev == nullptr && stage_host != nullptr) {
++                        // fork (RAMTIER): a source outside the tier: the worker copies it into the staging buffer
++                        const size_t off = (stage_off + 255) & ~(size_t) 255;
++                        if (off <= stage_size && c.bytes <= stage_size - off) {
++                            memcpy(stage_host + off, (const void *) (uintptr_t) c.src, (size_t) c.bytes);
++                            dev = (void *) (stage_dev + off);
++                            stage_off = off + (size_t) c.bytes;
++                            staged = true;
++                            n_staged++;
++                            staged_bytes += c.bytes;
++                        } else {
++                            n_stage_overflow++;
++                            LLAMA_LOG_ERROR("%s: [ONEGRAPH] RAM tier staging overflow (%llu bytes at %zu of %zu)\n", __func__,
++                                    (unsigned long long) c.bytes, off, stage_size);
++                        }
++                    }
+                     if (dev == nullptr) {
+                         LLAMA_LOG_ERROR("%s: [ONEGRAPH] copy source %p (%llu bytes) is not in a pinned expert range\n", __func__,
+                                 (const void *) (uintptr_t) c.src, (unsigned long long) c.bytes);
+@@ -473,6 +514,14 @@ void llama_moe_og::run() {
+                     }
+                     c.src = (uint64_t) (uintptr_t) dev;
+                 }
++                if (staged) {
++                    // the staged bytes must reach memory before the answer does (memcpy may use non-temporal stores,
++                    // which a release store does not order on x86)
++                    std::atomic_thread_fence(std::memory_order_seq_cst);
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++                    __builtin_ia32_sfence();
++#endif
++                }
+                 if (!mapped) {
+                     bad = true;
+                     reason |= 32;
+diff --git a/src/llama-moe-onegraph.h b/src/llama-moe-onegraph.h
+index 2ca32f7..a2a3707 100644
+--- a/src/llama-moe-onegraph.h
++++ b/src/llama-moe-onegraph.h
+@@ -39,9 +39,13 @@ struct llama_moe_og {
+     // nullptr-safe factory: returns nullptr (and logs why) if the device cannot run it
+     // pins: the host expert ranges the GPU copies from (page-locked read-only and mapped here)
+     // pf_k > 0 enables non-blocking async layer-ahead expert prefetch into bank tail slots
++    // stage_bytes > 0 (fork RAMTIER): pins holds only part of the host experts (the RAM tier, already registered, borrowed);
++    // a copy whose source is outside them is copied by the worker (CPU memcpy, no CUDA call) into a pinned mapped
++    // staging buffer of this size and the GPU reads it from there. Same bytes, so the same results.
+     static llama_moe_og * create(ggml_backend_t main, ggml_backend_buffer_type_t buft, int32_t n_expert, int32_t n_rows,
+                                  const std::vector<std::pair<void *, size_t>> & pins, serve_fn serve, snapshot_fn snapshot,
+-                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0);
++                                 int mode_val = llama_moe_og::mode(), int32_t pf_k = 0, int32_t pf_budget = 0,
++                                 size_t stage_bytes = 0);
+     ~llama_moe_og();
+ 
+     int active_mode() const { return mode_val; }
+@@ -85,6 +89,14 @@ private:
+     void (*pf_bind)(void *, void *) = nullptr;
+     std::vector<void *> pinned; // release tokens; each token releases exactly one registration
+     std::vector<og_alias> aliases; // sorted, immutable after create: the host worker maps copy sources
++    // fork (RAMTIER): staging for copy sources outside the pinned ranges. One buffer is enough: a lookup that needs
++    // copies holds the GPU until its answer is applied (k_moe_og_apply, compute stream), and the next lookup is
++    // published by a later kernel on that stream, so the worker never rewrites bytes the GPU has yet to read.
++    ggml_backend_buffer_t buf_stage = nullptr;
++    uint8_t * stage_host = nullptr;
++    uintptr_t stage_dev  = 0;
++    size_t    stage_size = 0;
++    uint64_t  n_staged = 0, staged_bytes = 0, n_stage_overflow = 0; // worker only; read after it joined
+     ggml_context * ctx_dev = nullptr;
+     ggml_backend_buffer_t buf_dev     = nullptr;
+     ggml_backend_buffer_t buf_ring    = nullptr;
+diff --git a/src/llama-moe-ramtier-plan.cpp b/src/llama-moe-ramtier-plan.cpp
+new file mode 100644
+index 0000000..840d492
+--- /dev/null
++++ b/src/llama-moe-ramtier-plan.cpp
+@@ -0,0 +1,196 @@
++// fork (RAMTIER): see llama-moe-ramtier-plan.h
++#include "llama-moe-ramtier-plan.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++
++bool llama_strp_parse(const void * data, size_t size, llama_strp_list & out, std::string & err) {
++    const char * list = (const char *) data;
++    uint32_t head[6] = {};
++    if (size < sizeof(head) || memcmp(list, "STRP", 4) != 0) {
++        char buf[128];
++        snprintf(buf, sizeof(buf), "is not a ranked STRP list (file is %zu bytes, no STRP header)", size);
++        err = buf;
++        return false;
++    }
++    memcpy(head, list, sizeof(head));
++    const uint32_t n_layer_list = head[2], n_expert_list = head[3], count = head[5];
++    const size_t n_slots = (size_t) n_layer_list*n_expert_list;
++    const size_t pair_bytes = sizeof(head) + (size_t) count*sizeof(uint32_t);
++    if (head[1] != 1 || n_layer_list == 0 || n_layer_list > 4096 || n_expert_list == 0 || n_expert_list > 4096 ||
++            count == 0 || count > head[4] || head[4] > n_slots ||
++            (size != pair_bytes && size != pair_bytes + n_slots*sizeof(uint32_t))) {
++        char buf[384];
++        snprintf(buf, sizeof(buf), "has a bad STRP header or size (%zu bytes; version %u, %u layers x %u experts, "
++            "%u listed): expected %zu bytes (4-byte pairs) or %zu bytes (pairs + per-slot rank table)", size, head[1],
++            n_layer_list, n_expert_list, count, pair_bytes, pair_bytes + n_slots*sizeof(uint32_t));
++        err = buf;
++        return false;
++    }
++    out.n_layer  = n_layer_list;
++    out.n_expert = n_expert_list;
++    out.rank.assign(n_slots, UINT32_MAX);
++    out.order.clear();
++    out.order.reserve(count);
++    for (uint32_t i = 0; i < count; ++i) {
++        uint32_t p;
++        memcpy(&p, list + sizeof(head) + (size_t) i*sizeof(p), sizeof(p));
++        const uint32_t il = p & 0xFFFF, e = p >> 16;
++        if (il >= n_layer_list || e >= n_expert_list || out.rank[(size_t) il*n_expert_list + e] != UINT32_MAX) {
++            char buf[160];
++            snprintf(buf, sizeof(buf), "entry %u (layer %u expert %u) is out of range or repeated", i, il, e);
++            err = buf;
++            return false;
++        }
++        out.rank[(size_t) il*n_expert_list + e] = i;
++        out.order.emplace_back(il, e);
++    }
++    if (size != pair_bytes) {
++        for (size_t i = 0; i < n_slots; ++i) {
++            uint32_t v;
++            memcpy(&v, list + pair_bytes + i*sizeof(v), sizeof(v));
++            if (v != out.rank[i]) {
++                char buf[128];
++                snprintf(buf, sizeof(buf), "per-slot rank table disagrees with its pair list at slot %zu", i);
++                err = buf;
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++std::vector<llama_ramtier_expert> llama_ramtier_rank(const std::vector<int32_t> & layers, int32_t n_expert,
++        const llama_strp_list * prof) {
++    std::vector<llama_ramtier_expert> out;
++    if (layers.empty() || n_expert <= 0) {
++        return out;
++    }
++    int32_t max_layer = 0;
++    for (int32_t il : layers) {
++        max_layer = std::max(max_layer, il);
++    }
++    // index of each layer in `layers`, -1 = not a tier layer (also dedups a repeated layer)
++    std::vector<int32_t> pos((size_t) max_layer + 1, -1);
++    std::vector<int32_t> uniq;
++    for (int32_t il : layers) {
++        if (il >= 0 && pos[il] < 0) {
++            pos[il] = (int32_t) uniq.size();
++            uniq.push_back(il);
++        }
++    }
++    std::vector<uint8_t> taken(uniq.size()*(size_t) n_expert, 0);
++    out.reserve(taken.size());
++    if (prof && prof->n_expert == (uint32_t) n_expert) {
++        for (const auto & le : prof->order) {
++            const int32_t il = (int32_t) le.first, e = (int32_t) le.second;
++            if (il > max_layer || pos[il] < 0 || e >= n_expert) {
++                continue;
++            }
++            uint8_t & t = taken[(size_t) pos[il]*n_expert + e];
++            if (!t) {
++                t = 1;
++                out.push_back({ il, e });
++            }
++        }
++    }
++    for (int32_t e = 0; e < n_expert; ++e) {
++        for (size_t i = 0; i < uniq.size(); ++i) {
++            if (!taken[i*(size_t) n_expert + e]) {
++                out.push_back({ uniq[i], e });
++            }
++        }
++    }
++    return out;
++}
++
++std::vector<llama_ramtier_run> llama_ramtier_merge(std::vector<llama_ramtier_run> ranges, size_t page) {
++    const uintptr_t mask = ~(uintptr_t) (page - 1);
++    for (auto & r : ranges) {
++        r.lo &= mask;
++        r.hi = (r.hi + page - 1) & mask;
++    }
++    std::sort(ranges.begin(), ranges.end(), [](const llama_ramtier_run & a, const llama_ramtier_run & b) {
++        return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
++    });
++    std::vector<llama_ramtier_run> merged;
++    for (const auto & r : ranges) {
++        if (r.hi <= r.lo) {
++            continue;
++        }
++        if (!merged.empty() && r.lo <= merged.back().hi) {
++            merged.back().hi   = std::max(merged.back().hi, r.hi);
++            merged.back().rank = std::min(merged.back().rank, r.rank);
++        } else {
++            merged.push_back(r);
++        }
++    }
++    std::stable_sort(merged.begin(), merged.end(), [](const llama_ramtier_run & a, const llama_ramtier_run & b) {
++        return a.rank != b.rank ? a.rank < b.rank : a.lo < b.lo;
++    });
++    return merged;
++}
++
++std::vector<llama_ramtier_run> llama_ramtier_split(const std::vector<llama_ramtier_run> & runs, size_t page, size_t max_bytes) {
++    if (max_bytes == 0) {
++        return runs;
++    }
++    const size_t step = std::max(page, max_bytes / page * page);
++    std::vector<llama_ramtier_run> out;
++    for (const auto & r : runs) {
++        for (uintptr_t lo = r.lo; lo < r.hi; lo += step) {
++            out.push_back({ lo, std::min<uintptr_t>(r.hi, lo + step), r.rank });
++        }
++    }
++    return out;
++}
++
++size_t llama_ramtier_headroom(size_t explicit_bytes, uint64_t limit) {
++    if (explicit_bytes > 0) {
++        return explicit_bytes;
++    }
++    constexpr uint64_t two_gib = 2ull << 30;
++    const uint64_t pct = limit / 20;
++    return (size_t) std::max(two_gib, pct);
++}
++
++size_t llama_ramtier_budget(size_t requested_bytes, size_t available, size_t headroom) {
++    const size_t room = available > headroom ? available - headroom : 0;
++    return std::min(requested_bytes, room);
++}
++
++bool llama_ramtier_may_pin(size_t avail_start, size_t avail_now, size_t pinned, size_t run_bytes, size_t headroom) {
++    const size_t by_start = avail_start > pinned ? avail_start - pinned : 0;
++    const size_t avail = std::min(by_start, avail_now);
++    return avail >= headroom && run_bytes <= avail - headroom;
++}
++
++bool llama_ramtier_parse_mib(const char * value, size_t & bytes) {
++    if (!value) {
++        return false;
++    }
++    if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++        bytes = 0;
++        return true;
++    }
++    if (strcmp(value, "auto") == 0) {
++        bytes = SIZE_MAX;
++        return true;
++    }
++    if (!*value) {
++        return false;
++    }
++    unsigned long long mib = 0;
++    for (const char * c = value; *c; ++c) {
++        if (*c < '0' || *c > '9') {
++            return false;
++        }
++        mib = mib*10 + (unsigned long long) (*c - '0');
++        if (mib > (1ull << 24)) { // 16 TiB
++            return false;
++        }
++    }
++    bytes = (size_t) mib << 20;
++    return true;
++}
+diff --git a/src/llama-moe-ramtier-plan.h b/src/llama-moe-ramtier-plan.h
+new file mode 100644
+index 0000000..2e3eda4
+--- /dev/null
++++ b/src/llama-moe-ramtier-plan.h
+@@ -0,0 +1,89 @@
++#pragma once
++
++// fork (RAMTIER): the pure planning half of the hot-expert RAM tier (llama-moe-ramtier.h). No ggml, no CUDA, no
++// logging: ranking, selection, page-run merging and the budget arithmetic, so tests/test-moe-ramtier.cpp can check
++// them on the CPU. Also the one STRP ranked-list parser (shared with LLAMA_MOE_BANK_KEEP in llama-model-loader.cpp).
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++// A ranked STRP list: u32 header[6] = { "STRP", version 1, n_layer, n_expert, n_slots_listed_max, count }, then count
++// u32 entries layer | expert << 16, best first, optionally followed by a u32 per (layer, expert) slot holding that
++// slot's list position (UINT32_MAX when unlisted). Both forms are accepted, anything else is refused with a reason.
++struct llama_strp_list {
++    uint32_t n_layer  = 0;
++    uint32_t n_expert = 0;
++    std::vector<uint32_t> rank;                    // [n_layer*n_expert] list position, UINT32_MAX = unlisted
++    std::vector<std::pair<uint32_t, uint32_t>> order; // (layer, expert), best first
++};
++
++// Parse an STRP file image. On failure returns false and a reason in err (no prefix: the caller names the file).
++bool llama_strp_parse(const void * data, size_t size, llama_strp_list & out, std::string & err);
++
++struct llama_ramtier_expert {
++    int32_t layer;
++    int32_t expert;
++};
++
++// Every (layer, expert) of the given layers, hottest first: the profile's order (entries of other layers or out of
++// range are ignored), then the unlisted experts round-robin across the layers (expert 0 of every layer, then expert 1,
++// ...). prof may be nullptr (pure round-robin). layers are visited in the given order.
++std::vector<llama_ramtier_expert> llama_ramtier_rank(const std::vector<int32_t> & layers, int32_t n_expert,
++        const llama_strp_list * prof);
++
++// Walk the ranking from position skip and take experts while their bytes fit the budget. bytes_of(layer) is the size
++// of one expert of that layer (gate + up + down, or gate_up + down); the walk stops at the first expert that does not
++// fit, so the taken set is always a prefix of the ranking (after skip). Returns the taken experts, total in *taken_bytes.
++template <typename BytesOf>
++std::vector<llama_ramtier_expert> llama_ramtier_select(const std::vector<llama_ramtier_expert> & ranked, size_t skip,
++        size_t budget, BytesOf bytes_of, size_t * taken_bytes) {
++    std::vector<llama_ramtier_expert> out;
++    size_t used = 0;
++    for (size_t i = skip; i < ranked.size(); ++i) {
++        const size_t b = bytes_of(ranked[i].layer);
++        if (b == 0) {
++            continue;
++        }
++        if (b > budget - used) {
++            break;
++        }
++        used += b;
++        out.push_back(ranked[i]);
++    }
++    if (taken_bytes) {
++        *taken_bytes = used;
++    }
++    return out;
++}
++
++// One byte range to page-lock, with the best (lowest) rank of the experts it holds.
++struct llama_ramtier_run {
++    uintptr_t lo;
++    uintptr_t hi;
++    uint32_t  rank;
++};
++
++// Page-align every range outward, merge the ranges that overlap or touch (a page is never registered twice), and
++// return the runs ordered by their best rank (ties: by address), so the hottest run is pinned first.
++std::vector<llama_ramtier_run> llama_ramtier_merge(std::vector<llama_ramtier_run> ranges, size_t page);
++
++// Split runs larger than max_bytes at page boundaries (keeps each registration small enough that the RAM floor is
++// re-checked often). max_bytes 0 = no split. Order and ranks are kept.
++std::vector<llama_ramtier_run> llama_ramtier_split(const std::vector<llama_ramtier_run> & runs, size_t page, size_t max_bytes);
++
++// The headroom the tier leaves free: explicit (bytes > 0) or max(2 GiB, 5% of limit); limit 0 = unknown -> 2 GiB.
++size_t llama_ramtier_headroom(size_t explicit_bytes, uint64_t limit);
++
++// The tier budget. requested_bytes: SIZE_MAX = auto (everything above the headroom), else the explicit size, which is
++// still clamped to what is available above the headroom. 0 when nothing is available.
++size_t llama_ramtier_budget(size_t requested_bytes, size_t available, size_t headroom);
++
++// Whether one more run of run_bytes may be pinned: the RAM still free above the headroom, by the lower of the start
++// figure minus what was pinned since (pinning page-cache pages does not lower MemAvailable) and the figure now.
++bool llama_ramtier_may_pin(size_t avail_start, size_t avail_now, size_t pinned, size_t run_bytes, size_t headroom);
++
++// The option value: "off" / "0" -> 0, "auto" -> SIZE_MAX, a positive MiB count -> bytes. false on anything else.
++bool llama_ramtier_parse_mib(const char * value, size_t & bytes);
+diff --git a/src/llama-moe-ramtier.cpp b/src/llama-moe-ramtier.cpp
+new file mode 100644
+index 0000000..c7a6830
+--- /dev/null
++++ b/src/llama-moe-ramtier.cpp
+@@ -0,0 +1,458 @@
++// fork (RAMTIER): see llama-moe-ramtier.h
++#include "llama-moe-ramtier.h"
++#include "llama-moe-ramtier-plan.h"
++
++#include "llama-impl.h"
++#include "llama-model.h"
++#include "llama-moe-arena.h"
++#include "llama-moe-nvme.h"
++
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <string>
++#include <vector>
++
++#ifdef __linux__
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++namespace {
++
++ggml_backend_reg_t ramtier_cuda_reg() {
++    return ggml_backend_reg_by_name("CUDA");
++}
++
++size_t ramtier_env_mib(const char * name, size_t def) {
++    const char * v = getenv(name);
++    size_t b = 0;
++    if (!v || !*v) {
++        return def;
++    }
++    if (!llama_ramtier_parse_mib(v, b) || b == SIZE_MAX) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] %s='%s' is not a MiB count; ignored\n", __func__, name, v);
++        return def;
++    }
++    return b;
++}
++
++#ifdef __linux__
++long long ramtier_status_kb(const char * key) {
++    std::ifstream f("/proc/self/status");
++    std::string line;
++    const size_t n = strlen(key);
++    while (std::getline(f, line)) {
++        if (line.compare(0, n, key) == 0) {
++            return atoll(line.c_str() + n);
++        }
++    }
++    return -1;
++}
++
++// the file mapping of /proc/self/maps that holds addr: its start, file offset and path ("" if anonymous / not found)
++struct ramtier_map_entry {
++    uintptr_t lo = 0, hi = 0;
++    unsigned long long off = 0;
++    std::string path;
++};
++
++bool ramtier_find_map(uintptr_t addr, ramtier_map_entry & out) {
++    std::ifstream f("/proc/self/maps");
++    std::string line;
++    while (std::getline(f, line)) {
++        unsigned long lo = 0, hi = 0, inode = 0;
++        char perms[8] = {}, dev[16] = {};
++        unsigned long long off = 0;
++        int pos = 0;
++        if (sscanf(line.c_str(), "%lx-%lx %7s %llx %15s %lu %n", &lo, &hi, perms, &off, dev, &inode, &pos) >= 6 &&
++                addr >= lo && addr < hi) {
++            out.lo = lo;
++            out.hi = hi;
++            out.off = off;
++            out.path = inode != 0 && pos > 0 && (size_t) pos < line.size() ? line.substr(pos) : std::string();
++            return !out.path.empty() && out.path[0] == '/';
++        }
++    }
++    return false;
++}
++#endif
++
++struct ramtier_layer {
++    int32_t il;
++    int64_t n_expert;
++    std::vector<const ggml_tensor *> t; // gate_up / gate / up / down
++    size_t expert_bytes = 0;            // one expert over all tensors (the pinned bytes)
++    size_t expert_stride_bytes = 0;     // sum of nb[2] (what one copy of the expert reads at most)
++    bool mapped = true;                 // every tensor lies in a model file mapping
++};
++
++}
++
++llama_moe_ramtier_state::~llama_moe_ramtier_state() {
++    if (runs.empty()) {
++        return;
++    }
++    ggml_backend_reg_t reg = ramtier_cuda_reg();
++    if (!reg) {
++        return;
++    }
++    auto unpin_batch = (void (*)(void * const *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin_batch");
++    if (unpin_batch) {
++        std::vector<void *> ptrs;
++        ptrs.reserve(runs.size());
++        for (const auto & r : runs) {
++            ptrs.push_back(r.first);
++        }
++        unpin_batch(ptrs.data(), ptrs.size());
++        return;
++    }
++    auto unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unpin");
++    for (const auto & r : runs) {
++        if (unpin) {
++            unpin(r.first);
++        }
++    }
++}
++
++bool llama_moe_ramtier_requested() {
++#ifdef __linux__
++    size_t b = 0;
++    return llama_ramtier_parse_mib(getenv("LLAMA_MOE_RAMTIER_MIB"), b) && b != 0;
++#else
++    return false;
++#endif
++}
++
++const llama_moe_ramtier_state * llama_moe_ramtier_get(const llama_model & model) {
++    const auto p = std::static_pointer_cast<llama_moe_ramtier_state>(model.moe_ramtier());
++    return p && p->active() ? p.get() : nullptr;
++}
++
++void llama_moe_ramtier_prepare(const llama_model & model, size_t ink_cache_bytes) {
++    if (model.moe_ramtier() || model.hparams.n_expert == 0) {
++        return; // decided once per model
++    }
++    const char * req_env = getenv("LLAMA_MOE_RAMTIER_MIB");
++    size_t requested = 0;
++    if (!req_env || !*req_env) {
++        return;
++    }
++    if (!llama_ramtier_parse_mib(req_env, requested)) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] --moe-ram-mib '%s' is not N, auto or off; the tier is off\n", __func__, req_env);
++        return;
++    }
++    if (requested == 0) {
++        return;
++    }
++    // from here on the decision is final for this model, whatever it is
++    auto state = std::make_shared<llama_moe_ramtier_state>();
++    model.moe_ramtier_set(state);
++#ifndef __linux__
++    LLAMA_LOG_WARN("%s: [RAMTIER] off: Linux only\n", __func__);
++    GGML_UNUSED(ink_cache_bytes);
++    return;
++#else
++    const int64_t t0 = ggml_time_us();
++    ggml_backend_reg_t reg = ramtier_cuda_reg();
++    auto pin_ro      = reg ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin_ro") : nullptr;
++    auto pin_rw      = reg ? (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin") : nullptr;
++    auto is_unpinned = reg ? (bool (*)(const void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_is_unpinned") : nullptr;
++    if (!pin_ro || !pin_rw || !is_unpinned) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] off: no CUDA backend with host registration\n", __func__);
++        return;
++    }
++    if (llama_moe_nvme_enabled()) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] off: the NVMe tier (LLAMA_MOE_NVME_TIER=1) owns the host experts\n", __func__);
++        return;
++    }
++    if (ramtier_status_kb("VmLck:") > 0) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] off: the model is mlocked (every page is resident already)\n", __func__);
++        return;
++    }
++
++    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
++    const auto maps = model.mapped_ranges();
++    auto in_mapping = [&](uintptr_t lo, uintptr_t hi) {
++        for (const auto & m : maps) {
++            const uintptr_t a = (uintptr_t) m.first;
++            if (lo >= a && hi <= a + m.second) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    // the host expert layers. Deliberately not the NVMe tier's filter (extra / view / contiguity): the tier only
++    // needs the expert bytes at data + e*nb[2] to be plain host memory nobody page-locked yet. Rejections are counted
++    // by reason and logged, so a configuration where no layer qualifies says why.
++    enum { R_NULL, R_NOT_HOST, R_REPACK, R_LAYOUT, R_PINNED, R_N };
++    static const char * const r_name[R_N] = { "no data/buffer", "not host memory", "CPU-repacked", "expert layout",
++                                              "already page-locked" };
++    size_t rej[R_N] = {};
++    std::vector<ramtier_layer> layers;
++    std::vector<const ggml_tensor *> seen;
++    int32_t n_expert = 0;
++    for (int32_t il = 0; il < (int32_t) model.layers.size(); ++il) {
++        const auto & layer = model.layers[il];
++        ramtier_layer L;
++        L.il = il;
++        L.n_expert = -1;
++        int reason = -1;
++        for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
++            if (t == nullptr) {
++                continue;
++            }
++            const size_t row_bytes = (size_t) t->nb[1]*(size_t) t->ne[1];
++            if (t->data == nullptr || t->buffer == nullptr) {
++                reason = R_NULL;
++            } else if (!ggml_backend_buffer_is_host(t->buffer)) {
++                reason = R_NOT_HOST;
++            } else if (const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
++                    strstr(bname, "REPACK") || strstr(bname, "AMX") || strstr(bname, "KLEIDI")) {
++                reason = R_REPACK; // a CPU-only layout the GPU never uploads
++            } else if (strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)), "_Host")) {
++                reason = R_PINNED; // a pinned host buffer (cudaMallocHost)
++            } else if (t->ne[3] != 1 || t->ne[2] <= 0 || row_bytes == 0 || row_bytes > (size_t) t->nb[2] ||
++                    (L.n_expert >= 0 && L.n_expert != t->ne[2])) {
++                reason = R_LAYOUT;
++            } else if (!is_unpinned(t->data, (size_t) (t->ne[2] - 1)*t->nb[2] + row_bytes)) {
++                reason = R_PINNED;
++            }
++            if (reason >= 0) {
++                break;
++            }
++            L.n_expert = t->ne[2];
++            L.t.push_back(t);
++            L.expert_bytes += row_bytes;
++            L.expert_stride_bytes += (size_t) t->nb[2];
++            const uintptr_t lo = (uintptr_t) t->data;
++            L.mapped = L.mapped && in_mapping(lo, lo + (size_t) (t->ne[2] - 1)*t->nb[2] + row_bytes);
++        }
++        if (L.t.empty() && reason < 0) {
++            continue; // a dense layer
++        }
++        if (reason >= 0) {
++            rej[reason]++;
++            continue;
++        }
++        if (std::find(seen.begin(), seen.end(), L.t.front()) != seen.end()) {
++            continue; // a looped visit of a layer already listed
++        }
++        seen.push_back(L.t.front());
++        if (n_expert == 0) {
++            n_expert = (int32_t) L.n_expert;
++        } else if (n_expert != (int32_t) L.n_expert) {
++            rej[R_LAYOUT]++;
++            continue;
++        }
++        layers.push_back(std::move(L));
++    }
++    if (layers.empty()) {
++        const bool pinned_all = rej[R_PINNED] > 0 && rej[R_NULL] + rej[R_NOT_HOST] + rej[R_REPACK] + rej[R_LAYOUT] == 0;
++        LLAMA_LOG_WARN("%s: [RAMTIER] off: %s (layers rejected: %zu %s, %zu %s, %zu %s, %zu %s, %zu %s)\n", __func__,
++                pinned_all ? "the host experts are already page-locked (MoE arena / PINHOST / LLAMA_INK_HOST_PIN)"
++                           : "no host expert layer qualifies",
++                rej[R_NULL], r_name[R_NULL], rej[R_NOT_HOST], r_name[R_NOT_HOST], rej[R_REPACK], r_name[R_REPACK],
++                rej[R_LAYOUT], r_name[R_LAYOUT], rej[R_PINNED], r_name[R_PINNED]);
++        return;
++    }
++
++    if (rej[R_NULL] + rej[R_NOT_HOST] + rej[R_REPACK] + rej[R_LAYOUT] + rej[R_PINNED] > 0) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] %zu expert layers qualify; skipped: %zu %s, %zu %s, %zu %s, %zu %s, %zu %s\n", __func__,
++                layers.size(), rej[R_NULL], r_name[R_NULL], rej[R_NOT_HOST], r_name[R_NOT_HOST], rej[R_REPACK],
++                r_name[R_REPACK], rej[R_LAYOUT], r_name[R_LAYOUT], rej[R_PINNED], r_name[R_PINNED]);
++    }
++    // ranking: the STRP profile, else round-robin
++    std::vector<int32_t> ils;
++    std::map<int32_t, size_t> layer_idx;
++    size_t total_expert_bytes = 0, max_expert_bytes = 0;
++    for (size_t i = 0; i < layers.size(); ++i) {
++        ils.push_back(layers[i].il);
++        layer_idx[layers[i].il] = i;
++        total_expert_bytes += layers[i].expert_bytes*(size_t) layers[i].n_expert;
++        max_expert_bytes = std::max(max_expert_bytes, layers[i].expert_stride_bytes);
++    }
++    llama_strp_list prof;
++    const char * rank_src = "round-robin (no profile)";
++    std::string rank_src_buf;
++    if (const char * path = getenv("GGML_MOE_CACHE_PROFILE_LOAD"); path && *path) {
++        std::ifstream f(path, std::ios::binary);
++        std::vector<char> img((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++        std::string err;
++        if (llama_strp_parse(img.data(), img.size(), prof, err) && prof.n_expert == (uint32_t) n_expert) {
++            rank_src_buf = std::string("profile ") + path;
++            rank_src = rank_src_buf.c_str();
++        } else {
++            if (err.empty()) {
++                err = "has " + std::to_string(prof.n_expert) + " experts per layer, the model " + std::to_string(n_expert);
++            }
++            LLAMA_LOG_WARN("%s: [RAMTIER] profile %s %s; ranking round-robin across layers\n", __func__, path, err.c_str());
++            prof = llama_strp_list();
++        }
++    }
++    const auto ranked = llama_ramtier_rank(ils, n_expert, prof.order.empty() ? nullptr : &prof);
++    const size_t avg_expert = std::max<size_t>(1, total_expert_bytes / std::max<size_t>(1, ranked.size()));
++    if (const char * dev_mib = getenv("LLAMA_MOE_CACHE_DEV_MIB"); dev_mib && *dev_mib && ink_cache_bytes > 0) {
++        // --moe-cache-dev-mib: the context passes a placeholder size, the list holds the real per-GPU budgets
++        double total = 0;
++        for (const char * p = dev_mib; *p;) {
++            char * end = nullptr;
++            const double v = strtod(p, &end);
++            if (end == p) {
++                break;
++            }
++            total += v;
++            p = *end == ',' ? end + 1 : end;
++        }
++        ink_cache_bytes = (size_t) (total*1048576.0);
++    }
++    size_t skip = ink_cache_bytes / avg_expert;
++    if (const char * s = getenv("LLAMA_MOE_RAMTIER_SKIP"); s && *s) {
++        skip = (size_t) strtoull(s, nullptr, 10);
++    }
++    skip = std::min(skip, ranked.size());
++
++    // budget
++    const uint64_t limit = llama_moe_arena::total_memory();
++    const size_t headroom = llama_ramtier_headroom(ramtier_env_mib("LLAMA_MOE_RAMTIER_HEADROOM_MIB", 0), limit);
++    const size_t avail0 = llama_moe_arena::available_memory();
++    const size_t budget = avail0 > 1 ? llama_ramtier_budget(requested, avail0, headroom) : 0;
++    size_t sel_bytes = 0;
++    const auto sel = llama_ramtier_select(ranked, skip, budget,
++            [&](int32_t il) { return layers[layer_idx[il]].expert_bytes; }, &sel_bytes);
++    const double GiB = 1073741824.0;
++    if (sel.empty()) {
++        LLAMA_LOG_WARN("%s: [RAMTIER] off: budget %.2f GiB (%s, available %.1f GiB, headroom %.1f GiB) holds no expert "
++                "past the %zu the VRAM cache keeps\n", __func__, budget/GiB, requested == SIZE_MAX ? "auto" : "requested",
++                avail0/GiB, headroom/GiB, skip);
++        return;
++    }
++
++    // ranges: gate + up + down of each expert, rank = position in the selection
++    std::vector<llama_ramtier_run> ranges;
++    ranges.reserve(sel.size()*3);
++    bool all_mapped = true;
++    for (size_t i = 0; i < sel.size(); ++i) {
++        const ramtier_layer & L = layers[layer_idx[sel[i].layer]];
++        all_mapped = all_mapped && L.mapped;
++        for (const ggml_tensor * t : L.t) {
++            const uintptr_t lo = (uintptr_t) t->data + (uintptr_t) sel[i].expert*(uintptr_t) t->nb[2];
++            ranges.push_back({ lo, lo + (uintptr_t) t->nb[1]*(uintptr_t) t->ne[1], (uint32_t) i });
++        }
++    }
++    const auto runs = llama_ramtier_split(llama_ramtier_merge(std::move(ranges), page), page, size_t(512) << 20);
++
++    // FILL_SPLIT: copies whose source mixes pinned and pageable pages are split at the registration boundaries
++    // instead of bounced (ggml-cuda moe-cache.cu). An explicit setting wins.
++    if (const char * fs = getenv("GGML_MOE_CACHE_FILL_SPLIT"); fs && *fs) {
++        if (strcmp(fs, "1") != 0) {
++            LLAMA_LOG_WARN("%s: [RAMTIER] GGML_MOE_CACHE_FILL_SPLIT=%s kept: mixed pinned/pageable fills will bounce\n", __func__, fs);
++        }
++    } else {
++        setenv("GGML_MOE_CACHE_FILL_SPLIT", "1", 0);
++    }
++
++    // pin, hottest run first. Read-only in place on file pages; if the driver refuses that, remap the run private
++    // writable in place (same bytes) and pin it writable. Anonymous experts (--load-mode none) pin writable in place.
++    bool remap_mode = false;
++    bool stopped_floor = false, stopped_error = false;
++    size_t pinned = 0, n_overlap = 0, processed = 0;
++    size_t avail_now = avail0;
++    size_t since_check = 0;
++    std::map<std::string, int> fds;
++    for (const auto & r : runs) {
++        const size_t bytes = r.hi - r.lo;
++        if (since_check >= (size_t(256) << 20) || since_check == 0) {
++            avail_now = llama_moe_arena::available_memory();
++            since_check = 0;
++        }
++        if (!llama_ramtier_may_pin(avail0, avail_now, pinned, bytes, headroom)) {
++            stopped_floor = true;
++            break;
++        }
++        void * p = (void *) r.lo;
++        if (!is_unpinned(p, bytes)) {
++            n_overlap++; // someone registered these pages meanwhile (another tier user): leave them
++            processed++;
++            continue;
++        }
++        const bool file = in_mapping(r.lo, r.hi);
++        bool ok = false;
++        if (!file) {
++            ok = pin_rw(p, bytes);
++        } else if (!remap_mode) {
++            ok = pin_ro(p, bytes);
++            if (!ok) {
++                LLAMA_LOG_WARN("%s: [RAMTIER] read-only registration refused: remapping the tier private-writable in place\n", __func__);
++                remap_mode = true;
++            }
++        }
++        if (!ok && file && remap_mode) {
++            ramtier_map_entry me;
++            if (!ramtier_find_map(r.lo, me) || r.hi > me.hi) {
++                LLAMA_LOG_WARN("%s: [RAMTIER] cannot find the file behind %p; stopping\n", __func__, p);
++                stopped_error = true;
++                break;
++            }
++            auto fit = fds.find(me.path);
++            if (fit == fds.end()) {
++                fit = fds.emplace(me.path, open(me.path.c_str(), O_RDONLY | O_CLOEXEC)).first;
++            }
++            const int fd = fit->second;
++            const off_t off = (off_t) (me.off + (r.lo - me.lo));
++            if (fd < 0 || mmap(p, bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, off) == MAP_FAILED) {
++                LLAMA_LOG_WARN("%s: [RAMTIER] private remap of %s failed: %s; stopping\n", __func__, me.path.c_str(), strerror(errno));
++                stopped_error = true;
++                break;
++            }
++            ok = pin_rw(p, bytes);
++            if (ok) {
++                posix_fadvise(fd, off, (off_t) bytes, POSIX_FADV_DONTNEED); // the private copy is what is read now
++            }
++        }
++        if (!ok) {
++            stopped_error = true;
++            break;
++        }
++        state->runs.emplace_back(p, bytes);
++        pinned += bytes;
++        since_check += bytes;
++        processed++;
++    }
++    for (const auto & f : fds) {
++        if (f.second >= 0) {
++            close(f.second);
++        }
++    }
++    state->pinned_bytes = pinned;
++    state->max_expert_bytes = max_expert_bytes;
++    state->writable_remap = remap_mode;
++    // an expert's ranges sit in runs of rank <= its own and the runs went hottest first: the experts ranked below the
++    // first run not done are all pinned
++    if (!state->runs.empty()) {
++        state->n_experts = processed < runs.size() ? (size_t) runs[processed].rank : sel.size();
++    }
++    const char * og = getenv("LLAMA_MOE_ONEGRAPH");
++    LLAMA_LOG_WARN("%s: [RAMTIER] %s: %zu experts, %.2f GiB page-locked in %zu runs (%s%s) of %.2f GiB host experts; "
++            "ranking %s, %zu top experts left to the VRAM cache; budget %.2f GiB (%s), available %.1f GiB, headroom %.1f GiB%s%s; "
++            "ONEGRAPH %s; %.0f ms\n", __func__, state->active() ? "on" : "off", state->n_experts, pinned/GiB, state->runs.size(),
++            remap_mode ? "private remap, writable" : all_mapped ? "file pages, read-only, in place" : "in place",
++            n_overlap ? ", some runs already pinned elsewhere" : "", total_expert_bytes/GiB, rank_src, skip, budget/GiB,
++            requested == SIZE_MAX ? "auto" : "requested", avail0/GiB, headroom/GiB,
++            stopped_floor ? "; stopped at the RAM floor" : "", stopped_error ? "; stopped on a registration error" : "",
++            og && *og ? (atoi(og) == 1 ? "on (tier runs + staging)" : atoi(og) == 2 ? "pin-only diagnostic" : "off")
++                      : "model default (tier runs + staging if on)",
++            (ggml_time_us() - t0)/1000.0);
++#endif
++}
+diff --git a/src/llama-moe-ramtier.h b/src/llama-moe-ramtier.h
+new file mode 100644
+index 0000000..0f99757
+--- /dev/null
++++ b/src/llama-moe-ramtier.h
+@@ -0,0 +1,49 @@
++#pragma once
++
++// fork (RAMTIER): hot-expert RAM tier. Off by default.
++//
++// --moe-ram-mib N|auto|off (LLAMA_ARG_MOE_RAM_MIB; internally LLAMA_MOE_RAMTIER_MIB) page-locks the hottest host
++// experts that the VRAM cache does not hold IN PLACE (cudaHostRegister, read-only on the model's file mapping), so
++// their cache misses upload by DMA and the page cache can never drop them. The experts are ranked by the STRP profile
++// (--moe-profile / GGML_MOE_CACHE_PROFILE_LOAD), else round-robin across the layers; the gate/up/down of one expert
++// are pinned together; the first K ranked experts (K = INK cache bytes / expert bytes, LLAMA_MOE_RAMTIER_SKIP
++// overrides) are skipped as the VRAM cache holds them. auto = the RAM available (cgroup-aware) minus the headroom,
++// --moe-ram-headroom-mib (default max(2 GiB, 5% of the RAM limit)); an explicit N is clamped to the same figure and
++// the floor is re-checked while pinning. No tensor pointer changes: every reader still computes w->data + e*nb[2],
++// so the bytes (and the outputs) are the same as without the tier. Only page residency and the copy engine path change.
++// If read-only registration is refused, the run is remapped private-writable in place (same bytes, COW), pinned
++// writable and its file pages dropped from the page cache.
++// Not with: the pinned MoE arena, PINHOST / LLAMA_INK_HOST_PIN (their experts are already page-locked), the NVMe tier,
++// an mlocked model. Linux only. Decided once per model; an MTP or drafter context sharing the model reuses it.
++
++#include <cstddef>
++#include <memory>
++#include <utility>
++#include <vector>
++
++struct llama_model;
++
++struct llama_moe_ramtier_state {
++    std::vector<std::pair<void *, size_t>> runs; // the registrations, unpinned at model teardown
++    size_t pinned_bytes     = 0;
++    size_t max_expert_bytes = 0; // largest one-expert size (all its tensors) over the tier layers
++    size_t n_experts        = 0;
++    bool   writable_remap   = false;
++
++    llama_moe_ramtier_state() = default;
++    llama_moe_ramtier_state(const llama_moe_ramtier_state &) = delete;
++    llama_moe_ramtier_state & operator=(const llama_moe_ramtier_state &) = delete;
++    ~llama_moe_ramtier_state();
++
++    bool active() const { return !runs.empty(); }
++};
++
++// true when --moe-ram-mib asks for a tier (any value but off/0); Linux only
++bool llama_moe_ramtier_requested();
++
++// once per model, after the model's host experts are final (after llama_ink_host_prepare) and before the MoE cache is
++// built (ONEGRAPH borrows the tier's registrations). ink_cache_bytes: the INK MoE cache budget, for the VRAM skip.
++void llama_moe_ramtier_prepare(const llama_model & model, size_t ink_cache_bytes);
++
++// the model's tier, nullptr when it is off or was never prepared
++const llama_moe_ramtier_state * llama_moe_ramtier_get(const llama_model & model);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 293a30f..60e2327 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -187,6 +187,7 @@ llama_build_and_test(test-kld-topk.cpp)
+ target_include_directories(test-kld-topk PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
+ llama_build_and_test(test-pass-scale.cpp) # [LOOPSCALE] per-pass expert row scales, absent = same graph
+ llama_build_and_test(test-expmix.cpp) # [EXPMIX] hot/cold expert banks = the one-bank bits
++llama_build_and_test(test-moe-ramtier.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-ramtier-plan.cpp) # [RAMTIER] ranking, selection, page runs, budget (CPU only)
+ llama_build_and_test(test-gdn-prefix-lanes.cpp LABEL "turbo") # [TAG_GDN_REPLAY_LANES] per-lane prefix mask
+ llama_build_and_test(test-sjkvarn-codec.cpp LABEL "turbo")
+ target_include_directories(test-sjkvarn-codec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+diff --git a/tests/test-moe-ramtier.cpp b/tests/test-moe-ramtier.cpp
+new file mode 100644
+index 0000000..ea48d0c
+--- /dev/null
++++ b/tests/test-moe-ramtier.cpp
+@@ -0,0 +1,215 @@
++// fork (RAMTIER): CPU-only checks of the hot-expert RAM tier planning (src/llama-moe-ramtier-plan.h): STRP parsing,
++// ranking (profile, then round-robin fallback), budget selection, page-run merging and splitting, and the budget clamp.
++
++#include "../src/llama-moe-ramtier-plan.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static int n_fail = 0;
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); n_fail++; } } while (0)
++
++static std::vector<char> make_strp(uint32_t n_layer, uint32_t n_expert, const std::vector<std::pair<uint32_t, uint32_t>> & order,
++        bool with_table) {
++    const uint32_t head[6] = { 0, 1, n_layer, n_expert, n_layer*n_expert, (uint32_t) order.size() };
++    std::vector<char> out(sizeof(head));
++    memcpy(out.data(), head, sizeof(head));
++    memcpy(out.data(), "STRP", 4);
++    for (const auto & le : order) {
++        const uint32_t p = le.first | le.second << 16;
++        out.insert(out.end(), (const char *) &p, (const char *) &p + 4);
++    }
++    if (with_table) {
++        std::vector<uint32_t> rank((size_t) n_layer*n_expert, UINT32_MAX);
++        for (size_t i = 0; i < order.size(); ++i) {
++            rank[(size_t) order[i].first*n_expert + order[i].second] = (uint32_t) i;
++        }
++        out.insert(out.end(), (const char *) rank.data(), (const char *) (rank.data() + rank.size()));
++    }
++    return out;
++}
++
++static void test_strp() {
++    const std::vector<std::pair<uint32_t, uint32_t>> order = { {1, 3}, {0, 0}, {2, 1} };
++    for (bool table : { false, true }) {
++        auto img = make_strp(3, 4, order, table);
++        llama_strp_list l;
++        std::string err;
++        CHECK(llama_strp_parse(img.data(), img.size(), l, err));
++        CHECK(l.n_layer == 3 && l.n_expert == 4);
++        CHECK(l.order.size() == 3 && l.order[0].first == 1 && l.order[0].second == 3);
++        CHECK(l.rank[1*4 + 3] == 0 && l.rank[0] == 1 && l.rank[2*4 + 1] == 2 && l.rank[5] == UINT32_MAX);
++    }
++    {
++        llama_strp_list l;
++        std::string err;
++        const char junk[32] = "NOPE";
++        CHECK(!llama_strp_parse(junk, sizeof(junk), l, err) && err.find("STRP") != std::string::npos);
++        CHECK(!llama_strp_parse(nullptr, 0, l, err));
++    }
++    {
++        // repeated entry
++        auto img = make_strp(3, 4, { {0, 1}, {0, 1} }, false);
++        llama_strp_list l;
++        std::string err;
++        CHECK(!llama_strp_parse(img.data(), img.size(), l, err) && err.find("repeated") != std::string::npos);
++    }
++    {
++        // truncated
++        auto img = make_strp(3, 4, order, false);
++        img.pop_back();
++        llama_strp_list l;
++        std::string err;
++        CHECK(!llama_strp_parse(img.data(), img.size(), l, err));
++    }
++    {
++        // table that disagrees with the pairs
++        auto img = make_strp(3, 4, order, true);
++        uint32_t bad = 7;
++        memcpy(img.data() + img.size() - 4, &bad, 4);
++        llama_strp_list l;
++        std::string err;
++        CHECK(!llama_strp_parse(img.data(), img.size(), l, err) && err.find("disagrees") != std::string::npos);
++    }
++}
++
++static void test_rank() {
++    // round-robin fallback: expert 0 of every layer, then expert 1, ...
++    {
++        auto r = llama_ramtier_rank({ 0, 2, 5 }, 3, nullptr);
++        CHECK(r.size() == 9);
++        const int32_t want[9][2] = { {0,0},{2,0},{5,0},{0,1},{2,1},{5,1},{0,2},{2,2},{5,2} };
++        for (int i = 0; i < 9 && i < (int) r.size(); ++i) {
++            CHECK(r[i].layer == want[i][0] && r[i].expert == want[i][1]);
++        }
++    }
++    // profile first (entries of non-tier layers skipped), then the rest round-robin, every pair exactly once
++    {
++        auto img = make_strp(6, 3, { {5, 2}, {1, 0}, {0, 1}, {2, 2} }, false);
++        llama_strp_list l;
++        std::string err;
++        CHECK(llama_strp_parse(img.data(), img.size(), l, err));
++        auto r = llama_ramtier_rank({ 0, 2, 5 }, 3, &l);
++        CHECK(r.size() == 9);
++        CHECK(r[0].layer == 5 && r[0].expert == 2);
++        CHECK(r[1].layer == 0 && r[1].expert == 1);
++        CHECK(r[2].layer == 2 && r[2].expert == 2);
++        CHECK(r[3].layer == 0 && r[3].expert == 0); // fallback starts
++        std::vector<int> seen(6*3, 0);
++        for (const auto & x : r) {
++            seen[x.layer*3 + x.expert]++;
++        }
++        for (int il : { 0, 2, 5 }) {
++            for (int e = 0; e < 3; ++e) {
++                CHECK(seen[il*3 + e] == 1);
++            }
++        }
++    }
++    // a profile for another expert count is ignored (pure round-robin)
++    {
++        auto img = make_strp(2, 8, { {1, 7} }, false);
++        llama_strp_list l;
++        std::string err;
++        CHECK(llama_strp_parse(img.data(), img.size(), l, err));
++        auto r = llama_ramtier_rank({ 0, 1 }, 4, &l);
++        CHECK(r.size() == 8 && r[0].layer == 0 && r[0].expert == 0);
++    }
++    // duplicate layers are visited once
++    {
++        auto r = llama_ramtier_rank({ 3, 3, 1 }, 2, nullptr);
++        CHECK(r.size() == 4 && r[0].layer == 3 && r[1].layer == 1);
++    }
++    CHECK(llama_ramtier_rank({}, 4, nullptr).empty());
++}
++
++static void test_select() {
++    const std::vector<llama_ramtier_expert> ranked = { {0,0},{1,0},{0,1},{1,1},{0,2} };
++    auto bytes = [](int32_t il) { return il == 0 ? (size_t) 100 : (size_t) 300; };
++    size_t taken = 0;
++    // skip the first expert (VRAM cache), then 300 + 100 = 400 fits, the next 300 does not -> stop (prefix)
++    auto s = llama_ramtier_select(ranked, 1, 500, bytes, &taken);
++    CHECK(s.size() == 2 && s[0].layer == 1 && s[1].layer == 0 && s[1].expert == 1 && taken == 400);
++    s = llama_ramtier_select(ranked, 0, 0, bytes, &taken);
++    CHECK(s.empty() && taken == 0);
++    s = llama_ramtier_select(ranked, 0, SIZE_MAX, bytes, &taken);
++    CHECK(s.size() == 5 && taken == 900);
++    s = llama_ramtier_select(ranked, 10, SIZE_MAX, bytes, &taken);
++    CHECK(s.empty());
++}
++
++static void test_merge() {
++    const size_t page = 4096;
++    // two experts sharing a page merge; a far one stays apart; order = best rank first
++    std::vector<llama_ramtier_run> in = {
++        { 0x10000 + 5000, 0x10000 + 9000, 7 },   // pages 0x11000..0x13000
++        { 0x10000 + 9000, 0x10000 + 12000, 3 },  // touches the first on page 0x12000
++        { 0x40000 + 10, 0x40000 + 20, 1 },       // one page
++        { 0x80000, 0x80000, 0 },                 // empty: dropped
++    };
++    auto m = llama_ramtier_merge(in, page);
++    CHECK(m.size() == 2);
++    CHECK(m[0].lo == 0x40000 && m[0].hi == 0x41000 && m[0].rank == 1);
++    CHECK(m[1].lo == 0x11000 && m[1].hi == 0x13000 && m[1].rank == 3);
++    // adjacent (touching, not overlapping) page ranges merge too
++    m = llama_ramtier_merge({ { 0x1000, 0x2000, 2 }, { 0x2000, 0x3000, 5 } }, page);
++    CHECK(m.size() == 1 && m[0].lo == 0x1000 && m[0].hi == 0x3000 && m[0].rank == 2);
++    // no page is in two runs
++    m = llama_ramtier_merge({ { 0x1000, 0x1800, 2 }, { 0x1900, 0x1a00, 1 }, { 0x5000, 0x5001, 0 } }, page);
++    CHECK(m.size() == 2 && m[0].lo == 0x5000 && m[0].hi == 0x6000 && m[1].lo == 0x1000 && m[1].hi == 0x2000 && m[1].rank == 1);
++
++    auto sp = llama_ramtier_split({ { 0x0, 0xA000, 4 } }, page, 0x4000);
++    CHECK(sp.size() == 3 && sp[0].hi == 0x4000 && sp[1].lo == 0x4000 && sp[2].hi == 0xA000 && sp[2].rank == 4);
++    sp = llama_ramtier_split({ { 0x0, 0xA000, 4 } }, page, 0);
++    CHECK(sp.size() == 1);
++}
++
++static void test_budget() {
++    const size_t GiB = 1ull << 30;
++    CHECK(llama_ramtier_headroom(0, 0) == 2*GiB);
++    CHECK(llama_ramtier_headroom(0, 20*GiB) == 2*GiB);          // 5% = 1 GiB < 2 GiB
++    CHECK(llama_ramtier_headroom(0, 100*GiB) == 5*GiB);         // 5%
++    CHECK(llama_ramtier_headroom(3*GiB, 100*GiB) == 3*GiB);     // explicit
++    // auto: everything above the headroom
++    CHECK(llama_ramtier_budget(SIZE_MAX, 30*GiB, 2*GiB) == 28*GiB);
++    // explicit size is clamped to what is available above the headroom
++    CHECK(llama_ramtier_budget(10*GiB, 30*GiB, 2*GiB) == 10*GiB);
++    CHECK(llama_ramtier_budget(40*GiB, 30*GiB, 2*GiB) == 28*GiB);
++    CHECK(llama_ramtier_budget(SIZE_MAX, 1*GiB, 2*GiB) == 0);
++    CHECK(llama_ramtier_budget(0, 30*GiB, 2*GiB) == 0);
++    // floor re-check: pinned bytes count against the start figure even if MemAvailable did not move
++    CHECK(llama_ramtier_may_pin(10*GiB, 10*GiB, 0, 8*GiB, 2*GiB));
++    CHECK(!llama_ramtier_may_pin(10*GiB, 10*GiB, 1*GiB, 8*GiB, 2*GiB));
++    CHECK(!llama_ramtier_may_pin(10*GiB, 5*GiB, 0, 4*GiB, 2*GiB));   // RAM went away meanwhile
++    CHECK(!llama_ramtier_may_pin(10*GiB, 10*GiB, 12*GiB, 1, 2*GiB));
++    CHECK(!llama_ramtier_may_pin(1*GiB, 1*GiB, 0, 0, 2*GiB));
++
++    size_t b = 0;
++    CHECK(llama_ramtier_parse_mib("off", b) && b == 0);
++    CHECK(llama_ramtier_parse_mib("0", b) && b == 0);
++    CHECK(llama_ramtier_parse_mib("auto", b) && b == SIZE_MAX);
++    CHECK(llama_ramtier_parse_mib("2048", b) && b == 2*GiB);
++    CHECK(!llama_ramtier_parse_mib("", b));
++    CHECK(!llama_ramtier_parse_mib("-5", b));
++    CHECK(!llama_ramtier_parse_mib("12G", b));
++    CHECK(!llama_ramtier_parse_mib("99999999999", b));
++    CHECK(!llama_ramtier_parse_mib(nullptr, b));
++}
++
++int main() {
++    test_strp();
++    test_rank();
++    test_select();
++    test_merge();
++    test_budget();
++    if (n_fail) {
++        fprintf(stderr, "test-moe-ramtier: %d check(s) failed\n", n_fail);
++        return 1;
++    }
++    printf("test-moe-ramtier: all checks passed\n");
++    return 0;
++}
+-- 
+2.53.0
+

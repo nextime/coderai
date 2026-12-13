@@ -194,7 +194,7 @@ def test_each_engine_builds_in_its_own_directory():
     import codai.api.llamasrv_worker as w
     stock, fork = _cfgs()
     assert w._install_dir(stock) != w._install_dir(fork)
-    assert w._install_dir(fork).name == "llamAmpere-v0.6.4"
+    assert w._install_dir(fork).name == "llamAmpere-v0.8.2.3"
 
 
 def test_each_engine_has_its_own_prebuilt_binary_variable():
