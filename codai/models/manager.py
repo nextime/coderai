@@ -2410,7 +2410,7 @@ class MultiModelManager:
 
                 print(f"Loading default model on demand: {self.default_model}")
                 _snap = self.vram_before_load()
-                _ram_snap = self._get_own_ram_gb()
+                _ram_snap = self._load_rss_gb()
                 kwargs['expected_vram_gb'] = self._get_model_used_vram_gb(self.default_model)
                 # Reuse a learned stable GPU-layer split so the load jumps straight
                 # to the config that fit (skips the OOM→move-to-RAM→retry dance).
@@ -2621,7 +2621,7 @@ class MultiModelManager:
                     # refusal is the decision itself and must reach the caller.
                     self.ensure_host_ram_for(model_name, requested_id=requested_id)
                 _snap = self.vram_before_load()
-                _ram_snap = self._get_own_ram_gb()
+                _ram_snap = self._load_rss_gb()
                 # Tell the backend how much VRAM this model is expected to need so
                 # it can decide whether Flash-Attention-2 is safe (FA2 requires the
                 # whole model on GPU; it device-side-asserts when layers offload).
@@ -4316,7 +4316,7 @@ class MultiModelManager:
                 ram_kind = 'unsplit'
         elif ram_before is not None and ram_before >= 0:
             try:
-                rd = round(self._get_own_ram_gb() - ram_before, 3)
+                rd = round(self._load_rss_gb() - ram_before, 3)
                 if rd > 0:
                     measured_ram = rd
                     ram_kind = 'process-delta'
@@ -4469,7 +4469,12 @@ class MultiModelManager:
             pass
 
         _persist("measured_vram_gb", measured_vram, vram_guard=True)
-        _persist("measured_ram_gb", measured_ram)
+        # Only a real host measurement is a host-RAM footprint. 'unsplit' is the
+        # GGUF's file size, banked in weights_cpu_gb to keep the TOTAL right; as
+        # measured_ram_gb it told the RAM pre-check that a GPU/NVMe-tiered model
+        # (Strata: shard 1 = 54.8 GB) holds its whole file on the host, and every
+        # later load was refused (zeiss 2026-12-12).
+        _persist("measured_ram_gb", None if ram_kind == 'unsplit' else measured_ram)
         # Stamp WHICH quantization this measurement describes, so a later
         # config change invalidates it instead of silently outliving it.
         if measured_vram:
@@ -6389,6 +6394,29 @@ class MultiModelManager:
             return 0.0
 
     @staticmethod
+    def _load_rss_gb() -> float:
+        """RSS of this process tree, in GB, LESS any self-sized engine subtree.
+
+        What a load's host-RAM delta is measured with. An engine that sizes its
+        own RAM (Strata: it pins what the host leaves free, inside its cgroup)
+        is not a footprint coderai can reuse: counting it recorded the whole
+        host (zeiss 2026-12-12: measured_ram_gb=54.818 on a 54.8 GiB host), and
+        the next load of that model was refused by the RAM pre-check for ever.
+        """
+        try:
+            import psutil
+            from codai.models import proc_mem
+            total = 0
+            for pid in proc_mem.tree_pids():
+                try:
+                    total += psutil.Process(pid).memory_info().rss
+                except Exception:
+                    pass
+            return total / 1e9
+        except Exception:
+            return 0.0
+
+    @staticmethod
     def _ram_cap_gb() -> Optional[float]:
         """The configured global RAM ceiling in GB, or None when no cap is set."""
         try:
@@ -6985,6 +7013,29 @@ class MultiModelManager:
             floor_gb=self._ram_admission_floor_gb(),
         )
 
+    #: Backends whose engine sizes its own host RAM (see _self_sized_ram_need).
+    SELF_SIZED_BACKENDS = ("strata",)
+
+    def _self_sized_ram_need(self, cfg: dict) -> Optional[float]:
+        """For a model on a self-sizing engine: its fixed cgroup size in GiB, or 0
+        (sized from what is free at launch). None for every other model."""
+        backend = str((cfg or {}).get("backend") or "").strip().lower()
+        if backend not in self.SELF_SIZED_BACKENDS:
+            return None
+        blk = (cfg or {}).get(backend)
+        val = (blk or {}).get("ram_cgroup_gb") if isinstance(blk, dict) else None
+        if val in (None, "", 0):
+            try:
+                from codai.admin.routes import config_manager
+                val = getattr(getattr(config_manager.config, backend, None),
+                              "ram_cgroup_gb", 0)
+            except Exception:
+                val = 0
+        try:
+            return max(0.0, float(val or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
     def ensure_host_ram_for(self, model_key: str, resolved_name: str = None,
                             requested_id: str = None, cfg: dict = None) -> None:
         """Refuse a load that cannot fit in host RAM, before it starts.
@@ -7022,13 +7073,29 @@ class MultiModelManager:
                     cfg = self.config.get(_k) or {}
                     break
 
+        # An engine that sizes its own RAM (Strata) is judged by its memory
+        # cgroup, not by its file: it pins only what the host leaves free and
+        # streams the rest from disk, so a file bigger than the host is normal
+        # for it. Judging it by the file (or by a file size once recorded as
+        # measured_ram_gb) refused every load of a 83 GB model on a 54 GB host.
+        _self = self._self_sized_ram_need(cfg)
+        if _self is not None:
+            if _self <= 0:
+                print(f"Loading '{model_key}': its engine sizes its own host RAM "
+                      f"from what the host leaves free; no pre-check")
+                return
+            need = host_ram.Need(round(_self, 2), "cgroup",
+                                 f"its engine runs in a {_self:g} GiB memory cgroup")
+            bud = self._host_ram_budget()
+            if host_ram.verdict(need, bud).ok:
+                return
         try:
             _measured = cfg.get("measured_ram_gb")
             _measured = float(_measured) if _measured else None
         except (TypeError, ValueError):
             _measured = None
 
-        need = host_ram.estimate_need(
+        need = need if _self else host_ram.estimate_need(
             total_need_gb=self._get_model_used_vram_gb(
                 model_key, resolved_name, requested_id),
             # This load's OWN reservation must not count against it: it is the
