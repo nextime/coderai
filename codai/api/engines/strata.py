@@ -213,7 +213,8 @@ def use_cgroup(cfg) -> bool:
 
 
 def cgroup_limit_gib(cfg) -> Optional[float]:
-    """Strata's whole share: the RAM available now minus the reserve.
+    """Strata's whole share: coderai's share of the host less the reserve
+    (:func:`codai.models.engine_cgroup.share_gib`).
 
     Taken while Strata is not running (a launch), so it is everything the rest of
     the host leaves over, less ``ram_keep_gb``. Strata sizes its expert copy
@@ -230,11 +231,12 @@ def cgroup_limit_gib(cfg) -> Optional[float]:
     keep, avail = ram_keep_gib(cfg), _mem_available_gib()
     if keep is None or avail is None:
         return None
-    return round(avail - keep, 2)
+    from codai.models import engine_cgroup
+    return engine_cgroup.share_gib(keep, avail, _mem_total_gib(), engine_cgroup.coderai_anon_gib())
 
 
 def fixed_cgroup_gib(cfg) -> float:
-    """``ram_cgroup_gb``: a fixed size for Strata's cgroup, 0 = available minus the reserve."""
+    """``ram_cgroup_gb``: a fixed size for Strata's cgroup, 0 = coderai's share less the reserve."""
     try:
         v = float(getattr(cfg, "ram_cgroup_gb", 0) or 0)
     except (TypeError, ValueError):
@@ -461,7 +463,7 @@ class StrataAdapter(EngineAdapter):
         keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
         env = self._env(cfg, root, state, key, keep=keep, planned=True)
         how = ("fixed by ram_cgroup_gb" if fixed_cgroup_gib(cfg)
-               else f"available now minus the {ram_keep_gib(cfg):g} GiB reserve")
+               else f"coderai's share of the host less the {ram_keep_gib(cfg):g} GiB reserve")
         margin = engine_cgroup.high_margin_bytes(cfg, "strata") / engine_cgroup.GiB
         high = "memory.high = memory.max" if not margin else f"memory.high {margin:g} GiB below it"
         print(f"[strata] memory cgroup {group}: limit {limit:g} GiB ({how}), {high}, no swap; "

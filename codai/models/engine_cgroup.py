@@ -160,8 +160,8 @@ def wanted(cfg, engine: str, default: str = "off") -> bool:
 
 def limit_gib(cfg, engine: str) -> Optional[float]:
     """The group's size: ``ram_cgroup_gb`` when set (refused if it would leave less
-    than ram_keep_gb of the host's total), else the RAM available now minus
-    ram_keep_gb. None when neither can be worked out."""
+    than ram_keep_gb of the host's total), else :func:`share_gib`. None when
+    neither can be worked out."""
     fixed = _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)
     keep = keep_gib(cfg, engine)
     if fixed:
@@ -173,7 +173,44 @@ def limit_gib(cfg, engine: str) -> Optional[float]:
     avail = meminfo_gib("MemAvailable")
     if keep is None or avail is None:
         return None
-    return round(avail - keep, 2)
+    return share_gib(keep, avail, meminfo_gib("MemTotal"), coderai_anon_gib())
+
+
+#: What a launch leaves the host beyond the reserve when the RAM free right now is
+#: the tighter bound: a little room for what the rest of the host does next.
+FREE_SLACK_GIB = 2.0
+
+
+def share_gib(keep: float, avail: float, total: Optional[float],
+              own: Optional[float]) -> float:
+    """An engine's share when no size is fixed.
+
+    The reserve is what coderai as a whole must leave the host: coderai may use
+    ``total - keep``, less what it already holds (``own``, its anonymous memory,
+    other engines included). Subtracting the reserve from the RAM available now
+    counted it twice, since "available" already excludes everything else: on a
+    54.8 GiB host with 33 GiB free, a model got 25 GiB where the rule allows 32.
+    The RAM actually free (less a little slack) still bounds it. Without a
+    reading of coderai's own use, it stays available minus the reserve."""
+    if own is None or total is None:
+        return round(avail - keep, 2)
+    return round(max(0.0, min(avail - FREE_SLACK_GIB, total - keep - own)), 2)
+
+
+def coderai_anon_gib() -> Optional[float]:
+    """coderai's own anonymous memory in GiB: the cgroup the delegated engine
+    directory sits in (coderai's container, its engines included). File cache is
+    left out: the kernel reclaims it, and "available" already counts it as free."""
+    base = root()
+    if base is None:
+        return None
+    try:
+        for line in (base.parent / "memory.stat").read_text().splitlines():
+            if line.startswith("anon "):
+                return round(int(line.split()[1]) / GiB, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def for_launch(cfg, engine: str, name: str, default: str = "off") -> Tuple[Optional[Path], str]:
@@ -188,6 +225,6 @@ def for_launch(cfg, engine: str, name: str, default: str = "off") -> Tuple[Optio
     margin = high_margin_bytes(cfg, engine)
     grp = prepare(name, int(limit * GiB), high_margin=margin)
     how = ("fixed by ram_cgroup_gb" if _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)
-           else f"available now minus the {keep_gib(cfg, engine):g} GiB reserve")
+           else f"coderai's share of the host less the {keep_gib(cfg, engine):g} GiB reserve")
     high = "memory.high = memory.max" if not margin else f"memory.high {margin / GiB:g} GiB below it"
     return grp, f"memory cgroup {grp}: limit {limit:g} GiB ({how}), {high}, no swap"
