@@ -546,7 +546,7 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem">
         <div class="form-row" style="margin:0">
           <label class="form-label">Compute backend</label>
-          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
+          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat();_updateLoopVisibility()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
             <option value="auto">Auto-detect</option>
             <option value="nvidia">NVIDIA (CUDA)</option>
             <option value="vulkan">Vulkan</option>
@@ -558,6 +558,7 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
             <option value="kt">ktransformers (SGLang, CPU+GPU)</option>
             <option value="vllm">vLLM (high-concurrency, CUDA)</option>
             <option value="llamasrv">llama-server (GGUF, slots + drafting, CUDA)</option>
+            <option value="llamampere">llamAmpere (llama-server fork, Ampere-tuned, looping, CUDA)</option>
             <option value="strata">Strata (MoE experts from RAM/NVMe, GGUF, CUDA)</option>
             <option value="qwenflash">lean-qwenflash (Qwen3.8-Flash-Next EXL3, one request at a time)</option>
             <option value="magnitude">Magnitude (tuned kernels, experts tiered to NVMe, GGUF)</option>
@@ -597,6 +598,78 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
           Keep resident (co-reside with the other small STT models — skip routine
           eviction; still yields to a larger model as a last resort)
         </label>
+      </div>
+      <!-- Looped inference (codai/models/looping.py). Engine-gated: llamAmpere only. -->
+      <div id="cfg-loop-row" style="margin-top:.75rem;display:none;border:1px solid var(--border,#333);border-radius:8px;padding:.6rem">
+        <label class="form-label" style="font-weight:600;margin:0">Looping <span class="muted" style="font-weight:400">(looped inference)</span></label>
+        <div class="form-hint" style="font-size:11px;margin:.25rem 0 .4rem">
+          A looped model runs a block of its middle layers several times per token
+          (<b>passes</b>), with small trained adapter weights so each pass refines the last:
+          <b>slower, smarter</b>. Each extra pass adds roughly the cost of that block again, and
+          more KV cache. <b>Passes = 1 is the stock model</b>, exactly. Natively looped files
+          (looped Qwen3.8 27B, Inkling 2 Mini) need no adapter; a Flash-Next / Qwen4 base takes a
+          loop adapter. Applies at the model's next load (a loaded model is unloaded on save).
+        </div>
+        <div id="cfg-loop-unsupported" style="display:none;margin:.3rem 0;padding:.4rem .6rem;border:1px solid #c0392b;border-radius:6px;background:rgba(192,57,43,.12);font-size:12px;line-height:1.4"></div>
+        <label style="display:flex;align-items:center;gap:.4rem;font-size:12px">
+          <input type="checkbox" id="cfg-loop-enabled" style="width:auto;margin:0" onchange="_updateLoopFields()">
+          Enable looping
+        </label>
+        <div id="cfg-loop-fields" style="margin-top:.5rem">
+          <div style="display:grid;grid-template-columns:1fr 2fr;gap:.75rem">
+            <div class="form-row" style="margin:0">
+              <label class="form-label">Passes <span class="muted">(blank = file default)</span></label>
+              <input type="number" id="cfg-loop-passes" class="form-input" min="1" max="16" step="1" placeholder="file default">
+            </div>
+            <div class="form-row" style="margin:0">
+              <label class="form-label">Adapter <span class="muted">(optional)</span></label>
+              <input type="text" id="cfg-loop-adapter" class="form-input" placeholder="owner/repo[/ckpt_final.safetensors][@rev] or /path/to/adapter.gguf">
+            </div>
+          </div>
+          <span class="form-hint" style="font-size:11px">Adapter: a Hugging Face repo (or a file in it) holding a loop
+            checkpoint (<code>.safetensors</code> + its <code>.json</code>), or a local <code>.safetensors</code> /
+            already-converted adapter <code>.gguf</code>. A checkpoint is downloaded and converted once against this
+            model's GGUF (shown on the Tasks page) and cached in a <code>loop-adapters</code> folder next to the model.
+            Leave blank for a natively looped file.</span>
+          <div id="cfg-loop-modelinfo" class="form-hint" style="font-size:11px;margin-top:.3rem"></div>
+          <details id="cfg-loop-adv" style="margin-top:.4rem">
+            <summary style="cursor:pointer;font-size:12px">Advanced</summary>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:.6rem;margin-top:.5rem">
+              <div class="form-row" style="margin:0">
+                <label class="form-label">Adapter type <span class="muted">(conversion)</span></label>
+                <select id="cfg-loop-adapter-type" class="form-input">
+                  <option value="">f16 (default)</option><option value="f32">f32</option>
+                </select>
+              </div>
+              <div class="form-row" style="margin:0">
+                <label class="form-label">Multi-GPU split <span class="muted">(LLAMA_LOOP_SPLIT_PHYS)</span></label>
+                <select id="cfg-loop-split-phys" class="form-input">
+                  <option value="">auto (by physical layer)</option><option value="on">on</option><option value="off">off (per pass slot)</option>
+                </select>
+              </div>
+              <div class="form-row" style="margin:0">
+                <label class="form-label">LSA in passes <span class="muted">(qwen35; LLAMA_LOOP_LSA)</span></label>
+                <select id="cfg-loop-lsa" class="form-input">
+                  <option value="">auto (on with an LSA map)</option><option value="on">on</option><option value="off">off</option>
+                </select>
+              </div>
+              <div class="form-row" style="margin:0">
+                <label class="form-label">LoopCD omega <span class="muted">(qwen35; 0-1)</span></label>
+                <input type="number" id="cfg-loop-cd-omega" class="form-input" min="0" max="1" step="0.01" placeholder="file default">
+              </div>
+              <div class="form-row" style="margin:0">
+                <label class="form-label">Anchor layer <span class="muted">(qwen4exp diagnostic)</span></label>
+                <input type="number" id="cfg-loop-anchor" class="form-input" min="0" step="1" placeholder="off">
+              </div>
+            </div>
+            <span class="form-hint" style="font-size:11px">Split: with several cards, a looped model is split over its
+              physical layers so a pass never crosses cards; "off" restores the per-slot split. LSA: whether pass slots
+              reuse the sparse-attention map of the layer they repeat (needed for the long-context presets on small
+              cards). Omega: LoopCD correction strength between passes (looped 27B files; the file's value from 3 passes
+              on). Anchor layer: for the loop trainer's anchor tool only, leave blank when serving. A knob the model's
+              architecture does not read is refused rather than ignored.</span>
+          </details>
+        </div>
       </div>
       <div class="form-row" id="cfg-engine-row" style="margin-top:.75rem;display:none">
         <label class="form-label">Engine / card</label>
@@ -4695,6 +4768,7 @@ function openCfgModal(idx, cfgIdx){
   _populateDs4(m, s);
   _populateCluster(m, s);
   _populateColibri(m, s);
+  _populateLoop(m, s);
   _populateRunpod(s);
   _populateHost(s);
   document.getElementById('cfg-sysprompt').value = s.system_prompt || '';
@@ -5411,6 +5485,87 @@ function _collectColibri(){
   return o;
 }
 
+// ---- Looping (looped inference) ------------------------------------------
+// Engines that can loop (mirrors codai/models/looping.py LOOP_ENGINES).
+const _LOOP_ENGINES = {llamampere: 'llamAmpere'};
+let _loopModel = null;
+function _loopTriVal(v){ return v === true ? 'on' : v === false ? 'off' : ''; }
+function _populateLoop(m, s){
+  _loopModel = m;
+  const l = (s && s.loop) || {};
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = (v == null ? '' : v); };
+  document.getElementById('cfg-loop-enabled').checked = !!l.enabled;
+  set('cfg-loop-passes', l.passes || '');
+  set('cfg-loop-adapter', l.adapter || '');
+  set('cfg-loop-adapter-type', l.adapter_type && l.adapter_type !== 'f16' ? l.adapter_type : '');
+  set('cfg-loop-split-phys', _loopTriVal(l.split_phys));
+  set('cfg-loop-lsa', _loopTriVal(l.lsa));
+  set('cfg-loop-cd-omega', l.cd_omega != null ? l.cd_omega : '');
+  set('cfg-loop-anchor', l.anchor_layer != null ? l.anchor_layer : '');
+  document.getElementById('cfg-loop-adv').open =
+    (l.lsa != null || l.split_phys != null || l.cd_omega != null || l.anchor_layer != null || !!l.adapter_type);
+  const info = document.getElementById('cfg-loop-modelinfo');
+  info.textContent = '';
+  if (m && m.in_config && m.path) {
+    fetch(ROOT_PATH + '/admin/api/models/loop?model=' + encodeURIComponent(m.path))
+      .then(r => r.ok ? r.json() : null).then(d => {
+        const mi = d && d.model;
+        if (!mi || _loopModel !== m) return;
+        if (mi.error) { info.textContent = 'Model file: ' + mi.error; return; }
+        let t = 'Model file: ' + (mi.arch || 'unknown architecture');
+        if (mi.looped) t += ', looped natively (default ' + (mi.default_passes || '?') + ' passes'
+                         + (mi.max_passes ? ', max ' + mi.max_passes : '') + ')';
+        else if (mi.adapter_format) t += ', not looped: needs a loop adapter';
+        else t += ', not a looped model and no adapter format is known for it';
+        info.textContent = t;
+      }).catch(() => {});
+  }
+  _updateLoopVisibility();
+}
+function _updateLoopVisibility(){
+  const row = document.getElementById('cfg-loop-row');
+  if (!row) return;
+  const be = ((document.getElementById('cfg-backend') || {}).value || 'auto').toLowerCase();
+  const enabled = document.getElementById('cfg-loop-enabled').checked;
+  const p = _cfgPathLower();
+  const gguf = p.endsWith('.gguf') || p.includes('gguf');
+  // Shown for GGUF models, for a loop-capable engine, or when a loop setting
+  // exists (so it can be seen and turned off whatever the backend now is).
+  row.style.display = (gguf || _LOOP_ENGINES[be] || enabled) ? '' : 'none';
+  const ok = !!_LOOP_ENGINES[be];
+  const warn = document.getElementById('cfg-loop-unsupported');
+  warn.style.display = ok ? 'none' : '';
+  warn.textContent = ok ? '' : ('Looping needs the ' + Object.values(_LOOP_ENGINES).join(' / ')
+    + ' engine (backend "' + Object.keys(_LOOP_ENGINES).join('" / "') + '"); "' + be
+    + '" cannot loop.' + (enabled ? ' Turn looping off, or switch the backend, to save.' : ''));
+  // Unsupported: the toggle can still turn an existing setting OFF, nothing else.
+  document.getElementById('cfg-loop-enabled').disabled = !ok && !enabled;
+  _updateLoopFields();
+}
+function _updateLoopFields(){
+  const be = ((document.getElementById('cfg-backend') || {}).value || 'auto').toLowerCase();
+  const on = document.getElementById('cfg-loop-enabled').checked && !!_LOOP_ENGINES[be];
+  document.querySelectorAll('#cfg-loop-fields input, #cfg-loop-fields select')
+    .forEach(el => { el.disabled = !on; });
+  document.getElementById('cfg-loop-fields').style.opacity = on ? '' : '.55';
+}
+function _collectLoop(){
+  const val = id => ((document.getElementById(id) || {}).value || '').trim();
+  const tri = v => v === 'on' ? true : v === 'off' ? false : undefined;
+  const enabled = document.getElementById('cfg-loop-enabled').checked;
+  const o = {enabled};
+  const passes = parseInt(val('cfg-loop-passes'), 10);
+  if (!isNaN(passes) && passes > 0) o.passes = passes;
+  if (val('cfg-loop-adapter')) o.adapter = val('cfg-loop-adapter');
+  if (val('cfg-loop-adapter-type')) o.adapter_type = val('cfg-loop-adapter-type');
+  const sp = tri(val('cfg-loop-split-phys')); if (sp !== undefined) o.split_phys = sp;
+  const lsa = tri(val('cfg-loop-lsa')); if (lsa !== undefined) o.lsa = lsa;
+  if (val('cfg-loop-cd-omega') !== '') o.cd_omega = parseFloat(val('cfg-loop-cd-omega'));
+  if (val('cfg-loop-anchor') !== '') o.anchor_layer = parseInt(val('cfg-loop-anchor'), 10);
+  // Off with nothing else set = no block at all (the entry stays clean).
+  return (enabled || Object.keys(o).length > 1) ? o : {};
+}
+
 // Show the speech-to-text language options only for STT backends.
 function _updateSttVisibility(){
   const be = (document.getElementById('cfg-backend').value || '');
@@ -5861,6 +6016,7 @@ async function saveModelConfig(){
                           return v === '' ? null : parseFloat(v); })(),
     ds4:               _collectDs4(),
     colibri:           _collectColibri(),
+    loop:              _collectLoop(),
     system_prompt:     document.getElementById('cfg-sysprompt').value.trim() || null,
     parser:            document.getElementById('cfg-parser').value,
     tools_closer_prompt: document.getElementById('cfg-tools').checked,

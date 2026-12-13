@@ -852,6 +852,28 @@ async def internal_reload_config(request: Request):
             multi_model_manager.set_assigned_models(set(assigned))
     except Exception:
         pass
+    # A model's loop setting is read by its engine at launch: re-reading
+    # models.json changes nothing for a model that is already loaded. Unload
+    # the ones whose setting changed, so the next request launches them with
+    # the new one. (This push is delivered only to an idle engine.)
+    # Off the event loop: stopping a server waits for its process to exit.
+    def _unload_stale_loops():
+        from codai.models.looping import stale_loop_models
+        from codai.models.manager import multi_model_manager as _mmm
+        done = []
+        for key in stale_loop_models(_mmm.models):
+            if _mmm.unload_model(key):
+                done.append(key)
+                print(f"[reload] {key}: loop setting changed — unloaded; the next "
+                      "request loads it with the new setting", flush=True)
+        return done
+    unloaded = []
+    try:
+        import asyncio as _aio
+        unloaded = await _aio.to_thread(_unload_stale_loops)
+    except Exception as exc:
+        print(f"[reload] loop-change check failed: {exc}", flush=True)
+
     # Invalidate the cached-models scan (it merges per-model config) so a saved
     # config edit is visible immediately when an engine serves the models page
     # (single-process / system-worker-down fallback).
@@ -860,7 +882,7 @@ async def internal_reload_config(request: Request):
         _invalidate_cache_scan()
     except Exception:
         pass
-    return {"ok": True, "models": n}
+    return {"ok": True, "models": n, "unloaded": unloaded}
 
 
 @app.get("/favicon.ico", include_in_schema=False)

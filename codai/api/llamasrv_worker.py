@@ -573,6 +573,13 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
     return cmd
 
 
+def launch_signature(launch_env: Optional[dict]) -> str:
+    """A stable string for a model's launch environment ('' = none)."""
+    if not launch_env:
+        return ""
+    return "\n".join(f"{k}={launch_env[k]}" for k in sorted(launch_env))
+
+
 def service_bearer(svc_key: str) -> str:
     """The bearer the running server for ``svc_key`` requires, or ''."""
     with _lock:
@@ -584,16 +591,31 @@ def ensure_service(cfg, model_file: Optional[str] = None,
                    ctx: Optional[int] = None,
                    model_name: Optional[str] = None,
                    ready_timeout: Optional[float] = None,
-                   mmproj: Optional[str] = None) -> Tuple[str, str]:
+                   mmproj: Optional[str] = None,
+                   launch_env: Optional[dict] = None) -> Tuple[str, str]:
     """Build as needed, then start (or reuse) ``llama-server`` for this GGUF.
 
     Returns ``(base_url, bearer)``. The bearer is minted per launch unless one is
     configured: the port is loopback, but a port is not an authorisation, and
     another local process should not be able to drive the model by finding it.
+
+    ``launch_env`` is environment the MODEL's own settings require (looping:
+    ``LLAMA_LOOP_*``, see codai/models/looping.py). It is laid over the engine's
+    ``extra_env``, and it is part of what a running server is reused for: a
+    server started with a different one is stopped and relaunched, because the
+    engine reads it once, at load, and a reuse would keep serving the old setting.
     """
     remote = (str(getattr(cfg, "service_url", "") or "")
               or os.environ.get("CODERAI_LLAMASRV_SERVICE_URL") or "").strip()
     if remote:
+        if launch_env:
+            # The environment is read by the engine at ITS launch, which happens
+            # somewhere else: dropping it would serve the model unlooped.
+            raise RuntimeError(
+                "this model's settings need launch environment "
+                f"({', '.join(sorted(launch_env))}), but the engine is a remote "
+                f"server ({remote}) that coderai does not start. Set them on that "
+                "server, or clear the engine's service_url.")
         remote = remote.rstrip("/")
         key = (getattr(cfg, "api_key", "") or "").strip()
         if not _health_ok(remote, key):
@@ -611,8 +633,15 @@ def ensure_service(cfg, model_file: Optional[str] = None,
 
     timeout = float(ready_timeout if ready_timeout is not None
                     else (getattr(cfg, "ready_timeout_s", 1800) or 1800))
+    launch_env = {str(k): str(v) for k, v in (launch_env or {}).items()}
+    sig = launch_signature(launch_env)
     with _lock:
         svc = _services.get(svc_key)
+        if svc and svc.get("sig", "") != sig:
+            print(f"[llamasrv] {os.path.basename(svc_key)}: launch settings changed "
+                  "since this server started; restarting it", flush=True)
+            stop_service(svc_key)
+            svc = None
         if svc and svc["proc"].poll() is None and _health_ok(svc["url"], svc["key"]):
             return svc["url"], svc["key"]
         if svc and svc["proc"].poll() is not None:
@@ -646,6 +675,12 @@ def ensure_service(cfg, model_file: Optional[str] = None,
                     if k.strip():
                         env[k.strip()] = v
                         applied[k.strip()] = v
+        for k, v in launch_env.items():
+            if k in applied and applied[k] != v:
+                print(f"[llamasrv] {k}: the model's own setting ({v}) replaces the "
+                      f"engine's extra_env ({applied[k]})", flush=True)
+            env[k] = v
+            applied[k] = v
         note = ("  (" + " ".join(f"{k}={v}" for k, v in applied.items()) + ")"
                 if applied else "")
         # The bearer is redacted: this line goes to the engine log, which is
@@ -682,7 +717,8 @@ def ensure_service(cfg, model_file: Optional[str] = None,
                                 preexec_fn=_die_with_parent)
         tail = collections.deque(maxlen=20)
         threading.Thread(target=_pump_logs, args=(proc, tail), daemon=True).start()
-        _services[svc_key] = {"proc": proc, "port": port, "url": url, "key": key}
+        _services[svc_key] = {"proc": proc, "port": port, "url": url, "key": key,
+                              "sig": sig}
 
     def _tail_msg():
         joined = " | ".join(l.strip()[:300] for l in list(tail) if l.strip()).strip()

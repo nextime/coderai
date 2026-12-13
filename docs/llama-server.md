@@ -291,6 +291,80 @@ The same GGUF on both engines is **two servers**: the running-server key carries
 not just the file. Keyed by path alone the second engine would be handed the first one's
 server, and a comparison between them would silently be a comparison of one with itself.
 
+## Looping (looped inference, `llamampere` only)
+
+A **looped** model runs a block of its middle ("core") layers several times per token —
+**passes** — with small trained adapter weights (a workspace, a cross-pass mixer, per-pass
+LoRA) so each pass refines the one before. More passes are **slower and smarter**: each
+extra pass costs roughly that block again, plus its KV cache. **`passes: 1` is the stock
+model, exactly** — the engine builds the unlooped graph and loads none of the adapter.
+
+Only llamAmpere implements it, so it is engine-gated: a model with looping enabled on any
+other engine (stock `llamasrv`, the in-process path, vLLM, a managed MoE engine, a remote
+`service_url`) is **refused** — at save with a 400 the models page shows, and at load —
+rather than served unlooped. It needs a llamAmpere release with loop support (the loop
+converters below ship in its tree); the default `git_ref` may predate it.
+
+```json
+// models.json
+{ "alias": "flash-looped", "path": "/models/flash/Qwen3.8-Flash-Next.gguf",
+  "backend": "llamampere",
+  "loop": { "enabled": true, "passes": 2,
+            "adapter": "owner/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors" } }
+{ "alias": "27b-looped", "path": "/models/27b/qwen3.8-27b-Looped.gguf",
+  "backend": "llamampere", "loop": { "enabled": true, "passes": 3 } }
+```
+
+| key | meaning | engine variable |
+|---|---|---|
+| `enabled` | serve this model looped | — |
+| `passes` | 1..16, bounded by the model's/adapter's `loop.max_passes`; blank = the file's default (`loop.count`) | `LLAMA_LOOP_PASSES` |
+| `adapter` | optional: local `.safetensors` (+ its `.json`), a converted adapter `.gguf`, or a Hugging Face `owner/repo[/file][@rev]` | `LLAMA_LOOP_ADAPTER` |
+| `adapter_type` | converter output type, `f16` (default) or `f32` | — |
+| `split_phys` | multi-GPU: split by physical layer so a pass never crosses cards (default on); `false` = per-slot split | `LLAMA_LOOP_SPLIT_PHYS` |
+| `lsa` | `qwen35` only: pass slots reuse their layer's LSA map (default: on when LSA runs with a map) | `LLAMA_LOOP_LSA` |
+| `cd_omega` | `qwen35` only: LoopCD strength, 0..1 (default: the file's value from 3 passes on) | `LLAMA_LOOP_CD_OMEGA` |
+| `anchor_layer` | `qwen4exp` diagnostic for the loop trainer's anchor tool; not for serving | `LLAMA_LOOP_ANCHOR_LAYER` |
+
+Which models loop, and how:
+
+- **Natively looped files** — looped Qwen3.8 27B (`qwen35` with `qwen35.loop.*` keys) and
+  Inkling 2 Mini (`inkling2_loop`). No adapter. Inkling's pass count is fixed in the file, so
+  a `passes` setting for it is refused (the engine would ignore it).
+- **A base plus an adapter** — Qwen3.8 Flash-Next / Qwen4-35B-A3B (`qwen4exp`): the
+  checkpoint is converted with the engine's `convert_loop_adapter_qwen4exp.py` into a small
+  adapter GGUF loaded beside the unchanged base. A Qwen3.8 27B base (`qwen35`) with a
+  checkpoint goes through `convert_loop_adapter.py`, which writes a **whole new GGUF** (the
+  base plus the loop tensors) that is served instead of the base — the size of the model.
+
+Everything checkable is checked against the GGUF header (no load): the pass limit, whether
+the file is already looped (then it takes no adapter), whether a knob is read by that
+architecture at all (one that is not is refused, not ignored).
+
+**Adapter acquisition.** A Hugging Face checkpoint is downloaded through the shared hub
+cache together with its `.json` sidecar (`loop_config`), then converted **once** with the
+converter from the engine's own source tree (`CODERAI_LLAMAMPERE_SRC`, else
+`<install_dir>/<tree>/src`, else fetched like a build). The conversion shows on the Tasks
+page ("Conversion") and lands in a `loop-adapters/` folder **next to the model** (under the
+GGUF model directory when the model lives in the Hugging Face cache); never in the config
+directory. Its name carries a key over the base file (path, size, mtime), the checkpoint and
+sidecar (sha256), the converter script (sha256) and the output type — change any of them and
+the next load converts again; passes are not in the key (the launch always says how many).
+`POST /admin/api/models/loop/prepare {"model": …}` runs it ahead of the first load.
+
+**When a change applies.** The engine reads these variables once, when it starts the model.
+A save therefore unloads a loaded model whose loop setting changed — in the process that
+saved, and in every engine when the front pushes the models.json reload to it (delivered
+once that engine is idle) — so the next request launches it with the new setting. A server
+is also never reused across different loop settings: `ensure_service` compares the launch
+environment and relaunches. If a model stays loaded anyway (an engine that missed the push),
+unload it from the models page. The engine's own `extra_env` still applies; a `LLAMA_LOOP_*`
+from the model's `loop` block wins over the same name there.
+
+**API.** `GET /admin/api/models/loop?model=<id>` (setting, whether the engine can loop and
+why not, what the file says), `POST /admin/api/models/loop {"model", "loop"}` (validated;
+`{}` turns it off), and the `loop` field of `POST /admin/api/model-configure`.
+
 ## In the full image, and on a host that runs it
 
 The image ships CUDA *runtime* libraries and no toolchain — no `nvcc`, no `cmake` — so a

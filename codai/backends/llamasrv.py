@@ -112,13 +112,39 @@ class LlamaSrvBackend(VllmBackend):
             pass
 
         model_path = self._resolve_gguf(model_name)
+        model_path, launch_env = self._loop_plan(model_name, _key, model_path)
         self._served_name = (model_name
                              or getattr(self._cfg, "model_id", "") or "llamasrv")
         _resolved, self._svc_key = llamasrv_worker.resolve_service_key(
             self._cfg, model_path)
         self._url, self._bearer = llamasrv_worker.ensure_service(
             self._cfg, model_file=model_path, ctx=(blk_ctx or _ctx or None),
-            model_name=model_name, mmproj=self._resolve_mmproj(model_name))
+            model_name=model_name, mmproj=self._resolve_mmproj(model_name),
+            launch_env=launch_env)
+
+    def _loop_plan(self, model_name: str, engine: str, model_path):
+        """``(model_file, launch_env)`` for this model's ``loop`` block.
+
+        Looping is read by the engine from its environment at load, so it has to
+        be decided here, before the launch. Off (no block, or not enabled) leaves
+        the launch exactly as it was. On, on an engine that cannot loop, is a
+        refusal rather than a model quietly served unlooped. The signature is
+        recorded so a config reload can tell this launch is stale.
+        """
+        from codai.models import looping
+        entry = self._entry_for(model_name) or {}
+        self._loop_sig = looping.loop_signature(entry)
+        spec = looping.spec_from_block(entry.get("loop"))
+        if spec is None:
+            return model_path, {}
+        ok, why = looping.engine_supports_loop(engine)
+        if not ok:
+            raise looping.LoopUnsupportedError(f"{model_name}: {why}")
+        plan = looping.prepare(spec, model_path, engine_cfg=self._cfg,
+                               model_name=model_name)
+        print(f"[{engine}] {model_name}: looped ({plan.kind}) "
+              + " ".join(f"{k}={v}" for k, v in sorted(plan.env.items())), flush=True)
+        return plan.model_file or model_path, plan.env
 
     def _resolve_gguf(self, model_name: str) -> Optional[str]:
         """The local ``.gguf`` for this model, from the model list.
