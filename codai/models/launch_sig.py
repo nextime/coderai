@@ -40,7 +40,10 @@ def stale_launch_models(models: dict, entry_for=None) -> list:
             continue
         name = getattr(be, "_sig_name", "") or key
         engine = getattr(be, "_sig_engine", "") or ""
-        entry = entry_for(name)
+        try:
+            entry = entry_for(name, engine=engine)
+        except TypeError:
+            entry = entry_for(name)
         if entry is None:
             continue          # no longer listed: removal is handled elsewhere
         if launch_signature(entry, engine) != launched:

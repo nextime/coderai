@@ -220,31 +220,16 @@ class LlamaSrvBackend(VllmBackend):
         Exactly the match the vLLM proxy does. Separated from the path lookup
         because more than the path comes from the entry: the vision projector
         does too, and deriving them from one matched entry is the only way they
-        cannot disagree about which model they describe.
+        cannot disagree about which model they describe. When one file has an
+        entry per engine, the one pinned to THIS engine is read.
         """
-        import os
         try:
-            from codai.admin.routes import config_manager
-            md = getattr(config_manager, "models_data", {}) or {}
-            name_l = (model_name or "").strip().lower()
-            for lst in md.values():
-                if not isinstance(lst, list):
-                    continue
-                for m in lst:
-                    if not isinstance(m, dict):
-                        continue
-                    path = str(m.get("path") or "").strip()
-                    if not path:
-                        continue
-                    names = {path.lower(),
-                             os.path.basename(path.rstrip("/")).lower(),
-                             str(m.get("alias") or "").lower(),
-                             str(m.get("id") or "").lower()}
-                    if name_l in names:
-                        return m
+            from codai.api import llamasrv_worker
+            from codai.models.manager import _model_entry_for
+            eng = getattr(self, "_engine", "") or llamasrv_worker.engine_key(self._cfg)
+            return _model_entry_for(model_name, engine=eng)
         except Exception:
-            pass
-        return None
+            return None
 
     def _resolve_mmproj(self, model_name: str) -> Optional[str]:
         """The vision projector for this model, if it has one that exists.

@@ -86,7 +86,9 @@ def model_block(model_name: str, key: str) -> dict:
     """The named block of this model's models.json entry, or {}."""
     try:
         from codai.models.manager import _model_entry_for
-        entry = _model_entry_for(model_name) or {}
+        # The block's key is the engine's: when one file has an entry per
+        # engine, read the entry pinned to this one.
+        entry = _model_entry_for(model_name, engine=key) or {}
     except Exception:
         return {}
     b = entry.get(key)

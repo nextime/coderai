@@ -475,12 +475,16 @@ def _gguf_unreadable_reason(*names):
     return None
 
 
-def _model_entry_for(model_name: str):
-    """The models.json entry (dict) matching ``model_name`` by path / basename /
-    alias / id, or None."""
+def _model_entries_for(model_name: str) -> list:
+    """Every models.json entry ``model_name`` answers to, best match first.
+
+    An exact alias or id comes before a path or file name: two entries may
+    share one GGUF (the same file served by two engines, or two configs of
+    it), and only the alias tells them apart."""
     if not model_name:
-        return None
+        return []
     name = model_name.strip().lower()
+    found = []
     try:
         from codai.admin.routes import config_manager as cfg_mgr
         md = getattr(cfg_mgr, "models_data", None) if cfg_mgr else None
@@ -489,19 +493,37 @@ def _model_entry_for(model_name: str):
                 if not isinstance(lst, list):
                     continue
                 for m in lst:
-                    if not isinstance(m, dict):
-                        continue
-                    if name in _names_of_entry(m):
-                        return m
+                    if isinstance(m, dict) and name in _names_of_entry(m):
+                        found.append(m)
     except Exception:
         pass
     # Last resort, and only ever non-empty on a seeded pod: see
     # _env_seed_entries(). Deliberately AFTER the catalogue, so a real entry
     # (which an operator may have edited) always wins.
-    for m in _env_seed_entries():
-        if name in _names_of_entry(m):
-            return m
-    return None
+    if not found:
+        found = [m for m in _env_seed_entries() if name in _names_of_entry(m)]
+    exact = [m for m in found if name in (str(m.get("alias") or "").lower(),
+                                          str(m.get("id") or "").lower())]
+    return exact + [m for m in found if m not in exact]
+
+
+def _model_entry_for(model_name: str, engine: str = ""):
+    """The models.json entry (dict) matching ``model_name`` by path / basename /
+    alias / id, or None.
+
+    ``engine``: the engine asking. When several entries share the name (one
+    GGUF served by Strata AND by llamAmpere), the one pinned to that engine is
+    the answer -- otherwise the llamAmpere server read the Strata entry and its
+    settings, or was routed to Strata outright (zeiss, 2026-12-13)."""
+    entries = _model_entries_for(model_name)
+    if not entries:
+        return None
+    eng = normalise_engine_key(engine) if engine else ""
+    if eng and len(entries) > 1:
+        for m in entries:
+            if normalise_engine_key(m.get("backend") or "") == eng:
+                return m
+    return entries[0]
 
 
 #: Engine keys that were renamed, old spelling -> current one. A models.json is
@@ -1052,6 +1074,16 @@ class ModelManager:
         _bt = normalise_engine_key(backend_type)
         if _managed is None and _bt in MANAGED_ENGINES and _engine_enabled(_bt):
             _managed = _bt
+        # The caller's engine wins over a name lookup that cannot tell entries
+        # apart: a GGUF served by two engines is registered under its path for
+        # one of them, and the path matches both entries. An entry pinned to
+        # llamampere was launched on Strata that way (zeiss, 2026-12-13).
+        if _bt in _ENGINE_BACKENDS and _bt != _managed and _engine_enabled(_bt):
+            if _bt in MANAGED_ENGINES or _bt in ("llamampere", "llamasrv"):
+                if _managed:
+                    print(f"[engine-route] {model_name!r}: the entry being loaded is "
+                          f"pinned to {_bt}; not {_managed}", flush=True)
+                _managed = _bt
         if _managed in MANAGED_ENGINES:
             from codai.backends.managed_engine import ManagedEngineBackend
             print(f"Routing '{model_name}' to the managed {_managed} engine")
@@ -1060,7 +1092,7 @@ class ModelManager:
             self.backend.load_model(model_name, **kwargs)
             self.tool_parser = ModelParserAdapter(model_name=model_name)
             return
-        if llamampere_should_handle(model_name):
+        if _managed == "llamampere" or (_managed is None and llamampere_should_handle(model_name)):
             from codai.backends.llamasrv import LlamaSrvBackend
             print(f"Routing '{model_name}' to a managed llama-server (fork)")
             self.backend_type = "llamampere"
@@ -1068,7 +1100,7 @@ class ModelManager:
             self.backend.load_model(model_name, **kwargs)
             self.tool_parser = ModelParserAdapter(model_name=model_name)
             return
-        if llamasrv_should_handle(model_name):
+        if _managed == "llamasrv" or (_managed is None and llamasrv_should_handle(model_name)):
             from codai.backends.llamasrv import LlamaSrvBackend
             print(f"Routing '{model_name}' to a managed llama-server")
             self.backend_type = "llamasrv"
@@ -7078,7 +7110,19 @@ class MultiModelManager:
         # streams the rest from disk, so a file bigger than the host is normal
         # for it. Judging it by the file (or by a file size once recorded as
         # measured_ram_gb) refused every load of a 83 GB model on a 54 GB host.
-        _self = self._self_sized_ram_need(cfg)
+        # The registered cfg is the runtime kwargs built from the entry, without
+        # its backend or engine blocks, so the engine is read from the entry
+        # itself -- by the name the client asked for first: one file can have an
+        # entry per engine, and only the alias says which one this load is.
+        _ent = cfg if cfg.get("backend") else None
+        if _ent is None:
+            _bts = getattr(self, "model_backend_types", {}) or {}
+            for _k in (requested_id, resolved_name, model_key):
+                if _k:
+                    _ent = _model_entry_for(_k, engine=str(_bts.get(model_key) or ""))
+                    if _ent:
+                        break
+        _self = self._self_sized_ram_need(_ent or {})
         if _self is not None:
             if _self <= 0:
                 print(f"Loading '{model_key}': its engine sizes its own host RAM "
