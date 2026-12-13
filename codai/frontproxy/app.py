@@ -113,6 +113,18 @@ _NONSTREAM_RETRY_S = 5.0
 _NONSTREAM_RETRY_STATUS = {425, 429, 503}
 
 
+class _ClientGone(Exception):
+    """The client disconnected while the front was waiting to retry."""
+
+
+async def _client_gone(request) -> bool:
+    """True once the client of ``request`` has disconnected."""
+    try:
+        return bool(await request.is_disconnected())
+    except Exception:
+        return False
+
+
 class FrontProxy:
     def __init__(self, config, config_dir=None):
         self.config = config
@@ -2861,12 +2873,25 @@ class FrontProxy:
                 for _try in range(_NONSTREAM_RETRIES):
                     if rp_resp.status_code not in _NONSTREAM_RETRY_STATUS:
                         break
+                    # Nobody is waiting any more: stop. Each retry asks the
+                    # engine for the model again, so retrying for a client that
+                    # left re-ran a failed load up to five more times for nobody
+                    # (zeiss, 2026-12-12: ~15 reloads in a day).
+                    if await _client_gone(request):
+                        print(f"[front] {model or path}: client left while the engine "
+                              f"answered {rp_resp.status_code}; not retrying", flush=True)
+                        break
                     try:
                         await rp_resp.aclose()
                     except Exception:
                         pass
                     import asyncio as _asyncio
                     await _asyncio.sleep(_NONSTREAM_RETRY_S)
+                    if await _client_gone(request):
+                        print(f"[front] {model or path}: client left during the retry "
+                              f"wait; not retrying", flush=True)
+                        # Released by the handler below; nobody reads the answer.
+                        raise _ClientGone()
                     rp_req = self._lc(engine, path).build_request(
                         method, url, headers=self._eh(engine, headers),
                         params=request.query_params, content=body_bytes)

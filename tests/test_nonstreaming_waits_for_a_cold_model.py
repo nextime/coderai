@@ -25,3 +25,30 @@ def test_the_non_streaming_forward_retries_not_ready_answers():
     assert "_NONSTREAM_RETRY_STATUS" in tail and "_NONSTREAM_RETRIES" in tail
     assert "is_inference_path(path)" in tail            # only inference, never admin/data
     assert "build_request(" in tail                     # a fresh request per attempt
+
+
+def test_no_retry_once_the_client_has_left():
+    # Each retry asks the engine for the model again: retrying for a client that
+    # left re-ran a failed load for nobody (zeiss, 2026-12-12: ~15 reloads).
+    src = inspect.getsource(F.FrontProxy.proxy)
+    i = src.index("for _try in range(_NONSTREAM_RETRIES):")
+    loop = src[i:i + 2500]
+    assert loop.count("_client_gone(request)") == 2    # before the wait and after it
+
+
+def test_client_gone_reads_the_disconnect_and_never_raises():
+    import asyncio
+
+    class R:
+        def __init__(self, v):
+            self.v = v
+
+        async def is_disconnected(self):
+            if isinstance(self.v, Exception):
+                raise self.v
+            return self.v
+
+    run = asyncio.run
+    assert run(F._client_gone(R(True))) is True
+    assert run(F._client_gone(R(False))) is False
+    assert run(F._client_gone(R(RuntimeError("x")))) is False
