@@ -2103,6 +2103,9 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
             # to load a 154 GB GGUF with transformers. Other backend pins are
             # stripped below: vulkan/opencl say something about THIS machine.
             "backend", "ds4", "colibri", "k3", "llamasrv", "llamampere",
+            # Companion files and the vision projector, named by URL or Hub file
+            # so the pod can fetch them (a local path is dropped below).
+            "files", "mmproj",
             "strata", "qwenflash", "magnitude", "maya", "glmflashlite",
             # …and the vLLM block, for the same reason: tool-call syntax,
             # context and memory shape describe the MODEL, and a pod that does
@@ -2127,6 +2130,13 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
             )
     out = {k: entry[k] for k in keep if k in entry and entry[k] is not None}
     out["path"] = path
+    # A projector or companion file named by a local path means nothing on the
+    # pod: drop it, so the pod serves without it instead of failing on a path.
+    if str(out.get("mmproj") or "").startswith(("/", "~")):
+        out.pop("mmproj", None)
+    if isinstance(out.get("files"), dict):
+        out["files"] = {k: v for k, v in out["files"].items()
+                        if not str(v or "").startswith(("/", "~"))}
     if not out.get("model_type"):
         # WITHOUT THIS the pod registers it as a text model. `model_type` is in
         # `keep` above, but a models.json entry does not carry one -- the kind

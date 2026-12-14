@@ -112,6 +112,7 @@ class LlamaSrvBackend(VllmBackend):
             pass
 
         model_path = self._resolve_gguf(model_name)
+        self._cfg = self._with_companion_files(model_name, _key)
         model_path, launch_env = self._loop_plan(model_name, _key, model_path)
         from codai.models.launch_sig import launch_signature
         self._sig_name, self._sig_engine = model_name, _key
@@ -231,6 +232,42 @@ class LlamaSrvBackend(VllmBackend):
         except Exception:
             return None
 
+    def _with_companion_files(self, model_name: str, key: str):
+        """The engine config with every ``{file:NAME}`` in extra_args/extra_env
+        replaced by a local path to the entry's ``files[NAME]``.
+
+        Some models need more than their GGUF: a separate table, a draft model, a
+        profile. On this machine those are paths; on a rented pod they are not
+        there, so the entry names each one once -- a local path, a URL or a Hub
+        file -- and the arguments refer to it by name. Each is fetched into the
+        same cache the model itself uses. One that cannot be found or fetched
+        stops the launch: the server would otherwise start without it and serve
+        a model that is not the one configured.
+        """
+        entry = self._entry_for(model_name) or {}
+        files = entry.get("files")
+        extra = str(getattr(self._cfg, "extra_args", "") or "")
+        env = str(getattr(self._cfg, "extra_env", "") or "")
+        if not isinstance(files, dict) or "{file:" not in extra + env:
+            return self._cfg
+        for name, src in files.items():
+            tok = "{file:%s}" % name
+            if tok not in extra and tok not in env:
+                continue
+            local = _local_or_fetched(str(src or ""))
+            if not local:
+                raise RuntimeError(f"{model_name}: companion file {name!r} ({src}) "
+                                   "is not on disk and could not be fetched")
+            extra, env = extra.replace(tok, local), env.replace(tok, local)
+        import re as _re
+        left = _re.findall(r"\{file:([^}]*)\}", extra + env)
+        if left:
+            raise RuntimeError(f"{model_name}: extra_args/extra_env name file(s) "
+                               f"{sorted(set(left))} that the entry's 'files' does not define")
+        from codai.backends.overrides import apply
+        return apply(self._cfg, {"extra_args": extra, "extra_env": env},
+                     _LLAMASRV_FIELDS, key)
+
     def _resolve_mmproj(self, model_name: str) -> Optional[str]:
         """The vision projector for this model, if it has one that exists.
 
@@ -250,9 +287,9 @@ class LlamaSrvBackend(VllmBackend):
         mm = str(entry.get("mmproj") or "").strip()
         if not mm:
             return None
-        mm = os.path.expanduser(mm)
-        if os.path.isfile(mm):
-            return os.path.abspath(mm)
+        got = _local_or_fetched(mm)
+        if got:
+            return got
         print(f"[llamasrv] {model_name}: mmproj {mm!r} is declared but not on disk; "
               "serving without vision rather than refusing to start", flush=True)
         return None
@@ -340,6 +377,27 @@ class LlamaSrvBackend(VllmBackend):
 #: Explicitly NOT here: install_dir, auto_build, service_url and api_key, which
 #: are install-level, and require_matching_arch -- a per-model block must not be
 #: able to switch off the architecture gate for everyone sharing the build.
+def _local_or_fetched(src: str) -> Optional[str]:
+    """A local file for ``src``: the path itself when it exists, else a URL or
+    Hub file fetched into the shared model cache. None when neither works."""
+    import os
+    p = os.path.expanduser((src or "").strip())
+    if not p:
+        return None
+    if os.path.isfile(p):
+        return os.path.abspath(p)
+    if p.startswith(("http://", "https://")) or (
+            not os.path.isabs(p) and "/" in p and " " not in p):
+        try:
+            from codai.models.cache import load_model as _fetch
+            got = _fetch(p)
+            if got and os.path.isfile(got):
+                return os.path.abspath(got)
+        except Exception as exc:
+            print(f"[llamasrv] could not fetch {p!r}: {exc}", flush=True)
+    return None
+
+
 _LLAMASRV_FIELDS = (
     "tree", "repo_url", "git_ref", "cuda_architectures", "extra_cmake_args",
     "ctx", "n_gpu_layers", "parallel", "flash_attn", "cache_type_k",
