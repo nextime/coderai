@@ -69,3 +69,20 @@ def test_the_cache_writes_and_finds_the_same_name():
     """The download and every lookup agree on the file a URL lands in."""
     assert url_cache_filename(URL).endswith("_Qwen4-ATX.gguf")
     assert url_cache_filename("https://h/x/model?sig=abc").endswith("_model.bin")
+
+
+def test_a_loaded_url_model_is_found_by_its_cache_file(monkeypatch):
+    """The second request must reuse the running model, not reload it.
+
+    Loaded under the URL, asked for by the cache file (what the alias
+    resolves to once downloaded): before, that missed, evicted the running
+    model as "another" one, and relaunched the server for every request."""
+    mm, cached = _manager(monkeypatch)
+    mm.config[cached] = {"load_mode": "on-request"}
+    mm.config[URL] = {"load_mode": "on-request"}
+    running = object()
+    mm.models[URL] = running
+    out = mm.request_model(cached, "text")
+    assert out.get("model_object") is running, out
+    out = mm.request_model("beta", "text")
+    assert out.get("model_object") is running, out

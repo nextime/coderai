@@ -393,6 +393,21 @@ def _public_model_name(name) -> str:
     return n
 
 
+def _url_as_cache_file(name) -> str:
+    """A URL as the file it is downloaded to; any other name unchanged.
+
+    A model named by URL is loaded under the URL but registered under its
+    cache file, and a request can arrive as either. They are one model, so the
+    already-loaded check compares them by that file. Missing it, a pod evicted
+    its own running model on EVERY request and relaunched llama-server: ~95 s
+    per answer for a 1 s generation (Aruba, 2026-12-15, Qwen4 on an RTX 4090)."""
+    n = str(name or "")
+    if n.lower().startswith(("http://", "https://")):
+        from codai.models.cache import url_cache_filename
+        return url_cache_filename(n)
+    return n
+
+
 _URL_CACHE_FILE = re.compile(r"^[0-9a-f]{64}_.+")
 
 
@@ -7554,6 +7569,7 @@ class MultiModelManager:
                 return s[:-5] if s.lower().endswith(".gguf") else s
 
             short = _norm_id(resolved_name)
+            short_file = _norm_id(_url_as_cache_file(resolved_name))
             for k, v in self.models.items():
                 # Keys from another namespace are keys, not model names. The
                 # image edit endpoints keep their own pipelines in self.models
@@ -7569,7 +7585,8 @@ class MultiModelManager:
                     continue
                 k_name = k[len(type_prefix):] if type_prefix and k.startswith(type_prefix) else k
                 if (k_name == resolved_name or k_name.split("/")[-1] == resolved_name.split("/")[-1]
-                        or _norm_id(k_name) == short):
+                        or _norm_id(k_name) == short
+                        or _norm_id(_url_as_cache_file(k_name)) == short_file):
                     model_key = k
                     resolved_name = k_name
                     existing_model = v
