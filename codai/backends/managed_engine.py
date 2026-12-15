@@ -52,27 +52,9 @@ _FIELDS = (
 )
 
 
-def _hub_shards(src: str) -> Optional[str]:
-    """Fetch ``org/repo:PATTERN`` from the Hub; the first matching .gguf, else the folder.
-
-    Into the shared HF cache, resumable, once: a second load finds the files and
-    downloads nothing. None when ``src`` is not of that form.
-    """
-    import re
-    m = re.fullmatch(r"([\w.-]+/[\w.-]+):(.+)", src or "")
-    if not m or src.startswith(("/", "~", ".")):
-        return None
-    repo, pattern = m.group(1), m.group(2).strip()
-    from huggingface_hub import snapshot_download
-    print(f"[engine] fetching {repo} files {pattern!r} (resumable)", flush=True)
-    root = snapshot_download(repo_id=repo, allow_patterns=[pattern])
-    import glob
-    files = sorted(f for f in glob.glob(os.path.join(root, pattern), recursive=True)
-                   if os.path.isfile(f))
-    if not files:
-        raise RuntimeError(f"{repo}: no file matches {pattern!r}")
-    ggufs = [f for f in files if f.lower().endswith(".gguf")]
-    return ggufs[0] if ggufs else os.path.dirname(files[0])
+# One downloader for every engine that serves a Hub shard set (llamasrv too):
+# it lives with the model cache. The old name stays for callers and tests.
+from codai.models.cache import hub_shards as _hub_shards  # noqa: E402
 
 
 class ManagedEngineBackend(LlamaSrvBackend):

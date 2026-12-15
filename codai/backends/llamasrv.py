@@ -198,7 +198,20 @@ class LlamaSrvBackend(VllmBackend):
                 if u:
                     return u
                 cand = path
-        # Nothing local yet. If the model names a URL or an HF repo, fetch it
+        # Nothing local yet. A split GGUF on the Hub ("org/repo:IQ3_S/*") is
+        # fetched whole -- every shard -- by the same downloader the managed
+        # engines use; the generic resolver below would read it as a repo id
+        # and fetch at most one file (a rented pod answered "none resolved").
+        if cand:
+            try:
+                from codai.models.cache import hub_shards
+                u = _usable(hub_shards(cand) or "")
+                if u:
+                    return u
+            except Exception as exc:
+                print(f"[llamampere] could not fetch weights for {cand!r}: {exc}",
+                      flush=True)
+        # If the model names a URL or an HF repo, fetch it
         # through the in-process backend's resolver, which downloads once into the
         # shared GGUF cache and returns the local path — exactly what a rented
         # fork pod needs, since the fork server takes a file, not a repo.
@@ -386,6 +399,15 @@ def _local_or_fetched(src: str) -> Optional[str]:
         return None
     if os.path.isfile(p):
         return os.path.abspath(p)
+    try:
+        # "org/repo:file.gguf" -- a Hub file named with its repo, as an entry's
+        # mmproj is when the model's own path is a Hub shard set.
+        from codai.models.cache import hub_shards
+        got = hub_shards(p)
+        if got and os.path.isfile(got):
+            return os.path.abspath(got)
+    except Exception as exc:
+        print(f"[llamasrv] could not fetch {p!r}: {exc}", flush=True)
     if p.startswith(("http://", "https://")) or (
             not os.path.isabs(p) and "/" in p and " " not in p):
         try:

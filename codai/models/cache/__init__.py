@@ -173,6 +173,34 @@ def url_cache_filename(url: str) -> str:
     return f"{hashlib.sha256(url.encode()).hexdigest()}_{filename}"
 
 
+def hub_shards(src: str) -> Optional[str]:
+    """Fetch ``org/repo:PATTERN`` from the Hub; the first matching .gguf, else the folder.
+
+    A split GGUF is named this way (``org/repo-GGUF:IQ3_S/*``): every file the
+    pattern matches is fetched, because llama-server and the managed engines take
+    the whole shard set, and a single-file fetch would hand them half a model.
+    A single file works the same way (``org/repo:mmproj-F16.gguf``).
+
+    Into the shared HF cache, resumable, once: a second load finds the files and
+    downloads nothing. None when ``src`` is not of that form.
+    """
+    import re
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+):(.+)", src or "")
+    if not m or src.startswith(("/", "~", ".")):
+        return None
+    repo, pattern = m.group(1), m.group(2).strip()
+    from huggingface_hub import snapshot_download
+    print(f"[engine] fetching {repo} files {pattern!r} (resumable)", flush=True)
+    root = snapshot_download(repo_id=repo, allow_patterns=[pattern])
+    import glob
+    files = sorted(f for f in glob.glob(os.path.join(root, pattern), recursive=True)
+                   if os.path.isfile(f))
+    if not files:
+        raise RuntimeError(f"{repo}: no file matches {pattern!r}")
+    ggufs = [f for f in files if f.lower().endswith(".gguf")]
+    return ggufs[0] if ggufs else os.path.dirname(files[0])
+
+
 def get_cached_model_path(model_path: str) -> Optional[str]:
     """
     Check if a model is already cached. Works with URLs, HF model IDs, and local files.

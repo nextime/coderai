@@ -7628,6 +7628,14 @@ def shared_pool_seed_entries(pool_name: str, exclude_id: str = "") -> list:
     return out
 
 
+def _same_model(a: Optional[dict], b: Optional[dict]) -> bool:
+    """Whether two models.json entries describe the same model (by id, else alias)."""
+    def key(e):
+        e = e or {}
+        return str(e.get("id") or e.get("alias") or "").strip()
+    return bool(key(a)) and key(a) == key(b)
+
+
 def get_pod_pool(model_key, account_cfg, mcfg: "RunpodModelConfig", served_name,
                  shared: bool = False, entry: dict = None) -> RunpodPodPool:
     """The pool for ``model_key``, created on first use.
@@ -7645,6 +7653,14 @@ def get_pod_pool(model_key, account_cfg, mcfg: "RunpodModelConfig", served_name,
         elif not shared:
             # refresh config each load so edits take effect
             pool.account, pool.mcfg, pool.served = account_cfg, mcfg, served_name
+        elif _same_model(entry, pool.entry):
+            # A shared pool is shaped by the model that created it, and a joiner
+            # must not redefine it -- but that model itself may. Without this an
+            # edit to its own entry (cards, CUDA versions, fallback) was ignored
+            # until the process restarted: Aruba, 2026-12-15, a named pool kept
+            # renting cards its fixed entry no longer allowed.
+            pool.account, pool.mcfg, pool.served = account_cfg, mcfg, served_name
+            pool.entry = dict(entry)
         if shared and str(model_key).startswith("pool:"):
             # Every name this pod must answer for, not just the one that rented
             # it: the adapters are registered when its engine STARTS, so a model
