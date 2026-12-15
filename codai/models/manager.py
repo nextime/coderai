@@ -8286,6 +8286,13 @@ class MultiModelManager:
                         else:
                             raw = m.get("path") or m.get("id") or ""
                             alias = m.get("alias") or ""
+                            # A path given as a URL is never published as a model
+                            # id: the URL can carry a private download path or a
+                            # token, and /v1/models goes to every key holder. The
+                            # file name stands for it (the model still resolves by
+                            # its alias, id or file name).
+                            if raw.lower().startswith(("http://", "https://")):
+                                raw = raw.split("?", 1)[0].split("#", 1)[0].rstrip("/").split("/")[-1]
                             # Auto-derive a clean alias for GGUF files that have no
                             # explicit alias so the full filesystem path isn't exposed.
                             if not alias and raw.lower().endswith(".gguf"):
