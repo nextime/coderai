@@ -930,8 +930,17 @@ class RunpodClient:
                    entrypoint: Optional[list] = None,
                    start_cmd: Optional[list] = None,
                    network_volume_id: str = "", direct_tcp: bool = False,
-                   allowed_cuda_versions: Optional[list] = None) -> str:
+                   allowed_cuda_versions: Optional[list] = None,
+                   min_ram_gb: int = 0, min_vcpus: int = 0) -> str:
         """Provision a pod (on-demand or interruptible/spot). Returns the pod id.
+
+        ``min_ram_gb`` / ``min_vcpus`` are floors on the HOST: the same card is
+        sold on machines with very different system RAM and CPUs (an A40 pod
+        can come with ~46 GB or with several times that), and a model that
+        keeps part of its weights in host memory needs the bigger ones. Both
+        are for the whole pod; 0 leaves RunPod's own default. GraphQL takes
+        them as ``minMemoryInGb`` / ``minVcpuCount``, REST v1 per GPU as
+        ``minRAMPerGPU`` / ``minVCPUPerGPU``.
 
         ``allowed_cuda_versions`` (e.g. ``["13.0", "13.1"]``) restricts placement
         to hosts whose driver supports one of them -- RunPod's
@@ -972,7 +981,8 @@ class RunpodClient:
                 is_spot=is_spot, bid_per_gpu=bid_per_gpu,
                 data_center_id=data_center_id, registry_auth_id=registry_auth_id,
                 entrypoint=entrypoint, start_cmd=start_cmd, direct_tcp=direct_tcp,
-                allowed_cuda_versions=allowed_cuda_versions)
+                allowed_cuda_versions=allowed_cuda_versions,
+                min_ram_gb=min_ram_gb, min_vcpus=min_vcpus)
         env_list = [{"key": str(k), "value": str(v)} for k, v in (env or {}).items()]
         ports = f"{int(port)}/{'tcp' if direct_tcp else 'http'}"
         common = {
@@ -992,6 +1002,10 @@ class RunpodClient:
             common["dataCenterId"] = data_center_id
         if allowed_cuda_versions:
             common["allowedCudaVersions"] = [str(v) for v in allowed_cuda_versions]
+        if int(min_ram_gb or 0) > 0:
+            common["minMemoryInGb"] = int(min_ram_gb)
+        if int(min_vcpus or 0) > 0:
+            common["minVcpuCount"] = int(min_vcpus)
         # A private image needs credentials RunPod holds for you: create them under
         # Settings -> Container Registry Credentials and paste the id here. Public
         # images (vLLM, llama.cpp, a public coderai) need none.
@@ -1073,7 +1087,8 @@ class RunpodClient:
                          registry_auth_id, entrypoint, start_cmd,
                          network_volume_id: str = "", direct_tcp: bool = False,
                          global_volume_id: str = "", docker_args: str = "",
-                         allowed_cuda_versions: Optional[list] = None) -> str:
+                         allowed_cuda_versions: Optional[list] = None,
+                         min_ram_gb: int = 0, min_vcpus: int = 0) -> str:
         """Create a pod through REST API v2 (POST /v2/pods).
 
         Used for entrypoint/cmd overrides (GraphQL has none) and whenever
@@ -1126,6 +1141,13 @@ class RunpodClient:
             body["dataCenterIds"] = [data_center_id]
         if allowed_cuda_versions:
             body["allowedCudaVersions"] = [str(v) for v in allowed_cuda_versions]
+        # Per GPU here (the pod total spread over its cards, rounded up), where
+        # GraphQL takes the pod total.
+        _n = max(1, int(gpu_count or 1))
+        if int(min_ram_gb or 0) > 0:
+            body["minRAMPerGPU"] = -(-int(min_ram_gb) // _n)
+        if int(min_vcpus or 0) > 0:
+            body["minVCPUPerGPU"] = -(-int(min_vcpus) // _n)
         if registry_auth_id:
             body["containerRegistryAuthId"] = registry_auth_id
         if network_volume_id:

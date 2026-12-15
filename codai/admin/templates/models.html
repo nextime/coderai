@@ -1223,6 +1223,8 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
                 settings travel to the pod, so it reads a page the same way.
               </span></div>
             <div class="form-row" style="margin:0"><label class="form-label">Disk (GB)</label><input type="number" id="cfg-rp-disk" class="form-input" min="1" placeholder="40"></div>
+            <div class="form-row" style="margin:0"><label class="form-label">Min pod RAM (GB)</label><input type="number" id="cfg-rp-min-ram" class="form-input" min="0" placeholder="RunPod default" title="Only hosts with at least this much system RAM for the whole pod. The same card is sold on machines with very different RAM; a model that keeps experts or tables in host memory needs the bigger ones. Blank = RunPod's default. Fewer hosts qualify, so a card can show as unavailable."></div>
+            <div class="form-row" style="margin:0"><label class="form-label">Min pod vCPUs</label><input type="number" id="cfg-rp-min-vcpus" class="form-input" min="0" placeholder="RunPod default" title="Only hosts with at least this many vCPUs for the whole pod. Blank = RunPod's default."></div>
             <div class="form-row" style="margin:0"><label class="form-label">Port</label><input type="number" id="cfg-rp-port" class="form-input" min="1" placeholder="8000"></div>
           </div>
           <div class="form-row" style="margin:.5rem 0 0">
@@ -5702,6 +5704,8 @@ function _populateRunpod(s){
   set('cfg-rp-load', rp.load_timeout_s != null ? rp.load_timeout_s : '');
   set('cfg-rp-image', rp.image || '');
   set('cfg-rp-disk', rp.container_disk_gb != null ? rp.container_disk_gb : '');
+  set('cfg-rp-min-ram', rp.min_ram_gb ? rp.min_ram_gb : '');
+  set('cfg-rp-min-vcpus', rp.min_vcpus ? rp.min_vcpus : '');
   set('cfg-rp-port', rp.port != null ? rp.port : '');
   const env = rp.env || {};
   set('cfg-rp-env', Object.keys(env).map(k=>k+'='+env[k]).join(' '));
@@ -5917,6 +5921,8 @@ function _collectRunpod(){
     load_timeout_s:     intOrU('cfg-rp-load'),
     image:              (val('cfg-rp-image') || '').trim(),
     container_disk_gb:  intOrU('cfg-rp-disk'),
+    min_ram_gb:         intOrU('cfg-rp-min-ram'),
+    min_vcpus:          intOrU('cfg-rp-min-vcpus'),
     port:               intOrU('cfg-rp-port'),
     env:                Object.keys(env).length ? env : undefined,
     cost_limit_usd:     numOrU('cfg-rp-cost-limit'),

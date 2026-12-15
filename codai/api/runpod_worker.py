@@ -151,6 +151,11 @@ class RunpodModelConfig:
     # /AI/…/foo.gguf path means nothing on a rented machine.
     hf_gguf: str = ""
     container_disk_gb: int = 40
+    # Floors on the host machine, for the whole pod (0 = RunPod's default).
+    # One card type is sold on hosts with very different system RAM: a model
+    # that keeps experts or tables in host memory is killed on the small ones.
+    min_ram_gb: int = 0
+    min_vcpus: int = 0
     volume_gb: int = 0
     port: int = 8000
     ctx: int = 0
@@ -2552,6 +2557,8 @@ def parse_model_runpod(block: Optional[dict]) -> RunpodModelConfig:
     cfg.served_model = (b.get("served_model") or "").strip()
     cfg.hf_gguf = (b.get("hf_gguf") or "").strip()
     cfg.container_disk_gb = _as_int(b.get("container_disk_gb"), cfg.container_disk_gb)
+    cfg.min_ram_gb = max(0, _as_int(b.get("min_ram_gb"), cfg.min_ram_gb))
+    cfg.min_vcpus = max(0, _as_int(b.get("min_vcpus"), cfg.min_vcpus))
     cfg.volume_gb = _as_int(b.get("volume_gb"), cfg.volume_gb)
     cfg.port = _as_int(b.get("port"), cfg.port) or 8000
     cfg.ctx = _as_int(b.get("ctx"), cfg.ctx)
@@ -2662,7 +2669,7 @@ ENGINE_RULE_RUNPOD_KEYS = (
     "image", "docker_args", "health_path", "source", "hf_repo", "hf_gguf",
     "model_url", "model_url_is_tar", "quantization", "ctx", "volume_path",
     "allowed_cuda_versions", "registry_auth_id", "container_disk_gb",
-    "direct_tcp", "boot_timeout_s", "load_timeout_s", "env",
+    "min_ram_gb", "min_vcpus", "direct_tcp", "boot_timeout_s", "load_timeout_s", "env",
 )
 #: Keys a rule itself is made of, beside the overrides.
 _ENGINE_RULE_OWN_KEYS = ("gpus", "engine", "entry", "runpod")
@@ -4229,7 +4236,9 @@ class RunpodPodPool:
                                       or getattr(self.account, "registry_auth_id", "") or ""),
                     entrypoint=plan.get("entrypoint"), start_cmd=plan.get("start_cmd"),
                     direct_tcp=bool(kit["direct"]),
-                    allowed_cuda_versions=list(getattr(kit["mcfg"], "allowed_cuda_versions", None) or []))
+                    allowed_cuda_versions=list(getattr(kit["mcfg"], "allowed_cuda_versions", None) or []),
+                    min_ram_gb=int(getattr(kit["mcfg"], "min_ram_gb", 0) or 0),
+                    min_vcpus=int(getattr(kit["mcfg"], "min_vcpus", 0) or 0))
                 _forget_unavailable(sel.get("gpu_type_id"), _dc)
                 if rules:
                     # What THIS pod runs, for the boot that follows and for
