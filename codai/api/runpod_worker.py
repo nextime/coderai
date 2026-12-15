@@ -3150,6 +3150,34 @@ def _select_gpu(client, mcfg: "RunpodModelConfig", account_cfg) -> dict:
     return _rank_gpus(client, mcfg, account_cfg)[0]
 
 
+def _model_cannot_load_error():
+    """The ModelCannotLoad class, built on RunpodError (imported lazily, as the
+    client module is everywhere in this file)."""
+    global ModelCannotLoad
+    if ModelCannotLoad is None:
+        from codai.api.runpod_client import RunpodError
+
+        class _ModelCannotLoad(RunpodError):
+            """A pod booted and its engine refused the model.
+
+            ``card_dependent`` says whether another card could change that: an
+            out-of-memory on a 24 GB card may load on a 48 GB one, but a missing
+            file, a bad argument or an unsupported architecture fails the same
+            way on every card -- and every retry is another rented pod paying
+            for a full image pull and weight download to learn it again (Aruba,
+            2026-12-15: three pods per request for one missing argument).
+            """
+            def __init__(self, msg: str, card_dependent: bool):
+                super().__init__(msg)
+                self.card_dependent = bool(card_dependent)
+
+        ModelCannotLoad = _ModelCannotLoad
+    return ModelCannotLoad
+
+
+ModelCannotLoad = None
+
+
 class BootCancelled(Exception):
     """An anticipatory boot was released before it finished.
 
@@ -3582,6 +3610,22 @@ _FATAL_LOAD_MARKERS = (
     "error loading model",
     "unknown backend",
 )
+
+
+#: Words that make a load failure the CARD's fault: the model did not fit this
+#: machine, so a bigger card may serve it and retrying on the next candidate is
+#: right. Specific on purpose -- llamAmpere's own message for a missing
+#: companion file mentions "free device memory" (it fails inside the fit step),
+#: and that failure is the same on every card.
+_CARD_DEPENDENT_MARKERS = re.compile(
+    r"out of memory|outofmemory|\boom\b|cudamalloc|failed to allocate|"
+    r"not enough memory|insufficient memory|no available memory|"
+    r"cuda_error_out_of_memory|exceeds? (the )?available", re.I)
+
+
+def load_failure_is_card_dependent(text: str) -> bool:
+    """True when a model's load failure may go away on another (bigger) card."""
+    return bool(_CARD_DEPENDENT_MARKERS.search(text or ""))
 
 
 def warmup_fatal_reason(status: int, body: str) -> str:
@@ -4714,10 +4758,11 @@ class RunpodPodPool:
                       f"{reply.status_code} after {took:.0f}s and the model "
                       f"CANNOT LOAD — tearing the pod down rather than letting "
                       f"it bill with a dead engine: {fatal}", flush=True)
-                raise RunpodError(
+                raise _model_cannot_load_error()(
                     f"pod {pod_id} rented for {self.model_key!r} answered "
                     f"HTTP {reply.status_code}: the model cannot load on this "
-                    f"machine ({fatal})")
+                    f"machine ({fatal})",
+                    card_dependent=load_failure_is_card_dependent(body))
             print(f"[runpod] pod {pod_id}: warm-up answered HTTP "
                   f"{reply.status_code} after {took:.0f}s — serving anyway "
                   f"({str(reply.text)[:200]})", flush=True)
@@ -4995,6 +5040,11 @@ class RunpodPodPool:
                 with _pools_lock:
                     _provisioning_ids.discard(pod_id)
                     _provisioning_info.pop(pod_id, None)
+                stop = self._no_retry_reason(exc)
+                if stop:
+                    print(f"[runpod] {self.model_key!r}: NOT retrying on another "
+                          f"machine — {stop}", flush=True)
+                    raise
                 if attempts < self.MAX_PROVISION_ATTEMPTS and idx < len(ranked):
                     print(f"[runpod] retrying on the next machine "
                           f"(attempt {attempts + 1}/{self.MAX_PROVISION_ATTEMPTS})", flush=True)
@@ -5442,6 +5492,45 @@ class RunpodPodPool:
             mean = float(threshold)
         want = int(-(-load // mean))          # ceil, in weighted pod-equivalents
         return max(1, min(self.effective_max_pods(), want))
+
+    def _no_retry_reason(self, exc: BaseException) -> str:
+        """Why a failed boot must NOT be retried on the next card, or "".
+
+        A retry rents another pod -- a full image pull and weight download --
+        so it is only worth it when the next card can change the outcome.
+        Two cases where it cannot:
+
+        * the engine refused the model for a reason that is not the card's
+          (a missing file or argument, an unsupported model): every card fails
+          it identically;
+        * the model was disabled while the boot ran: nobody may use the pod
+          even if the next one works.
+        """
+        mcl = ModelCannotLoad
+        if mcl is not None and isinstance(exc, mcl) and not exc.card_dependent:
+            return ("the engine refused the model for a reason another card "
+                    "does not change (not out-of-memory); fix the model's "
+                    "configuration or image, then ask again")
+        if self._model_disabled():
+            return "the model was disabled while the pod booted"
+        return ""
+
+    def _model_disabled(self) -> bool:
+        """True when every model this pool serves is now parked `enabled: false`."""
+        names = [str(n) for n in (getattr(self, "served", "") or "",
+                                  str(self.model_key or "")) if n]
+        names = [n[len("pool:"):] if n.startswith("pool:") else n for n in names]
+        seen = False
+        for n in dict.fromkeys(names):
+            try:
+                e = _model_entry(n)
+            except Exception:                              # noqa: BLE001
+                e = None
+            if isinstance(e, dict):
+                seen = True
+                if e.get("enabled") is not False:
+                    return False
+        return seen
 
     def _boot_cancelled(self, epoch: int) -> bool:
         """Was this boot released while it was still booting?
@@ -9954,31 +10043,31 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
                     card = ""
             kit = kit_for_gpu(card)
             if not kit:
-                print(f"[runpod] not adopting pod {pod_id}: it runs on "
-                      f"{card or '(an unrecorded card)'}, and no engine_by_gpu "
-                      f"rule of this pool takes that card", flush=True)
+                _refuse_survivor(pod_id, info,
+                                 f"it runs on {card or '(an unrecorded card)'}, and "
+                                 f"no engine_by_gpu rule of this pool takes that card")
                 continue
             want_image = str(kit.get("image") or "")
             probe_path = str(kit.get("health_path") or health_path)
             theirs_eng = str(info.get("engine") or "")
             if theirs_eng and kit.get("engine") and theirs_eng != kit.get("engine"):
-                print(f"[runpod] not adopting pod {pod_id}: it runs engine "
-                      f"{theirs_eng}, and this pool now runs "
-                      f"{kit.get('engine')} on {card}", flush=True)
+                _refuse_survivor(pod_id, info,
+                                 f"it runs engine {theirs_eng}, and this pool now "
+                                 f"runs {kit.get('engine')} on {card}")
                 continue
         if want_image:
             theirs = str(info.get("image") or "")
             if theirs != str(want_image):
-                print(f"[runpod] not adopting pod {pod_id}: it runs "
-                      f"{theirs or '(an unrecorded image)'}, this pool runs "
-                      f"{want_image}", flush=True)
+                _refuse_survivor(pod_id, info,
+                                 f"it runs {theirs or '(an unrecorded image)'}, this "
+                                 f"pool runs {want_image}")
                 continue
         if gpus:
             card = str(info.get("gpu") or "")
             if not card or not any(_gpu_name_matches(card, w) for w in gpus):
-                print(f"[runpod] not adopting pod {pod_id}: it runs on "
-                      f"{card or '(an unrecorded card)'}, this pool asks for "
-                      f"{', '.join(gpus)}", flush=True)
+                _refuse_survivor(pod_id, info,
+                                 f"it runs on {card or '(an unrecorded card)'}, this "
+                                 f"pool asks for {', '.join(gpus)}")
                 continue
         key = str(info.get("key") or "") or api_key
         if _pod_health_ok(url, path=probe_path, api_key=key, timeout=15.0):
@@ -10006,7 +10095,33 @@ def find_shared_pod(pool_key: str, health_path: str = "/v1/models",
     return None, "", "", 0.0
 
 
-def _terminate_unreachable_survivor(pod_id: str) -> bool:
+def _refuse_survivor(pod_id: str, info: dict, why: str) -> None:
+    """A pool will not adopt this pod -- and, when the pod is ORPHANED, ends it.
+
+    A pod "offered for adoption" lost its owner in a restart, and the only pool
+    that may take it is the one named in its registry entry -- this one. When
+    this pool's own configuration refuses it (another image, engine or card
+    than the pool now runs), nobody else ever will: it bills with no owner
+    until the stale-pod reaper's grace runs out. Measured on Aruba 2026-12-15:
+    an RTX 6000 Ada rented on the old image just before an upgrade was refused
+    with "it runs ...0.6.131, this pool runs ...0.6.133" every 15 s for ~30
+    minutes, billing all the while, until the reaper took it.
+
+    Only an orphan is ended. A pod some live process still holds (a sibling
+    engine's, on a config it has not reloaded yet) is merely not adopted, as
+    before.
+    """
+    if str(info.get("proc") or "") == "offered-for-adoption":
+        print(f"[runpod] pod {pod_id} lost its owner and this pool's configuration "
+              f"will never take it ({why}) — terminating it rather than leaving "
+              f"it to bill unowned until the reaper notices", flush=True)
+        _terminate_unreachable_survivor(pod_id, "orphan refused by its pool")
+        return
+    print(f"[runpod] not adopting pod {pod_id}: {why}", flush=True)
+
+
+def _terminate_unreachable_survivor(pod_id: str,
+                                    reason: str = "never published an address") -> bool:
     """Tear down a registered pod that can never be reached, and bill it.
 
     Used for a survivor whose boot window expired without RunPod ever
@@ -10024,7 +10139,7 @@ def _terminate_unreachable_survivor(pod_id: str) -> bool:
             print(f"[runpod] cannot terminate pod {pod_id}: no RunPod account "
                   f"configured in this process", flush=True)
             return False
-        close_bill_from_registry(pod_id, "never published an address")
+        close_bill_from_registry(pod_id, reason)
         RunpodClient(acct).terminate_pod(str(pod_id))
         unregister_pod(pod_id)
         print(f"[runpod] pod {pod_id} terminated and unregistered", flush=True)
