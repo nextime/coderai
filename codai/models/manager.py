@@ -18,6 +18,7 @@
 
 from typing import Optional, Dict, Any, List, Set
 import os
+import re
 import random
 import subprocess
 import signal
@@ -367,10 +368,25 @@ def _engine_model_id(engine: str) -> str:
 
 
 def _names_of_entry(m: dict) -> set:
-    """Everything a model entry answers to, lowercased."""
+    """Everything a model entry answers to, lowercased.
+
+    An entry whose path is a URL also answers to the file the download cache
+    keeps it in, ``<sha256(url)>_<file name>`` (codai.models.cache). Once the
+    weights are fetched the model is loaded -- and keyed -- by that local file,
+    and without this its entry, and every setting in it (the engine block, the
+    companion files, the projector), was lost: a rented pod started llAmpere
+    with none of the model's arguments (Aruba, 2026-12-15)."""
     path = str(m.get("path") or m.get("id") or "")
-    return {path.lower(), os.path.basename(path.rstrip("/")).lower(),
-            str(m.get("alias") or "").lower(), str(m.get("id") or "").lower()}
+    names = {path.lower(), os.path.basename(path.rstrip("/")).lower(),
+             str(m.get("alias") or "").lower(), str(m.get("id") or "").lower()}
+    if path.lower().startswith(("http://", "https://")):
+        import hashlib
+        base = os.path.basename(path.split("?")[0]) or "model.gguf"
+        names.add(f"{hashlib.sha256(path.encode()).hexdigest()}_{base}".lower())
+    return names
+
+
+_URL_CACHE_FILE = re.compile(r"^[0-9a-f]{64}_.+")
 
 
 def _env_seed_entries() -> list:
@@ -484,6 +500,11 @@ def _model_entries_for(model_name: str) -> list:
     if not model_name:
         return []
     name = model_name.strip().lower()
+    # A URL download in the cache is named by its file alone, wherever the cache
+    # is: look it up by that file name (see _names_of_entry).
+    _base = os.path.basename(name)
+    if _base != name and _URL_CACHE_FILE.match(_base):
+        name = _base
     found = []
     try:
         from codai.admin.routes import config_manager as cfg_mgr
