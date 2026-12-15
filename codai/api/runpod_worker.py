@@ -2075,6 +2075,7 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
     elif volume_path:
         path = volume_path
     elif (engine or engine_pod_backend(entry)) and path \
+            and not path.lower().startswith(("http://", "https://")) \
             and not _looks_like_repo_id(path) and not _looks_like_hub_files(path):
         # An engine model named by a local FILE: the basename travels. ds4
         # resolves it against the pod's GGUF cache — where its own download
@@ -2091,6 +2092,10 @@ def seed_model_env(entry: dict, served: str = "", source: str = "",
         # 2026-11-08: every pooled hf_repo model on a coderai engine image
         # booted a pod that could never load it, and the only sign was a 503
         # minutes into a rented machine.
+        #
+        # A URL is excluded for the same reason: it is what the pod downloads,
+        # and its last segment is a file name no pod has. A pooled model named
+        # by URL arrived as `Qwen4-...gguf` and could not be loaded.
         path = path.rsplit("/", 1)[-1]
     elif not path or path.startswith("/"):
         # A local path cannot be resolved on a rented machine, and nothing said
@@ -3956,13 +3961,22 @@ class RunpodPodPool:
         ``rule=None`` is the pool's own view, unchanged.
         """
         if rule is None:
-            return self.mcfg, self.entry, _model_path_for(self.model_key)
+            return self.mcfg, self.entry, self._own_path()
         base = self.entry if isinstance(self.entry, dict) else _model_entry(self.model_key)
         entry = rule_entry(base or {}, rule)
         mcfg = rule_mcfg(self.mcfg, rule)
         path = str((rule.get("entry") or {}).get("path") or "") \
-            or _model_path_for(self.model_key)
+            or self._own_path()
         return mcfg, entry, path
+
+    def _own_path(self) -> str:
+        """The model path of the entry this pool was created for.
+
+        Looked up by the pool's key first, which is the model's name for a
+        per-model pool; a named pool's key (`pool:<name>`) is no model's name,
+        so the entry the pool was given answers instead."""
+        return _model_path_for(self.model_key) \
+            or str((self.entry or {}).get("path") or "")
 
     def _launch_kit(self, rule, env_base: dict) -> dict:
         """Everything that differs per ENGINE for one pod launch.
@@ -4502,7 +4516,7 @@ class RunpodPodPool:
                 plan = {}
             else:
                 plan = pod_plan(self.mcfg, self.served, str(self.model_key),
-                                _model_path_for(self.model_key), api_key=self.api_key,
+                                self._own_path(), api_key=self.api_key,
                                 entry=self.entry, seed_entries=self.seed_entries)
             want_image = str(plan.get("image") or "")
         except Exception as exc:
@@ -8584,7 +8598,7 @@ def pool_launch_env(pool_key: str, gpu: str = "") -> dict:
         env.update(mcfg.env or {})
         return env
     plan = pod_plan(pool.mcfg, pool.served, str(pool.model_key),
-                    _model_path_for(pool.model_key), api_key=pool.api_key,
+                    pool._own_path(), api_key=pool.api_key,
                     entry=pool.entry, seed_entries=pool.seed_entries)
     return dict(plan.get("env") or {})
 

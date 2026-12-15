@@ -169,9 +169,19 @@ class RunpodBackend(ModelBackend):
             # them all until it saturates and the pool grows.
             _pkey = runpod_worker.shared_pool_key(
                 self._mcfg, model_name, runpod_worker._model_path_for(model_name))
+            # The model's OWN entry goes with it. A named pool's key is
+            # `pool:<name>`, which no models.json entry answers to, so a pool
+            # created without the entry looked itself up by that key, found
+            # nothing, and seeded its pods with an entry built from nothing but
+            # the download URL: no engine block (so no extra_args -- a model
+            # that needs `--ple <table>` was refused by llama-server), no
+            # companion files and no projector. The real entry did reach the
+            # pod, but only as a "sibling" whose URL had been cut to a bare file
+            # name, and the empty one was registered first under the same alias.
             self._pool = runpod_worker.get_pod_pool(
                 _pkey, self._acct, self._mcfg, self._served_name,
-                shared=(_pkey != model_name))
+                shared=(_pkey != model_name),
+                entry=runpod_worker._model_entry(model_name) or None)
             # A RunPod proxy URL is reachable by anyone who learns it, so the pod
             # is launched locked to a bearer token (generated when none is
             # configured) and every request we send must carry it.
