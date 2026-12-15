@@ -380,10 +380,17 @@ def _names_of_entry(m: dict) -> set:
     names = {path.lower(), os.path.basename(path.rstrip("/")).lower(),
              str(m.get("alias") or "").lower(), str(m.get("id") or "").lower()}
     if path.lower().startswith(("http://", "https://")):
-        import hashlib
-        base = os.path.basename(path.split("?")[0]) or "model.gguf"
-        names.add(f"{hashlib.sha256(path.encode()).hexdigest()}_{base}".lower())
+        from codai.models.cache import url_cache_filename
+        names.add(url_cache_filename(path).lower())
     return names
+
+
+def _public_model_name(name) -> str:
+    """A model name fit to show a caller: a URL is reduced to its file name."""
+    n = str(name or "")
+    if n.lower().startswith(("http://", "https://")):
+        return n.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return n
 
 
 _URL_CACHE_FILE = re.compile(r"^[0-9a-f]{64}_.+")
@@ -3518,6 +3525,18 @@ class MultiModelManager:
         allowed = self.get_all_allowed_identifiers()
         if requested_or_resolved in allowed:
             return True
+
+        # A model named by URL is registered under the file the URL was
+        # downloaded to (set_default_model renames it once fetched), while its
+        # alias still points at the URL. Without this, the first request after
+        # the download loaded the model and every later one was refused with
+        #   Model '<url>' is not available. Use one of: <cache file>, ...
+        # -- on a rented pod, after paying for the boot (Aruba, 2026-12-15).
+        if requested_or_resolved.lower().startswith(("http://", "https://")):
+            from codai.models.cache import url_cache_filename
+            cached = url_cache_filename(requested_or_resolved)
+            if any(a == cached or a.endswith("/" + cached) for a in allowed):
+                return True
 
         # Also accept prefixed forms that the caller may have built
         if model_type and model_type != "text":
@@ -7455,7 +7474,10 @@ class MultiModelManager:
                 'model_object': None,
                 'config': {},
                 'already_loaded': False,
-                'error': f"Model '{resolved_name}' is not available. Use one of: {', '.join(allowed_ids)}",
+                # File names only: a URL can carry a private download path or
+                # token, and this message goes back to whoever asked.
+                'error': (f"Model '{_public_model_name(resolved_name)}' is not available. "
+                          f"Use one of: {', '.join(sorted({_public_model_name(a) for a in allowed_ids}))}"),
             }
         
         # Step 1c: Resolve short-name to canonical registered name (e.g. "Foo" → "org/Foo")

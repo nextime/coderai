@@ -151,6 +151,28 @@ def invalidate_hf_cache_scan() -> None:
         _hf_scan_cache.clear()
 
 
+def url_cache_filename(url: str) -> str:
+    """The file a URL is downloaded to in the model cache: ``<sha256(url)>_<name>``.
+
+    ONE rule, used by the download that writes the file and by everything that
+    looks for it afterwards. A model fetched by URL is loaded -- and registered --
+    under this name, so whatever still holds the URL (an alias, a model entry)
+    must be able to get from one to the other."""
+    url_path = url.split('?')[0]
+    filename = os.path.basename(url_path)
+    if 'gguf' in url.lower():
+        ext = '.gguf'
+    elif 'bin' in url.lower():
+        ext = '.bin'
+    elif 'ggml' in url.lower():
+        ext = '.ggml'
+    else:
+        ext = '.bin'
+    if not filename.endswith(ext):
+        filename = f"model{ext}"
+    return f"{hashlib.sha256(url.encode()).hexdigest()}_{filename}"
+
+
 def get_cached_model_path(model_path: str) -> Optional[str]:
     """
     Check if a model is already cached. Works with URLs, HF model IDs, and local files.
@@ -192,15 +214,8 @@ def get_cached_model_path(model_path: str) -> Optional[str]:
     else:
         # 3. For URLs, check the coderai cache
         cache_dir = get_model_cache_dir()
-        # Create a safe filename from the URL using SHA-256 hash
-        url_hash = hashlib.sha256(model_path.encode()).hexdigest()
-        url_path = model_path.split('?')[0]  # Remove query params
-        filename = os.path.basename(url_path)
-        if not filename:
-            filename = "model.gguf"
-        # Match the format used in load_model: {hash}_{filename}
-        cached_filename = f"{url_hash}_{filename}"
-        cached_path = os.path.join(cache_dir, cached_filename)
+        # The same name the download writes (url_cache_filename).
+        cached_path = os.path.join(cache_dir, url_cache_filename(model_path))
 
         if os.path.exists(cached_path):
             print(f"Using cached model: {cached_path}")
@@ -337,25 +352,7 @@ def download_model(model_path: str, cache_dir: Optional[str] = None, file_patter
         import requests
 
         url = model_path
-        url_path = url.split('?')[0]
-        filename = os.path.basename(url_path)
-
-        # Determine file extension
-        if 'gguf' in url.lower():
-            ext = '.gguf'
-        elif 'bin' in url.lower():
-            ext = '.bin'
-        elif 'ggml' in url.lower():
-            ext = '.ggml'
-        else:
-            ext = '.bin'
-
-        if not filename.endswith(ext):
-            filename = f"model{ext}"
-
-        # Create safe filename in cache
-        url_hash = hashlib.sha256(url.encode()).hexdigest()
-        cached_filename = f"{url_hash}_{filename}"
+        cached_filename = url_cache_filename(url)
         cached_path = os.path.join(cache_dir, cached_filename)
 
         # Check if already cached. Size matters, not just existence: a download
