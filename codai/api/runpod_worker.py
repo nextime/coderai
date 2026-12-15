@@ -4911,6 +4911,11 @@ class RunpodPodPool:
 
         # The caller's narrowing, if a lease is in force. Read per provision so
         # a lapsed lease stops constraining the very next pod.
+        try:
+            self.follow_own_entry()
+        except Exception as exc:
+            print(f"[runpod] {self.model_key!r}: could not re-read its entry "
+                  f"({exc}); renting with the settings it has", flush=True)
         ranked = _rank_gpus(client, self.mcfg, self.account,
                             narrow=self.client_gpu_narrow())
         # Each (card, region) pair is its own candidate, so the existing
@@ -6593,6 +6598,43 @@ class RunpodPodPool:
             except Exception:
                 pass
         return out
+
+    def follow_own_entry(self) -> bool:
+        """Re-read this pool's own models.json entry; True when its settings changed.
+
+        Called before a pod is rented. A pod model stays loaded after its last
+        pod is gone, so the backend's load -- where a pool used to pick up its
+        settings -- does not run again, and an edit to the entry (the cards, the
+        CUDA versions, the fallback) was ignored by every later rental until
+        the process restarted (Aruba, 2026-12-15). Only the pool's OWN model is
+        read: a model that joined a shared pool never reshapes it.
+        """
+        own = (self.entry or {}) if isinstance(self.entry, dict) else {}
+        name = str(own.get("id") or own.get("alias") or "").strip()
+        if not name and not str(self.model_key).startswith("pool:"):
+            name = str(self.model_key)
+        if not name:
+            return False
+        fresh = _model_entry(name)
+        block = fresh.get("runpod") if isinstance(fresh, dict) else None
+        if not isinstance(block, dict) or (own and not _same_model(fresh, own)):
+            return False
+        if isinstance(own.get("runpod"), dict) and own.get("runpod") == block:
+            return False
+        try:
+            mcfg = parse_model_runpod(block)
+        except Exception as exc:
+            print(f"[runpod] {self.model_key!r}: its edited entry does not parse "
+                  f"({exc}); keeping the settings it has", flush=True)
+            return False
+        self.mcfg = mcfg
+        if own:
+            self.entry = dict(fresh)
+        print(f"[runpod] {self.model_key!r} follows its edited entry "
+              f"(cards: {', '.join(mcfg.gpu_types or []) or 'any'}; "
+              f"other cards {'allowed' if mcfg.allow_other_gpus else 'refused'})",
+              flush=True)
+        return True
 
     def client_gpu_narrow(self) -> dict:
         """The GPU narrowing in force right now, or {} once the lease lapses.

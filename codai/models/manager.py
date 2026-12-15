@@ -393,6 +393,17 @@ def _public_model_name(name) -> str:
     return n
 
 
+def _is_hub_spec(name) -> bool:
+    """Whether ``name`` is a Hub file spec, ``org/repo:PATTERN`` (a split GGUF or
+    one named file). Two such specs are one model only when they are equal: the
+    fuzzy name match compares last path segments, and every shard set named
+    ``.../IQ3_S/*`` ends in the same ``*`` -- so a second entry for another repo,
+    or for the same repo on other cards, was answered by the first one's pod."""
+    import re
+    n = str(name or "")
+    return bool(re.fullmatch(r"[\w.-]+/[\w.-]+:.+", n)) and not n.startswith(("/", "~", "."))
+
+
 def _url_as_cache_file(name) -> str:
     """A URL as the file it is downloaded to; any other name unchanged.
 
@@ -7561,7 +7572,7 @@ class MultiModelManager:
         # "gemma-…-Q4_0" request vs the loaded "/AI/…/gemma-…-Q4_0.gguf"). Without
         # the .gguf normalization the bare name missed the loaded model and a SECOND
         # instance was loaded despite max_model_instances=1.
-        if existing_model is None:
+        if existing_model is None and not _is_hub_spec(resolved_name):
             type_prefix = f"{model_type}:" if model_type and model_type != "text" else ""
 
             def _norm_id(s):
