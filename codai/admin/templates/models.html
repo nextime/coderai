@@ -546,7 +546,7 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem">
         <div class="form-row" style="margin:0">
           <label class="form-label">Compute backend</label>
-          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat();_updateLoopVisibility();_updateRamTierVisibility()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
+          <select id="cfg-backend" class="form-input" onchange="_updateSttVisibility();_updateRunpodVisibility();_applyCompat();_updateLoopVisibility();_updateRamTierVisibility();_renderEngFields()" title="RunPod and Host are also set from 'Runs on' in the Placement section below">
             <option value="auto">Auto-detect</option>
             <option value="nvidia">NVIDIA (CUDA)</option>
             <option value="vulkan">Vulkan</option>
@@ -688,6 +688,16 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
           <div><label class="form-label" style="font-size:12px">Page-cache reserve MiB</label>
             <input type="number" id="cfg-ramtier-reserve" class="form-input" min="0" step="256" placeholder="engine default"></div>
         </div>
+      </div>
+      <!-- Per-model engine settings: the model's "<engine>" block in models.json. The
+           fields come from /admin/api/engine-model-fields, i.e. from the backend's own
+           list of what a model may override, so nothing is settable only by hand. -->
+      <div id="cfg-engfields-row" style="margin-top:.75rem;display:none;border:1px solid var(--border,#333);border-radius:8px;padding:.6rem">
+        <label class="form-label" style="font-weight:600;margin:0"><span id="cfg-engfields-title">Engine settings</span> <span class="muted" style="font-weight:400">(this model only)</span></label>
+        <span class="form-hint" style="font-size:11px;display:block;margin:.2rem 0 .4rem">
+          Overrides of the engine's install-wide settings for this model. Leave a field empty to use the
+          engine's default (shown greyed). Applies at the model's next load.</span>
+        <div id="cfg-engfields" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem"></div>
       </div>
       <div class="form-row" id="cfg-engine-row" style="margin-top:.75rem;display:none">
         <label class="form-label">Engine / card</label>
@@ -4790,6 +4800,7 @@ function openCfgModal(idx, cfgIdx){
   _populateColibri(m, s);
   _populateLoop(m, s);
   _populateRamTier(s);
+  _populateEngFields(s);
   _populateRunpod(s);
   _populateHost(s);
   document.getElementById('cfg-sysprompt').value = s.system_prompt || '';
@@ -5528,6 +5539,80 @@ function _collectRamTier(){
           headroom_mib: document.getElementById('cfg-ramtier-headroom').value || null,
           reserve_mib: document.getElementById('cfg-ramtier-reserve').value || null};
 }
+// ---- Per-model engine settings (the model's "<engine>" block) -------------
+// The fields come from /admin/api/engine-model-fields, which reads them from the
+// backend's own list of what a model may override, so the page never lags the code.
+let _engFieldsCatalog = null;   // {engine: {label, fields:[{name, kind, default, help}]}}
+let _engFieldsModel = {};       // the model's stored settings, for the blocks it carries
+let _engFieldsShown = null;     // the engine whose block the panel shows
+async function _loadEngFields(){
+  if (_engFieldsCatalog) return _engFieldsCatalog;
+  try {
+    const r = await fetch(ROOT_PATH + '/admin/api/engine-model-fields');
+    const d = await r.json();
+    _engFieldsCatalog = (d && d.engines) || {};
+  } catch(e) { _engFieldsCatalog = {}; }
+  return _engFieldsCatalog;
+}
+function _populateEngFields(s){
+  _engFieldsModel = s || {};
+  _renderEngFields();
+}
+function _engFieldValue(id){
+  const el = document.getElementById(id);
+  if (!el) return null;
+  if (el.tagName === 'SELECT') return el.value === '' ? null : el.value;
+  return el.value.trim() === '' ? null : el.value.trim();
+}
+async function _renderEngFields(){
+  const row = document.getElementById('cfg-engfields-row');
+  const box = document.getElementById('cfg-engfields');
+  if (!row || !box) return;
+  const cat = await _loadEngFields();
+  const be = ((document.getElementById('cfg-backend') || {}).value || '').toLowerCase();
+  const spec = cat[be];
+  // Keep what was typed when the panel is re-rendered for the same engine.
+  const typed = {};
+  if (_engFieldsShown === be) {
+    box.querySelectorAll('[data-engfield]').forEach(el => { typed[el.dataset.engfield] = el.value; });
+  }
+  _engFieldsShown = spec ? be : null;
+  if (!spec || !spec.fields.length) { row.style.display = 'none'; box.innerHTML = ''; return; }
+  document.getElementById('cfg-engfields-title').textContent = spec.label + ' settings';
+  const blk = (_engFieldsModel && typeof _engFieldsModel[be] === 'object' && _engFieldsModel[be]) || {};
+  const esc = v => String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+  box.innerHTML = spec.fields.map(f => {
+    const id = 'cfg-ef-' + f.name;
+    const cur = (f.name in typed) ? typed[f.name] : (blk[f.name] == null ? '' : String(blk[f.name]));
+    const dflt = (f.default === null || f.default === undefined || f.default === '') ? 'engine default' : String(f.default);
+    let input;
+    if (f.kind === 'bool') {
+      const sel = v => (String(cur).toLowerCase() === v ? ' selected' : '');
+      input = `<select id="${id}" data-engfield="${esc(f.name)}" class="form-input">` +
+              `<option value="">default (${esc(dflt)})</option>` +
+              `<option value="true"${sel('true')}>on</option><option value="false"${sel('false')}>off</option></select>`;
+    } else {
+      const type = (f.kind === 'int' || f.kind === 'float') ? 'number' : 'text';
+      const step = f.kind === 'float' ? ' step="any"' : '';
+      input = `<input type="${type}"${step} id="${id}" data-engfield="${esc(f.name)}" class="form-input" ` +
+              `value="${esc(cur)}" placeholder="${esc(dflt)}">`;
+    }
+    return `<div><label class="form-label" style="font-size:12px" for="${id}"><code>${esc(f.name)}</code></label>${input}` +
+           (f.help ? `<span class="form-hint" style="font-size:11px;display:block">${esc(f.help)}</span>` : '') + `</div>`;
+  }).join('');
+  row.style.display = '';
+}
+function _collectEngFields(){
+  // {"<engine>": {...}} for the engine the panel shows; empty fields are left
+  // out, and the server removes them from the stored block.
+  if (!_engFieldsShown) return {};
+  const blk = {};
+  document.querySelectorAll('#cfg-engfields [data-engfield]').forEach(el => {
+    const v = _engFieldValue(el.id);
+    if (v !== null) blk[el.dataset.engfield] = v;
+  });
+  return {[_engFieldsShown]: blk};
+}
 // ---- Looping (looped inference) ------------------------------------------
 // Engines that can loop (mirrors codai/models/looping.py LOOP_ENGINES).
 const _LOOP_ENGINES = {llamampere: 'llamAmpere'};
@@ -6100,6 +6185,7 @@ async function saveModelConfig(){
     textual_inversion: document.getElementById('cfg-textual-inversion').value
                          .split(',').map(v => v.trim()).filter(v => v !== ''),
   };
+  Object.assign(data, _collectEngFields());
   try{
     const r = await fetch(ROOT_PATH + '/admin/api/model-configure',{
       method:'POST', headers:{'Content-Type':'application/json'},

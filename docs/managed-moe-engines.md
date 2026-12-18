@@ -43,6 +43,13 @@ The per-model block, which goes under the engine's key, may set the following fi
 The source revision, the release and the CUDA archs are install-level, and a model cannot
 change them.
 
+Every key a model's block may set is editable on the models page, in the **<engine> settings**
+panel shown when the model's backend is one of these engines (llamAmpere and llama-server
+too). The panel's fields come from `/admin/api/engine-model-fields`, which reads them from the
+same per-model field lists the backends apply (`codai/admin/engine_fields.py`), with each
+setting's default and explanation taken from the engine's config. A field left empty is
+removed from the block; keys the page does not show are kept as they were.
+
 ### Strata and the other engines' RAM
 
 Strata sizes its RAM expert tier when it starts, from the RAM available at that moment,

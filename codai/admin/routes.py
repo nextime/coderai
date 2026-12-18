@@ -2951,6 +2951,15 @@ def _carried_over_blocks() -> tuple:
 _CARRIED_OVER_BLOCKS = _carried_over_blocks()
 
 
+@router.get("/admin/api/engine-model-fields", summary="Per-model engine settings the models page offers")
+async def api_engine_model_fields(username: str = Depends(require_admin)):
+    """For each engine a model can be pinned to, the keys its models.json block may
+    set, with type, the install's default and the explanation -- read from the
+    code, so the page offers exactly what the backend applies."""
+    from codai.admin import engine_fields
+    return {"engines": engine_fields.catalog()}
+
+
 @router.post("/admin/api/model-configure", summary="Update a model's configuration")
 async def api_model_configure(request: Request, username: str = Depends(require_admin)):
     """Save per-model configuration and register/update in models.json."""
@@ -3293,6 +3302,22 @@ async def api_model_configure(request: Request, username: str = Depends(require_
     for _k in _CARRIED_OVER_BLOCKS:
         if _k not in data and isinstance(_prev_entry.get(_k), dict):
             entry[_k] = _prev_entry[_k]
+
+    # Per-model engine settings edited on the page (codai/admin/engine_fields.py):
+    # the keys the page shows are replaced, every other key of the block is kept.
+    from codai.admin import engine_fields as _ef
+    for _k in _ef.engine_keys():
+        if not isinstance(data.get(_k), dict):
+            continue
+        try:
+            _blk = _ef.merge_block(_k, _prev_entry.get(_k) if isinstance(_prev_entry.get(_k), dict) else {},
+                                   data[_k])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if _blk:
+            entry[_k] = _blk
+        else:
+            entry.pop(_k, None)
 
     # MoE hot-expert RAM tier (llamAmpere --moe-ram-mib), per model. Lives in the
     # entry's llamampere block next to the other launch levers; only its three
