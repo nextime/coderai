@@ -1487,13 +1487,13 @@ class MagnitudeConfig(ManagedEngineConfig):
     ENGINE_LABEL = "Magnitude"
 
     repo_url: str = "https://github.com/magnitudedev/magnitude"
-    git_ref: str = "0.3.5"                # release version
+    git_ref: str = "0.3.40"                # release version
     release_url: str = ("https://github.com/magnitudedev/magnitude/releases/download/"
-                        "%40magnitudedev/cli%400.3.5/magnitude-icn-base-linux-x64-gnu.tar.gz")
-    release_sha256: str = "11e9ac540e2ba5cab324216338dae3bb4308ccd8751a3c55678923ce166a0b09"
+                        "%40magnitudedev/cli%400.3.40/magnitude-icn-base-linux-x64-gnu.tar.gz")
+    release_sha256: str = "79701537e4f50c30fc495c587238c1eb62d1c757f09a9f81b45222bdb91a7125"
     # The engine build the release manifest names for that archive; the binary
     # must report exactly this, or the install is refused.
-    release_native_build: str = "0.1.0+src.06b2ad7382ebd39615dc2849"
+    release_native_build: str = "0.1.0+src.90bd17779f387081decdb1f9"
     parallel: int = 8
     model_store: str = ""                 # blank = <install>/models
     cache_root: str = ""                  # blank = <install>/cache (kernel tuning lives here)
