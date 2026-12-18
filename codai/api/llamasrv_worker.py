@@ -549,11 +549,32 @@ _help_flags: dict = {}
 OPTIONAL_FLAGS = ("--moe-ram-mib", "--moe-ram-headroom-mib", "--moe-ram-reserve-mib")
 
 
+def server_env(base: Optional[dict] = None) -> dict:
+    """The environment llama-server runs in: the fork's CUDA runtime/cublas/NCCL
+    libs (the pip CUDA 12 stack) are scoped to THIS subprocess, not the whole
+    container: the pod image exports their dirs as CODERAI_LLAMAMPERE_LD_PATH
+    rather than putting them on a container-wide LD_LIBRARY_PATH, because loading
+    that pip CUDA stack into coderai's own Python at boot crashed startup on a real
+    pod GPU (EXITED at uptime 0s). Prepended for every run of the binary -- the
+    launch AND the --help probe."""
+    env = dict(os.environ if base is None else base)
+    _ld_extra = os.environ.get("CODERAI_LLAMAMPERE_LD_PATH", "").strip()
+    if _ld_extra:
+        _cur_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = _ld_extra + (":" + _cur_ld if _cur_ld else "")
+    return env
+
+
 def server_flags(binary) -> Optional[set]:
     """Which of OPTIONAL_FLAGS this llama-server build takes, from its --help.
 
-    None when the binary can't be asked (missing, hung): callers then leave the
-    optional flags out rather than guess."""
+    Asked in the environment the server is launched in (server_env): on a pod the
+    binary cannot even load libcudart without it, so the probe printed nothing,
+    every optional flag was dropped and a model configured with a RAM tier ran
+    without one. None when the binary can't be asked (missing, hung, or it does
+    not start, so its help names no option at all): callers then leave the
+    optional flags out rather than guess, and that is not cached, so the next
+    launch asks again."""
     try:
         st = os.stat(str(binary))
     except OSError:
@@ -563,9 +584,14 @@ def server_flags(binary) -> Optional[set]:
         return _help_flags[k]
     try:
         r = subprocess.run([str(binary), "--help"], capture_output=True, text=True,
-                           timeout=30)
+                           timeout=30, env=server_env())
         text = (r.stdout or "") + (r.stderr or "")
     except Exception:
+        return None
+    if "--" not in text:
+        print(f"[llamasrv] could not read {os.path.basename(str(binary))} --help "
+              f"(exit {r.returncode}): {text.strip()[:200]!r}; optional flags left out",
+              flush=True)
         return None
     flags = {f for f in OPTIONAL_FLAGS if f in text}
     _help_flags[k] = flags
@@ -625,13 +651,18 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
         ctx_val = 0
     if ctx_val <= 0:
         ctx_val = int(getattr(cfg, "ctx", 0) or 0)
+    par = int(getattr(cfg, "parallel", 0) or 0)
+    # `ctx` is the window of ONE answer, as it is for Strata and as the model
+    # page and /v1/models report it. llama-server's -c is the total its slots
+    # share (each gets -c / -np), so 512K with parallel 2 was two 256K answers;
+    # it is asked for ctx x parallel, so every concurrent answer keeps the
+    # window the entry promises. parallel 0 (the server's auto) is left as is.
     if ctx_val > 0:
-        cmd += ["-c", str(ctx_val)]
+        cmd += ["-c", str(ctx_val * par if par > 1 else ctx_val)]
 
     ngl = int(getattr(cfg, "n_gpu_layers", -1) or -1)
     cmd += ["-ngl", "999" if ngl < 0 else str(ngl)]
 
-    par = int(getattr(cfg, "parallel", 0) or 0)
     if par > 0:
         cmd += ["-np", str(par)]
 
@@ -688,9 +719,37 @@ def build_argv(cfg, binary, model_file: str, port: int, host: str, key: str,
     if "--moe-ram-mib" not in extra_argv:
         cmd += ram_tier_argv(cfg, flags)
 
+    # Threads: llama-server counts the host's cores, not the CPUs this process
+    # may use. A rented pod sees every core of a big host (48) behind a quota of
+    # a few vCPUs, and 48 threads on ~9 CPUs thrash exactly where a host-offloaded
+    # MoE spends its time. Asked for the CPUs it really has, unless extra_args
+    # names threads itself.
+    if not any(t in ("-t", "--threads", "-tb", "--threads-batch") for t in extra_argv):
+        n = usable_cpus()
+        if n and n < (os.cpu_count() or n):
+            cmd += ["-t", str(n), "-tb", str(n)]
+
     if extra_argv:
         cmd += extra_argv
     return cmd
+
+
+def usable_cpus(cgroup_root: str = "/sys/fs/cgroup") -> int:
+    """CPUs this process may really use: the tighter of its affinity mask and its
+    cgroup v2 CPU quota (cpu.max, rounded up), 0 when neither can be read."""
+    n = 0
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 0
+    try:
+        quota, period = open(os.path.join(cgroup_root, "cpu.max")).read().split()[:2]
+        if quota != "max" and int(period) > 0:
+            q = -(-int(quota) // int(period))
+            n = min(n, q) if n else q
+    except (OSError, ValueError):
+        pass
+    return max(0, n)
 
 
 def launch_signature(launch_env: Optional[dict]) -> str:
@@ -776,17 +835,7 @@ def ensure_service(cfg, model_file: Optional[str] = None,
 
         cmd = build_argv(cfg, binary, resolved, port, host, key, ctx, mmproj,
                          flags=server_flags(binary))
-        env = os.environ.copy()
-        # The fork server's CUDA runtime/cublas/NCCL libs (the pip CUDA 12 stack)
-        # are scoped to THIS subprocess, not the whole container: the pod image
-        # exports their dirs as CODERAI_LLAMAMPERE_LD_PATH rather than putting them
-        # on a container-wide LD_LIBRARY_PATH, because loading that pip CUDA stack
-        # into coderai's own Python at boot crashed startup on a real pod GPU
-        # (EXITED at uptime 0s). Prepend it for the binary that actually needs it.
-        _ld_extra = os.environ.get("CODERAI_LLAMAMPERE_LD_PATH", "").strip()
-        if _ld_extra:
-            _cur_ld = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = _ld_extra + (":" + _cur_ld if _cur_ld else "")
+        env = server_env()
         applied = {}
         extra_env = (getattr(cfg, "extra_env", "") or "").strip()
         if extra_env:
