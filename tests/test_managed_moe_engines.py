@@ -351,6 +351,102 @@ def test_magnitude_warmup_loads_the_model_it_was_given(monkeypatch):
                       {"modelId": "local:qwen3.8-flash-next-ud-q6_k_xl"})]
 
 
+# --- the draft model a Magnitude model is served with ---------------------
+
+def test_a_magnitude_drafter_left_on_auto_is_magnitudes_own_choice():
+    from codai.api.engines.magnitude import drafter_choice
+    assert C.MagnitudeConfig().drafter == "auto"
+    assert drafter_choice("auto", "/m/x.gguf") is None
+    assert drafter_choice("", "/m/x.gguf") is None
+    assert drafter_choice("none", "/m/x.gguf") == {"_tag": "None"}
+
+
+def test_a_magnitude_drafter_file_is_found_next_to_the_model_or_refused(tmp_path):
+    from codai.api.engines.magnitude import drafter_choice
+    model = tmp_path / "DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00007.gguf"
+    model.write_bytes(b"GGUF")
+    draft = tmp_path / "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
+    draft.write_bytes(b"GGUF")
+    want = {"_tag": "Reference", "reference": {"_tag": "Local", "path": str(draft)}}
+    assert drafter_choice(draft.name, str(model)) == want          # relative to the model's folder
+    assert drafter_choice(str(draft), str(model)) == want          # absolute
+    with pytest.raises(RuntimeError, match="not found"):
+        drafter_choice("DSpark-typo.gguf", str(model))
+
+
+def test_a_magnitude_drafter_on_the_hub_is_pinned_to_a_commit():
+    from codai.api.engines.magnitude import drafter_choice
+    sha = "a" * 40
+    assert drafter_choice(f"hf:owner/repo/sub/DSpark.gguf@{sha}", "/m/x.gguf") == {
+        "_tag": "Reference", "reference": {"_tag": "HuggingFace", "repository": "owner/repo",
+                                           "commit": sha, "path": "sub/DSpark.gguf"}}
+    with pytest.raises(RuntimeError, match="40-hex"):
+        drafter_choice("hf:owner/repo/DSpark.gguf@main", "/m/x.gguf")
+
+
+def test_attaching_a_drafter_keeps_every_other_models_choice():
+    from codai.api.engines.magnitude import attach_drafter
+    conf = {"roots": [{"kind": "Folder", "path": "/m", "enabled": True}], "added": [], "hidden": [],
+            "drafters": [{"modelId": "local:a:111111111111", "drafter": {"_tag": "None"}},
+                         {"modelId": "local:b:222222222222", "drafter": {"_tag": "Auto"}}]}
+    out = attach_drafter(conf, "local:b:222222222222", {"_tag": "None"})
+    assert out["roots"] == conf["roots"]
+    assert out["drafters"] == [{"modelId": "local:a:111111111111", "drafter": {"_tag": "None"}},
+                               {"modelId": "local:b:222222222222", "drafter": {"_tag": "None"}}]
+
+
+def test_magnitude_warmup_attaches_the_drafter_before_it_loads_the_model(monkeypatch, tmp_path):
+    """Magnitude names a local model by a digest of its files, so the drafter can
+    only be attached after the scan has named it -- and must be, before the load
+    that would otherwise start without it."""
+    model = tmp_path / "DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00007.gguf"
+    model.write_bytes(b"GGUF")
+    (tmp_path / "DSpark.gguf").write_bytes(b"GGUF")
+    mid = "local:deepseek-v4.1-flash-1214-iq2_xxs:0123456789ab"
+    calls = []
+
+    class R:
+        def __init__(self, body=None):
+            self.status_code, self._b, self.text = 200, body or {}, ""
+
+        def json(self):
+            return self._b
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, **k):
+        calls.append(("GET", url))
+        if url.endswith("/v1/models"):
+            return R({"data": [{"id": "local:dspark:ffffffffffff"}, {"id": mid}]})
+        return R({"roots": [{"kind": "Folder", "path": str(tmp_path), "enabled": True}],
+                  "added": [], "hidden": [], "drafters": []})
+
+    import requests
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "put", lambda url, **k: calls.append(("PUT", url, k["json"])) or R())
+    monkeypatch.setattr(requests, "post", lambda url, **k: calls.append(("POST", url, k["json"])) or R())
+    cfg = C.MagnitudeConfig()
+    cfg.drafter = "DSpark.gguf"
+    got = adapter_for("magnitude").warmup(cfg, "http://h:1", "tok", model=str(model), model_name="ds41")
+    assert got == mid
+    put = [c for c in calls if c[0] == "PUT"]
+    assert put and put[0][1] == "http://h:1/api/v1/local-models/configuration"
+    assert put[0][2]["drafters"] == [{"modelId": mid, "drafter": {
+        "_tag": "Reference", "reference": {"_tag": "Local", "path": str(tmp_path / "DSpark.gguf")}}}]
+    assert calls.index(put[0]) < calls.index(("POST", "http://h:1/api/v1/instances", {"modelId": mid}))
+
+
+def test_a_models_own_magnitude_block_sets_its_drafter():
+    """The setting is per model (one install serves models with different drafters)."""
+    from codai.backends import managed_engine as me
+    from codai.backends.overrides import apply
+    cfg = apply(C.MagnitudeConfig(), {"drafter": "DSpark.gguf", "release_sha256": "0" * 64},
+                me._FIELDS, "magnitude")
+    assert cfg.drafter == "DSpark.gguf"
+    assert cfg.release_sha256 == C.MagnitudeConfig().release_sha256   # install-level stays put
+
+
 # ----------------------------------------------------------------- worker #
 
 SERVER = textwrap.dedent("""

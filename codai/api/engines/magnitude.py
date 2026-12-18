@@ -24,6 +24,52 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text or "model").strip("-")[:64] or "model"
 
 
+_HF_DRAFTER = re.compile(r"^hf:([^/\s]+/[^/\s]+)/(.+)@([0-9a-f]{40})$")
+
+
+def drafter_choice(value: str, model: str) -> Optional[dict]:
+    """The ``DrafterChoice`` Magnitude takes for a model's ``drafter`` setting, or
+    None for ``auto``, where Magnitude chooses itself (a drafter file in the
+    model's folder, a curated one, or the model's own MTP heads).
+
+    ``none`` turns drafting off. ``hf:<owner>/<repo>/<file>@<commit>`` names a
+    drafter on the Hub, pinned to a full commit (Magnitude refuses a branch).
+    Anything else is a file: absolute, or relative to the model's folder, and it
+    must exist -- a misspelt path would otherwise load the model with no drafter
+    and only show up as a slower answer.
+    """
+    raw = str(value or "auto").strip()
+    if raw.lower() == "auto":
+        return None
+    if raw.lower() == "none":
+        return {"_tag": "None"}
+    if raw.startswith("hf:"):
+        m = _HF_DRAFTER.match(raw)
+        if not m:
+            raise RuntimeError(f"magnitude: drafter {raw!r} must be "
+                               f"hf:<owner>/<repo>/<file>@<40-hex commit>")
+        return {"_tag": "Reference", "reference": {"_tag": "HuggingFace", "repository": m.group(1),
+                                                   "commit": m.group(3), "path": m.group(2)}}
+    p = Path(os.path.expanduser(raw))
+    if not p.is_absolute():
+        base = Path(os.path.expanduser(model or ""))
+        p = (base if base.is_dir() else base.parent) / p
+    if not p.is_file():
+        raise RuntimeError(f"magnitude: drafter file not found: {p}")
+    return {"_tag": "Reference", "reference": {"_tag": "Local", "path": str(p)}}
+
+
+def attach_drafter(configuration: dict, model_id: str, choice: dict) -> dict:
+    """``configuration`` (Magnitude's local-models configuration) with ``model_id``
+    served with ``choice``; every other model's drafter is left as it was."""
+    out = dict(configuration or {})
+    kept = [d for d in out.get("drafters") or [] if d.get("modelId") != model_id]
+    out["drafters"] = kept + [{"modelId": model_id, "drafter": choice}]
+    for key in ("roots", "added", "hidden"):
+        out.setdefault(key, [])
+    return out
+
+
 class MagnitudeAdapter(EngineAdapter):
 
     def _build(self, root: Path) -> dict:
@@ -93,6 +139,18 @@ class MagnitudeAdapter(EngineAdapter):
             raise RuntimeError("Magnitude found no model in the folder it was given")
         stem = re.sub(r"(-0000\d-of-\d{5})?\.gguf$", "", os.path.basename(model or "")).lower()
         pick = next((i for i in ids if stem and stem in i.lower()), None) or ids[0]
+        # The drafter is attached to Magnitude's own id for the model, which it
+        # derives from the files' content, so it can only be set once the scan
+        # has named the model -- and must be, before the load that uses it.
+        choice = drafter_choice(getattr(cfg, "drafter", "auto"), model)
+        if choice is not None:
+            conf = url + "/api/v1/local-models/configuration"
+            r = requests.get(conf, headers=h, timeout=30)
+            r.raise_for_status()
+            r = requests.put(conf, headers=h, json=attach_drafter(r.json(), pick, choice), timeout=60)
+            if r.status_code >= 400:
+                raise RuntimeError(f"attaching drafter {getattr(cfg, 'drafter', '')!r} to {pick} "
+                                   f"failed: HTTP {r.status_code} {r.text[:400]}")
         r = requests.post(url + "/api/v1/instances", headers=h, json={"modelId": pick},
                           timeout=float(getattr(cfg, "ready_timeout_s", 3600) or 3600))
         if r.status_code >= 400:

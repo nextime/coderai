@@ -38,7 +38,7 @@ The per-model block, which goes under the engine's key, may set the following fi
 - **All three engines:** `ctx`, `parallel`, `extra_args`, `extra_env`, `ready_timeout_s`.
 - **Strata:** `drafting`, `data_dir`, `kv`, `ram_keep_gb`.
 - **qwenflash:** `store_path`, `ram_gb`, `chunk`, `vram_limit_gb`, `ram_limit_gb`.
-- **Magnitude:** `model_store`, `cache_root`.
+- **Magnitude:** `model_store`, `cache_root`, `drafter`.
 
 The source revision, the release and the CUDA archs are install-level, and a model cannot
 change them.
@@ -138,6 +138,12 @@ The pod images build for `80;86;89;90` (A100, Ampere workstation cards, Ada, Hop
   - The model folder is offered as a local root.
   - Its `/health` answers before any model is loaded, so coderai loads the model (`POST /api/v1/instances`) before calling it ready, and sends requests under Magnitude's own model id.
   - A model's first load tunes kernels for the card. The results live under `cache_root`, so keep that on a volume to spare a pod retuning on every boot.
+  - `drafter` picks the draft model for speculative decoding, per model:
+    - `auto` (the default) leaves the choice to Magnitude: a drafter file in the model's folder, a curated one, or the model's own MTP heads.
+    - `none` turns drafting off.
+    - A file path, absolute or relative to the model's folder (for example `DeepSeek-V4.1-Flash-1214-DSpark.gguf`). A path that does not exist refuses the load rather than loading without a drafter.
+    - `hf:<owner>/<repo>/<file>@<commit>` names a file on the Hub, pinned to a full 40-character commit.
+  - Magnitude names a local model by a digest of its files, so coderai attaches the drafter after the folder scan has named the model and before it loads it (`PUT /api/v1/local-models/configuration`).
 
 ## On RunPod
 

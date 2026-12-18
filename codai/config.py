@@ -1497,6 +1497,11 @@ class MagnitudeConfig(ManagedEngineConfig):
     parallel: int = 8
     model_store: str = ""                 # blank = <install>/models
     cache_root: str = ""                  # blank = <install>/cache (kernel tuning lives here)
+    # The draft model speculative decoding runs with. "auto": Magnitude's own
+    # choice (a drafter file in the model's folder, a curated one, or the
+    # model's built-in MTP heads); "none": no drafting; a path (absolute, or
+    # relative to the model's folder); or "hf:<owner>/<repo>/<file>@<commit>".
+    drafter: str = "auto"
 
 
 @dataclass
