@@ -447,6 +447,103 @@ def _mint_admin_session(config_dir: str, want_user: str) -> int:
     return 0
 
 
+#: A sibling asked for "the whole card" (JSON has no infinity).
+_WHOLE_CARD_GB = 1.0e6
+
+
+def _swap_wait_timeout(config) -> float:
+    """``server.gpu_swap_wait_timeout_s``, the safety limit on how long a load
+    waits for a co-located engine to let a busy model finish and release."""
+    from codai.models.manager import DEFAULT_SWAP_WAIT_TIMEOUT_S
+    try:
+        v = float(getattr(config.server, "gpu_swap_wait_timeout_s",
+                          DEFAULT_SWAP_WAIT_TIMEOUT_S))
+        return v if v > 0 else DEFAULT_SWAP_WAIT_TIMEOUT_S
+    except Exception:
+        return DEFAULT_SWAP_WAIT_TIMEOUT_S
+
+
+def _cosite_release(needed_gb, siblings, token, wait_timeout, post=None,
+                    self_url: str = "") -> float:
+    """Ask each co-located engine to free ``needed_gb`` (what this engine is
+    still short of), returning the GB they freed.
+
+    Each sibling frees what is asked, cheapest first, and stops; a busy model
+    there stops taking requests, finishes its answers in flight and is
+    released -- waited for up to ``wait_timeout`` (generous, configurable: the
+    front's swap gate has normally drained it already).
+
+    A sibling that could not release what it holds refuses THIS load: a model
+    still serving at the limit (or a wait that would be mutual) raises
+    VramSwapTimeout; a server there that would not die, an error reply, a
+    non-200 or a failed call raises EvictionFailed. Only a sibling that is not
+    running at all (connection refused) holds no VRAM and is skipped. Before
+    this, everything but a timeout was a printed warning, and a whole-card load
+    went on to start on top of a model that was still there."""
+    import httpx as _httpx
+    from codai.models.manager import (EvictionFailed, VramSwapTimeout,
+                                      multi_model_manager as _mm)
+    post = post or _httpx.post
+    try:
+        ask = float(needed_gb)
+    except (TypeError, ValueError):
+        ask = 0.0
+    if ask == float("inf") or ask > _WHOLE_CARD_GB:
+        ask = _WHOLE_CARD_GB
+    total = 0.0
+    stuck, broken = [], []
+    for _u in siblings:
+        with _mm.waiting_on_sibling(_u):
+            try:
+                _r = post(f"{_u}/internal/evict-vram",
+                          json={"needed_gb": ask, "wait": True,
+                                "wait_timeout": wait_timeout,
+                                "from_url": self_url},
+                          headers={"x-coderai-internal": token or ""},
+                          timeout=wait_timeout + 60.0)
+            except _httpx.ConnectError:
+                continue  # sibling not running (on-demand, stopped): holds no VRAM
+            except Exception as _e:
+                broken.append((_u, f"request failed: {_e}"))
+                continue
+            if _r.status_code != 200:
+                broken.append((_u, f"HTTP {_r.status_code}"))
+                continue
+            try:
+                d = _r.json() or {}
+            except Exception as _e:
+                broken.append((_u, f"unreadable reply: {_e}"))
+                continue
+            total += float(d.get("freed_gb") or 0.0)
+            if d.get("timed_out"):
+                stuck.append((_u, list(d.get("timed_out")),
+                              bool(d.get("mutual"))))
+            if d.get("failed"):
+                broken.append((_u, "could not release " + ", ".join(d.get("failed"))))
+            elif d.get("ok") is False:
+                broken.append((_u, str(d.get("error") or "refused")))
+            if ask and total >= ask and not stuck and not broken:
+                break
+    if stuck:
+        msg = "; ".join(f"{u}: {', '.join(k)}" for u, k, _m in stuck)
+        mutual = any(m for _u, _k, m in stuck)
+        why = ("it was itself waiting on this engine (a mutual wait, refused at once)"
+               if mutual else f"still serving after {wait_timeout:.0f}s "
+                              f"(server.gpu_swap_wait_timeout_s)")
+        print(f"  [cosite-evict] ✖ co-located engine(s) did not release the card — "
+              f"{why}: {msg}. Refusing this load instead of loading on top of "
+              f"them.", flush=True)
+        raise VramSwapTimeout(f"the GPU is shared and a model on a co-located "
+                              f"engine was {why}: {msg}")
+    if broken:
+        msg = "; ".join(f"{u}: {e}" for u, e in broken)
+        print(f"  [cosite-evict] ✖ co-located engine(s) could not release the "
+              f"card: {msg}. Refusing this load instead of loading on top of "
+              f"what they hold.", flush=True)
+        raise EvictionFailed(f"a co-located engine could not release the GPU: {msg}")
+    return total
+
+
 def main():
     """Main entry point for the codai server."""
     # Suppress unraisable exceptions from LlamaModel.__del__
@@ -858,31 +955,18 @@ def main():
     if _cosited:
         _itok = os.environ.get("CODERAI_INTERNAL_TOKEN")
 
+        # Siblings name each other by the URL the front gave them
+        # (http://127.0.0.1:<internal port>), so this engine's own is spelled
+        # the same way: the receiver uses it to spot a mutual wait.
+        try:
+            _self_url = "http://127.0.0.1:%d" % int(
+                getattr(args, "internal_port", None) or config.server.internal_port_base)
+        except Exception:
+            _self_url = ""
+
         def _cosite_vram_releaser(needed_gb: float) -> float:
-            # Ask each co-located sibling to free `needed_gb`, WAITING for a busy
-            # model (e.g. an in-flight video clip) to finish its current unit and be
-            # evicted — a clean cross-engine swap rather than loading into the
-            # render's VRAM and both OOMing. The HTTP timeout must exceed the
-            # sibling's wait budget (a video clip part can run ~2.5 min) so the wait
-            # isn't cut short; on true timeout the sibling gives up and we fall back
-            # to our own offload.
-            import httpx as _httpx
-            _wait_budget = 180.0
-            total = 0.0
-            for _u in _cosited:
-                try:
-                    _r = _httpx.post(f"{_u}/internal/evict-vram",
-                                     json={"needed_gb": needed_gb, "wait": True,
-                                           "wait_timeout": _wait_budget},
-                                     headers={"x-coderai-internal": _itok or ""},
-                                     timeout=_wait_budget + 30.0)
-                    if _r.status_code == 200:
-                        total += float((_r.json() or {}).get("freed_gb") or 0.0)
-                except _httpx.ConnectError:
-                    continue      # sibling not running (on-demand, stopped): holds no VRAM
-                except Exception as _e:
-                    print(f"  [cosite-evict] sibling {_u} failed: {_e}", flush=True)
-            return total
+            return _cosite_release(needed_gb, _cosited, _itok,
+                                   _swap_wait_timeout(config), self_url=_self_url)
 
         try:
             multi_model_manager.register_external_vram_releaser(_cosite_vram_releaser)

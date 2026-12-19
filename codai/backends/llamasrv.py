@@ -323,7 +323,12 @@ class LlamaSrvBackend(VllmBackend):
         if not key:
             base = getattr(self._cfg, "model_id", "") or self._model_id
             key = f"{llamasrv_worker.engine_key(self._cfg)}::{base}"
-        llamasrv_worker.stop_service(key)
+        if not llamasrv_worker.stop_service(key) and llamasrv_worker.is_running(key):
+            # It would not die: the VRAM is still held. Say so to the manager,
+            # which keeps the model registered instead of counting the card free.
+            from codai.models.manager import EvictionFailed
+            raise EvictionFailed(f"llama-server for {key.split('::', 1)[-1]} did not "
+                                 f"exit, even after a hard kill")
         self._url = None
         self._bearer = ""
 

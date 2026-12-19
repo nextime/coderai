@@ -499,6 +499,8 @@ def _take_gpu(jid: str, cfg) -> bool:
             print(f"[heretic] {jid}: freed {freed:.1f} GB from co-located engine(s)",
                   flush=True)
     except Exception as e:
+        if type(e).__name__ in ("VramSwapTimeout", "EvictionFailed"):
+            raise       # a co-located model still holds the card: don't start on top
         print(f"[heretic] {jid}: could not unload models first: {e}", flush=True)
     try:
         from codai.models import gpu_lock

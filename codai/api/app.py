@@ -711,7 +711,14 @@ async def internal_engine_state():
         gpu_reserved = _gl.local_reason()
     except Exception:
         gpu_reserved = None
+    # Loaded models being evicted right now: the front must not route a new
+    # request to one on the strength of loaded_models (see Engine.leaving_models).
+    try:
+        leaving = list(multi_model_manager.leaving_models())
+    except Exception:
+        leaving = []
     return {"ok": True, "pid": _os.getpid(), "loaded_models": loaded,
+            "leaving_models": leaving,
             # The same key gpu_lock._notify_siblings sends as "from", so a
             # sibling's adopted entry and its release notice match.
             "engine": _os.environ.get("CODERAI_ENGINE_NAME") or str(_os.getpid()),
@@ -724,12 +731,13 @@ async def internal_engine_state():
 @app.post("/internal/evict-vram", include_in_schema=False)
 async def internal_evict_vram(request: Request):
     """A co-located sibling engine (same GPU) asks this engine to release VRAM it
-    can't evict itself — the GGUF-isolation split runs two engines on one NVIDIA
-    card. Evicts all idle (non-busy) models; when the caller passes needed_gb + wait
-    and idle eviction isn't enough, it WAITS for a busy model (e.g. an in-flight
-    video clip) to finish its current unit and evicts it too — a clean cross-engine
-    swap instead of the sibling loading into the render's VRAM and both OOMing. Runs
-    in a thread so eviction's blocking CUDA frees don't stall the event loop."""
+    can't evict itself — several engines can share one NVIDIA card. Frees what the
+    caller asks for (``needed_gb``; JSON has no infinity, so a huge figure means
+    the whole card), cheapest first; with ``wait`` a busy model stops taking new
+    requests, finishes the ones in flight and is evicted too — a clean cross-engine
+    swap instead of the sibling loading into its VRAM and both OOMing. A model
+    still serving after the safety limit is reported in ``timed_out``. Runs in a
+    thread so eviction's blocking CUDA frees don't stall the event loop."""
     import asyncio, json as _json
     try:
         data = _json.loads((await request.body()) or b"{}") or {}
@@ -740,15 +748,21 @@ async def internal_evict_vram(request: Request):
     except (TypeError, ValueError):
         needed_gb = 0.0
     wait = bool(data.get("wait", True))
+    # No figure from the caller: this engine's own server.gpu_swap_wait_timeout_s.
     try:
-        wait_timeout = float(data.get("wait_timeout") or 180.0)
+        wait_timeout = float(data.get("wait_timeout") or 0.0) or None
     except (TypeError, ValueError):
-        wait_timeout = 180.0
+        wait_timeout = None
     try:
         from codai.models.manager import multi_model_manager
-        freed = await asyncio.to_thread(
-            multi_model_manager.release_idle_vram, needed_gb, wait, wait_timeout)
-        return {"ok": True, "freed_gb": float(freed)}
+        res = await asyncio.to_thread(
+            multi_model_manager.release_vram_for_sibling, needed_gb, wait,
+            wait_timeout, str(data.get("from_url") or "") or None)
+        return {"ok": True, "freed_gb": float(res.get("freed_gb") or 0.0),
+                "evicted": list(res.get("evicted") or []),
+                "timed_out": list(res.get("timed_out") or []),
+                "failed": list(res.get("failed") or []),
+                "mutual": bool(res.get("mutual"))}
     except Exception as e:
         return {"ok": False, "error": str(e), "freed_gb": 0.0}
 
@@ -1225,6 +1239,36 @@ async def gguf_unreadable_handler(request: Request, exc: GgufUnreadable):
                            "param": exc.path,
                            "code": "gguf_unreadable",
                            "tensor_types": {str(k): v for k, v in exc.types.items()}}},
+    )
+
+
+from codai.models.manager import VramSwapTimeout, EvictionFailed, ModelLeaving
+
+
+@app.exception_handler(ModelLeaving)
+async def model_leaving_handler(request: Request, exc: ModelLeaving):
+    """The model asked for is being evicted right now. 503 with Retry-After: the
+    retry finds it gone and loads it again. It is never handed out mid-eviction."""
+    return JSONResponse(
+        status_code=503, headers={"Retry-After": "5"},
+        content={"error": {"message": str(exc), "type": "model_swapping",
+                           "code": "model_leaving"}},
+    )
+
+
+@app.exception_handler(VramSwapTimeout)
+@app.exception_handler(EvictionFailed)
+async def gpu_not_freed_handler(request: Request, exc: Exception):
+    """A load was refused because the card could not be freed for it: a model
+    on a co-located engine was still serving after the swap safety limit, or an
+    evicted model's server would not exit. 503 -- transient, the next request
+    tries again -- with the reason, instead of loading on top of a live model."""
+    return JSONResponse(
+        status_code=503,
+        content={"error": {"message": str(exc),
+                           "type": "gpu_busy",
+                           "code": ("gpu_swap_timeout" if isinstance(exc, VramSwapTimeout)
+                                    else "eviction_failed")}},
     )
 
 

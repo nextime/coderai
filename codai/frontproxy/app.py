@@ -1337,15 +1337,22 @@ class FrontProxy:
         """Return the shared-GPU model-swap gate for `engine`, or None when it isn't
         on a shared card (nothing to serialize). Co-location is the same signal the
         supervisor uses for cross-engine VRAM release: an engine with a co-located
-        sibling carries CODERAI_COSITED_URLS; engines sharing a card have the same
-        CODERAI_ENGINE_GPUS selector, which keys the gate so both share one."""
+        sibling carries CODERAI_COSITED_URLS; engines sharing a card carry the same
+        CODERAI_GPU_GROUP (normalized card ids), which keys the gate so all of
+        them share one."""
         try:
             if engine is None or getattr(engine, "role", "engine") == "system":
                 return None
             env = getattr(engine, "env", None) or {}
             if not env.get("CODERAI_COSITED_URLS"):
                 return None  # no sibling on this card → no cross-engine contention
-            gkey = env.get("CODERAI_ENGINE_GPUS") or getattr(engine, "url", "") or "shared"
+            # One gate per PHYSICAL card: the supervisor names the card group
+            # (CODERAI_GPU_GROUP) from the normalized selectors, so an engine
+            # whose card was given as an index and one given by UUID still
+            # share a gate. The raw selector string is the fallback for an
+            # engine started without it.
+            gkey = (env.get("CODERAI_GPU_GROUP") or env.get("CODERAI_ENGINE_GPUS")
+                    or getattr(engine, "url", "") or "shared")
             gate = self._swap_gates.get(gkey)
             if gate is None:
                 from codai.frontproxy.reqqueue import GpuSwapGate
@@ -1446,10 +1453,20 @@ class FrontProxy:
 
     def _resident_on(self, engine, key: str) -> bool:
         """True when the model behind `key` is already loaded on `engine` (per
-        its last health poll), so serving it needs NO swap/eviction."""
+        its last health poll), so serving it needs NO swap/eviction.
+
+        A model the engine reports as LEAVING (being evicted -- by its own
+        engine for another load, or for a sibling on the same card) is not
+        resident for this purpose: it is still in ``loaded_models`` until the
+        eviction completes, and a request let through on that would refill the
+        very model the swap is waiting to drain."""
         try:
             if not key:
                 return False
+            for m in (getattr(engine, "leaving_models", None) or ()):
+                canon = (self._model_info(str(m)).get("model_id") or str(m)).lower()
+                if canon == key or str(m).lower() == key:
+                    return False
             for m in (engine.loaded_models or ()):
                 canon = (self._model_info(str(m)).get("model_id") or str(m)).lower()
                 if canon == key or str(m).lower() == key:
@@ -1540,12 +1557,52 @@ class FrontProxy:
         # A model that is ALREADY resident on this engine needs no swap — its
         # own per-model queue governs its concurrency, and serializing it
         # behind the current GPU owner would block cross-model parallelism
-        # (e.g. three co-resident embedders serving one request each). The gate
-        # only serializes requests that would trigger an actual model swap.
-        if self._resident_on(engine, key):
-            return None
-        await gate.acquire(key)
+        # (e.g. three co-resident embedders serving one request each). It
+        # still goes THROUGH the gate, as a resident request: the gate counts
+        # it, so a swap waits for it to finish, and refuses it the fast path
+        # once another model is waiting for the card or the model is leaving.
+        await gate.acquire(key, resident=self._swap_resident(engine, key, gate))
         return (gate, key)
+
+    def _swap_resident(self, engine, key: str, gate) -> bool:
+        """Whether a request for ``key`` may take the gate's resident path:
+        loaded on ``engine`` per its last poll, not reported leaving by the
+        engine, and not marked leaving by the gate (a swap away from it is in
+        progress and that poll may predate the eviction)."""
+        try:
+            if not self._resident_on(engine, key):
+                return False
+            if gate.is_leaving(key):
+                self._note_owner_loaded(gate)
+            # The START of the poll that reported `key` loaded: only a poll
+            # begun after the new owner was seen loaded proves the swap left
+            # `key` alone (a poll begun earlier may predate the eviction).
+            return not gate.is_leaving(key, getattr(engine, "state_polled_at", None)
+                                       or None)
+        except Exception:
+            return False
+
+    def _note_owner_loaded(self, gate) -> None:
+        """Tell the gate when a poll shows its current owner loaded, so models
+        the swap left alone stop counting as leaving one poll later (instead of
+        after the new owner's first answer, which can take an hour)."""
+        owner = gate.snapshot().get("owner")
+        if not owner:
+            return
+        try:
+            engines = list(self.registry.all())
+        except Exception:
+            return
+        for e in engines:
+            if getattr(e, "remote", False):
+                continue
+            if self._resident_on(e, owner):
+                # last_ok = when that poll's ANSWER arrived: the owner was
+                # loaded no later than this. Any eviction its load made happened
+                # before the load began (ensure_vram_for runs first), so it is
+                # over too -- whether or not the engine registers a model before
+                # its weights are fully in.
+                gate.note_owner_loaded(getattr(e, "last_ok", None))
 
     def _swap_release(self, token) -> None:
         """Synchronous on purpose: called from `finally` blocks that may run while
@@ -2331,7 +2388,8 @@ class FrontProxy:
                          else self._swap_gate_for(engine))
                 if _gate is not None:
                     _skey = self._swap_owner_key(engine, model, path)
-                    _swap_acq = _asyncio.ensure_future(_gate.acquire(_skey))
+                    _swap_acq = _asyncio.ensure_future(_gate.acquire(
+                        _skey, resident=self._swap_resident(engine, _skey, _gate)))
                     while True:
                         try:
                             await _asyncio.wait_for(_asyncio.shield(_swap_acq),

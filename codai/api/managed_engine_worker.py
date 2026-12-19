@@ -323,6 +323,16 @@ def stop_service(svc_key: str) -> bool:
                     proc.wait(timeout=20)
                 except Exception:
                     pass
+        if proc.poll() is None:
+            # Escalate to the whole process tree (the cgroup follows below).
+            print(f"[{label}] server survived terminate and kill; killing its "
+                  f"process tree", flush=True)
+            try:
+                from codai.models import spawned
+                spawned.hard_kill(proc.pid, None)
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         gone = proc.poll() is not None
     # Whatever is still in its memory cgroup (a server the stop command did not
     # end, a helper it started) goes with it.
@@ -338,9 +348,30 @@ def stop_service(svc_key: str) -> bool:
     if gone:
         from codai.models import spawned
         spawned.forget(svc_key)
+    else:
+        # Keep tracking it: the next eviction tries again, and is_running()
+        # tells the backend its VRAM is still held.
+        with _lock:
+            _services.setdefault(svc_key, svc)
     print(f"[{label}] server for {svc_key.split('::', 1)[-1]} "
-          + ("stopped" if gone else "did NOT exit; its VRAM is still held"), flush=True)
+          + ("stopped" if gone else "did NOT exit even after a hard kill; its VRAM "
+                                    "is still held"), flush=True)
     return gone
+
+
+def is_running(svc_key: str) -> bool:
+    """Whether a server is still tracked under ``svc_key`` and not gone -- after
+    a stop_service that returned False, "nothing to stop" vs "would not die"."""
+    with _lock:
+        svc = _services.get(svc_key)
+    if not svc:
+        return False
+    try:
+        if svc.get("detached"):
+            return _port_open(svc["host"], svc["port"])
+        return svc["proc"].poll() is None
+    except Exception:
+        return False
 
 
 def stop_all() -> None:

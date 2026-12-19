@@ -1335,6 +1335,11 @@ def _evict_for_ocr(needed_gb: float) -> None:
         from codai.models.manager import multi_model_manager
         multi_model_manager._evict_models_for_vram(float(needed_gb))
     except Exception as e:
+        # A card that could not be freed (a co-located model still serving, a
+        # server that would not die) refuses the build: an OCR pool loaded on
+        # top of it is an OOM. Anything else stays best-effort.
+        if type(e).__name__ in ("VramSwapTimeout", "EvictionFailed"):
+            raise
         print(f"[ocr] VRAM evict-before-build skipped: {e}")
 
 

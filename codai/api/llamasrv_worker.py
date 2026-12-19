@@ -903,7 +903,7 @@ def ensure_service(cfg, model_file: Optional[str] = None,
         tail = collections.deque(maxlen=20)
         threading.Thread(target=_pump_logs, args=(proc, tail), daemon=True).start()
         _services[svc_key] = {"proc": proc, "port": port, "url": url, "key": key,
-                              "sig": sig}
+                              "sig": sig, "cgroup": _grp}
 
     def _tail_msg():
         joined = " | ".join(l.strip()[:300] for l in list(tail) if l.strip()).strip()
@@ -961,12 +961,56 @@ def stop_service(svc_key: str) -> bool:
             proc.wait(timeout=10)
         except Exception:
             pass
-    if proc.poll() is None:
-        print(f"[llamasrv] WARNING: server for {os.path.basename(svc_key)} did not exit; "
-              "its VRAM is still held", flush=True)
+    group = svc.get("cgroup")
+    if proc.poll() is None or _group_busy(group):
+        # Escalate: the whole process tree, then its memory cgroup.
+        print(f"[llamasrv] server for {os.path.basename(svc_key)} survived terminate "
+              f"and kill; killing its process tree"
+              + (" and cgroup" if group is not None else ""), flush=True)
+        try:
+            from codai.models import spawned
+            spawned.hard_kill(proc.pid if proc.poll() is None else None, group)
+        except Exception as exc:
+            print(f"[llamasrv] hard kill failed: {exc}", flush=True)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    if proc.poll() is None or _group_busy(group):
+        # Still alive: keep TRACKING it. Forgetting it here is how a server
+        # nobody accounts for ends up holding the card; kept, the next
+        # eviction tries again and is_running() tells the backend the truth.
+        with _lock:
+            _services.setdefault(svc_key, svc)
+        print(f"[llamasrv] ERROR: server for {os.path.basename(svc_key)} did not exit "
+              "even after a hard kill; its VRAM is still held", flush=True)
         return False
     print(f"[llamasrv] server for {os.path.basename(svc_key)} stopped", flush=True)
     return True
+
+
+def _group_busy(group) -> bool:
+    if group is None:
+        return False
+    try:
+        from codai.models import spawned
+        return bool(spawned.cgroup_procs(group))
+    except Exception:
+        return False
+
+
+def is_running(svc_key: str) -> bool:
+    """Whether a server is still tracked and alive under ``svc_key`` -- after a
+    stop_service that returned False, the difference between "there was
+    nothing to stop" and "it would not die"."""
+    with _lock:
+        svc = _services.get(svc_key)
+    if not svc:
+        return False
+    try:
+        return svc["proc"].poll() is None or _group_busy(svc.get("cgroup"))
+    except Exception:
+        return False
 
 
 def stop_all() -> None:

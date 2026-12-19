@@ -80,6 +80,7 @@ def read_layout(path) -> dict:
             n_tensors = struct.unpack('<Q', f.read(8))[0]
             n_kv = struct.unpack('<Q', f.read(8))[0]
             arch, block_count, nextn = None, 0, 0
+            alignment = 32
             array_lengths = {}
             for _ in range(n_kv):
                 key = _read_str(f)
@@ -88,24 +89,48 @@ def read_layout(path) -> dict:
                     array_lengths[key] = len(val)
                 if key == 'general.architecture':
                     arch = str(val)
+                elif key == 'general.alignment':
+                    try:
+                        alignment = int(val) or 32
+                    except (TypeError, ValueError):
+                        alignment = 32
                 elif key.endswith('.block_count'):
                     block_count = int(val)
                 elif key.endswith('.nextn_predict_layers'):
                     nextn = int(val)
             blocks = set()
             types: dict = {}
+            offsets = []                                        # (offset, is_expert)
             for _ in range(n_tensors):
                 name = _read_str(f)
                 n_dims = struct.unpack('<I', f.read(4))[0]
                 f.read(8 * n_dims)                              # dims
                 ttype = struct.unpack('<I', f.read(4))[0]       # ggml type
-                f.read(8)                                       # offset
+                off = struct.unpack('<Q', f.read(8))[0]         # offset
+                offsets.append((off, '_exps' in name))
                 types[ttype] = types.get(ttype, 0) + 1
                 if name.startswith('blk.'):
                     part = name.split('.', 2)[1]
                     if part.isdigit():
                         blocks.add(int(part))
+            # Tensor byte sizes from the offsets (each tensor runs to the next
+            # one; the last to the end of the file): how much of the file is
+            # routed-expert weights (``*_exps``) and how much everything else.
+            import os as _os
+            data_start = f.tell()
+            data_start += (-data_start) % alignment
+            file_end = _os.fstat(f.fileno()).st_size
+            tensor_bytes = expert_bytes = 0
+            ordered = sorted(offsets)
+            for i, (off, is_exp) in enumerate(ordered):
+                nxt = ordered[i + 1][0] if i + 1 < len(ordered) else file_end - data_start
+                size = max(0, nxt - off)
+                tensor_bytes += size
+                if is_exp:
+                    expert_bytes += size
             out = {
+                'tensor_bytes': tensor_bytes,
+                'expert_bytes': expert_bytes,
                 'arch': arch,
                 'block_count': block_count,
                 'nextn': nextn,
@@ -122,6 +147,32 @@ def read_layout(path) -> dict:
         out = {}
     _LAYOUT_CACHE[path] = out
     return out
+
+
+def expert_split(path):
+    """``(total_bytes, expert_bytes)`` of a GGUF's tensors, summed over every
+    shard of a split file (``-00001-of-0000N.gguf``); ``(0, 0)`` when the header
+    cannot be read. ``expert_bytes`` is the routed-expert weights (``*_exps``)
+    an MoE engine streams or tiers on the host; the rest is what it keeps on the
+    GPU."""
+    import os as _os
+    import re as _re
+    if not path:
+        return 0, 0
+    paths = [path]
+    m = _re.search(r"-(\d{5})-of-(\d{5})\.gguf$", str(path))
+    if m:
+        n = int(m.group(2))
+        stem = str(path)[:m.start()]
+        paths = [f"{stem}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+    total = experts = 0
+    for p in paths:
+        if not _os.path.isfile(p):
+            continue
+        lay = read_layout(p) or {}
+        total += int(lay.get('tensor_bytes') or 0)
+        experts += int(lay.get('expert_bytes') or 0)
+    return total, experts
 
 
 def block_count_override(path):

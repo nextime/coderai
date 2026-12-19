@@ -73,6 +73,13 @@ class Engine:
     url: str = ""
     healthy: bool = False
     loaded_models: Set[str] = field(default_factory=set)
+    # Loaded models the engine is EVICTING right now (still in loaded_models
+    # until the eviction completes). The front's swap gate must not treat them
+    # as resident: a request let through would refill the model being drained.
+    leaving_models: Set[str] = field(default_factory=set)
+    # monotonic time the poll that produced loaded_models/leaving_models STARTED
+    # (the state is at least that recent); 0.0 = never polled.
+    state_polled_at: float = 0.0
     # Per-model memory info from /internal/engine-state:
     # [{model, vram_gb, ram_gb, device}, …] for the engines-card tooltip.
     loaded_info: list = field(default_factory=list)
@@ -357,7 +364,8 @@ class EngineRegistry:
     def update_state(self, engine_id: int, *, healthy: bool,
                      loaded_models=None, loaded_info=None, vram=None,
                      tasks=None, cooling=False, capabilities=None,
-                     node_engines=None, rpc_servers=None, last_error=None) -> None:
+                     node_engines=None, rpc_servers=None, last_error=None,
+                     leaving_models=None, state_polled_at=None) -> None:
         with self._lock:
             e = self._engines.get(engine_id)
             if not e:
@@ -379,6 +387,12 @@ class EngineRegistry:
                 e.last_ok = time.monotonic()
             if loaded_models is not None:
                 e.loaded_models = set(loaded_models)
+            if state_polled_at is not None:
+                e.state_polled_at = float(state_polled_at)
+            if leaving_models is not None:
+                e.leaving_models = set(leaving_models)
+            elif not healthy:
+                e.leaving_models = set()
             if loaded_info is not None:
                 e.loaded_info = list(loaded_info)
             if vram is not None:

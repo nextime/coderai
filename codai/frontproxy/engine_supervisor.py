@@ -131,6 +131,70 @@ def _gpu_selectors(spec: dict, env: dict) -> list:
     return sels
 
 
+def canonical_cards(selectors, nvidia_uuids=None) -> frozenset:
+    """The physical cards a CODERAI_ENGINE_GPUS selector string names, as one
+    canonical id per card.
+
+    The same card reaches the supervisor spelled three ways -- a CUDA index
+    ("0", from vllm.gpu), the vendor keyword ("nvidia", every NVIDIA card) and
+    its UUID ("GPU-1a2b...", from CUDA_VISIBLE_DEVICES) -- and co-location was
+    decided by comparing those strings exactly, so two engines on one card
+    could fail to see each other as siblings and get a swap gate each.
+
+    NVIDIA cards become their lower-cased UUID (an index is looked up in
+    ``nvidia_uuids``, which is in nvidia-smi index order; "nvidia" is all of
+    them). Without a UUID list an index and "nvidia" both fall back to the
+    vendor, the rule _gpu_selectors already uses. Other vendors stay a vendor
+    keyword ("amd", "intel")."""
+    toks = [t.strip() for t in str(selectors or "").split(",") if t.strip()]
+    uuids = [str(u).strip().lower() for u in (nvidia_uuids or ()) if u]
+    out = set()
+    for t in toks:
+        tl = t.lower()
+        if tl.startswith("gpu-"):
+            out.add(tl)
+        elif tl.isdigit():
+            i = int(tl)
+            out.add(uuids[i] if 0 <= i < len(uuids) else "nvidia")
+        elif tl == "nvidia":
+            out.update(uuids or ["nvidia"])
+        elif tl in ("amd", "radeon"):
+            out.add("amd")
+        else:
+            out.add(tl)
+    return frozenset(out)
+
+
+def card_groups(selectors_by_name: dict, nvidia_uuids=None) -> dict:
+    """``{name: group_id}`` -- engines whose cards overlap share one group.
+
+    Overlap rather than equality, transitively: an engine on every NVIDIA card
+    and one pinned to card 0 can both put a model on card 0, so they must take
+    turns on it. ``group_id`` is "gpu:" + the sorted union of the group's
+    canonical cards; an engine with no selector gets no group."""
+    cards = {n: canonical_cards(sel, nvidia_uuids)
+             for n, sel in selectors_by_name.items()}
+    parent = {n: n for n in cards if cards[n]}
+
+    def _find(n):
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    names = list(parent)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if cards[a] & cards[b]:
+                ra, rb = _find(a), _find(b)
+                if ra != rb:
+                    parent[rb] = ra
+    union = {}
+    for n in names:
+        union.setdefault(_find(n), set()).update(cards[n])
+    return {n: "gpu:" + ",".join(sorted(union[_find(n)])) for n in names}
+
+
 class EngineSupervisor:
     def __init__(self, config, args, registry: EngineRegistry, models_path=None,
                  internal_token=None, debug=False):
@@ -209,18 +273,32 @@ class EngineSupervisor:
         CODERAI_COSITED_URLS, so it can ask them to release VRAM when its own
         eviction can't free enough on a shared card (the GGUF-isolation split puts
         two engines — torch + gguf — on one NVIDIA card). Co-location is matched by
-        identical CODERAI_ENGINE_GPUS selectors."""
-        def _sel(e):
-            return (e.env.get("CODERAI_ENGINE_GPUS") or "").strip()
-        for e in engines:
-            if getattr(e, "role", "engine") == "system":
-                continue
-            mine = _sel(e)
+        CODERAI_ENGINE_GPUS selectors that name the same physical card once
+        normalized (see canonical_cards): an index, the vendor keyword and a
+        UUID for one card are one card. Each engine also gets the card group
+        it belongs to (CODERAI_GPU_GROUP), which keys the front's swap gate."""
+        local = [e for e in engines
+                 if getattr(e, "role", "engine") != "system"
+                 and (e.env.get("CODERAI_ENGINE_GPUS") or "").strip()]
+        if not local:
+            return
+        sels = {id(e): e.env.get("CODERAI_ENGINE_GPUS") for e in local}
+        uuids = None
+        if any(t.strip().isdigit() or t.strip().lower() == "nvidia"
+               for v in sels.values() for t in str(v).split(",")):
+            try:
+                from codai.frontproxy.gpu_detect import nvidia_gpus
+                uuids = [g.get("uuid") for g in nvidia_gpus() if g.get("uuid")]
+            except Exception:
+                uuids = None
+        groups = card_groups(sels, uuids)
+        for e in local:
+            mine = groups.get(id(e))
             if not mine:
                 continue
-            sibs = [f"http://127.0.0.1:{o.port}" for o in engines
-                    if o is not e and getattr(o, "role", "engine") != "system"
-                    and _sel(o) == mine]
+            e.env["CODERAI_GPU_GROUP"] = mine
+            sibs = [f"http://127.0.0.1:{o.port}" for o in local
+                    if o is not e and groups.get(id(o)) == mine]
             if sibs:
                 e.env["CODERAI_COSITED_URLS"] = ",".join(sibs)
 
@@ -1499,6 +1577,10 @@ class EngineSupervisor:
                     continue
                 healthy = False
                 try:
+                    # When this poll STARTED: the state it returns was taken
+                    # after this instant (the swap gate compares it with when
+                    # the new owner was seen loaded).
+                    _polled_at = time.monotonic()
                     r = client.get(engine.url + "/internal/engine-state")
                     if r.status_code == 200:
                         d = r.json()
@@ -1525,6 +1607,8 @@ class EngineSupervisor:
                             vram=d.get("vram"),
                             tasks=d.get("tasks") or [],
                             cooling=_cooling,
+                            leaving_models=d.get("leaving_models") or [],
+                            state_polled_at=_polled_at,
                         )
                         # First answer since this process was spawned: hand it
                         # what it must know before taking requests (runtime model

@@ -120,6 +120,12 @@ class ServerConfig:
                                         # the card before swapping to a queued different model
                                         # (then round-robin back). Prevents cross-engine VRAM
                                         # contention while avoiding per-request model thrash.
+    gpu_swap_wait_timeout_s: float = 7200.0  # on a shared GPU, the SAFETY limit on how long a load
+                                             # waits for a co-located engine's busy model to finish
+                                             # its answers and release the card. Reaching it refuses
+                                             # the load (503, logged) -- it never loads on top.
+                                             # The front's swap gate normally drains the outgoing
+                                             # model first, so this is for a generation that hangs.
     engine_restart_drain_grace: float = 30.0  # on engine restart, wait this many seconds
                                               # for in-flight requests to finish before
                                               # killing the process (0 = bounce immediately)
@@ -2869,6 +2875,7 @@ class ConfigManager:
                 "proxy_max_inflight": self.config.server.proxy_max_inflight,
                 "inflight_max_age_s": self.config.server.inflight_max_age_s,
                 "gpu_swap_batch": self.config.server.gpu_swap_batch,
+                "gpu_swap_wait_timeout_s": self.config.server.gpu_swap_wait_timeout_s,
                 "engine_restart_drain_grace": self.config.server.engine_restart_drain_grace,
                 "engine_on_demand": self.config.server.engine_on_demand,
                 "engine_idle_stop_s": self.config.server.engine_idle_stop_s,

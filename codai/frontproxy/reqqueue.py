@@ -169,12 +169,32 @@ class GpuSwapGate:
         BACK if the original model has requests queued. Round-robin with a per-turn
         batch cap: no thrash (a lone request doesn't force a swap) and no starvation
         (a busy model yields after `cap`).
+      * A request for a model that is already RESIDENT (``acquire(key,
+        resident=True)``) needs no swap, so it runs alongside the owner -- three
+        co-resident embedders serve one request each. It is still COUNTED: a
+        swap waits for every in-flight request on the card, resident or not.
+        Until 0.6.145 resident requests skipped the gate altogether, so a
+        swap fired while the outgoing model was mid-answer, and the engine
+        making room waited for it with a 180 s budget and then loaded on top
+        of it (or OOM'd) -- while new requests for the outgoing model kept
+        arriving through the same bypass and kept it busy.
+      * Once a different model is waiting, a resident request is held to the
+        same turn rules as the owner (the owner runs up to `cap`, any other
+        resident key queues), so the outgoing model drains instead of being
+        refilled.
+      * From the moment the card swaps to a model, every other model the gate
+        has seen is LEAVING (:meth:`is_leaving`): the incoming load may evict
+        it, so a request for it must queue for its turn rather than take the
+        resident path on the strength of a health poll that predates the
+        eviction. The mark lifts when that model gets the card back, or when
+        the front sees it still resident in a poll taken after the incoming
+        model's first answer (it was not evicted after all).
 
     `acquire(key)`/`release(key)` bracket each GPU-inference request; `key` is the
     model identity that determines residency. Cancelling a pending acquire (client
     disconnect) drops the waiter with no slot leak."""
 
-    def __init__(self, cap: int = 10, log=None):
+    def __init__(self, cap: int = 10, log=None, clock=None):
         # NO asyncio.Lock on purpose: every critical section below is straight-line
         # (no `await` between reading and writing state), so under asyncio's single
         # thread they are already atomic. Crucially this makes release()/_pump()
@@ -182,36 +202,89 @@ class GpuSwapGate:
         # (client disconnect / interrupt) still frees its slot from a `finally`,
         # instead of an `await release()` being cancelled before it decrements the
         # counter and permanently stranding a slot (→ a queued swap never fires).
+        import time as _t
         self.cap = max(1, int(cap))
         self._owner = None      # model key currently allowed to run GPU work
-        self._running = 0       # in-flight granted requests (all for _owner)
+        self._running = 0       # in-flight granted requests (owner turn + residents)
+        self._running_by = {}   # key -> in-flight count
         self._served = 0        # grants since _owner took the GPU (batch-cap counter)
         self._waiters = []      # FIFO list[_SwapWaiter]
+        self._known = set()     # every key that has asked for the card
+        self._leaving = {}      # key -> clock() when the card swapped away from it
+        self._swapped_at = None     # clock() of the last owner change
+        self._settled_at = None     # clock() of the new owner's first finished request
+        self._clock = clock or _t.monotonic
         self._log = log
 
-    def _other_waiting(self) -> bool:
-        return any(w.key != self._owner for w in self._waiters)
+    def _say(self, msg: str) -> None:
+        if self._log:
+            try:
+                self._log(msg)
+            except Exception:
+                pass
 
-    async def acquire(self, key) -> None:
+    def _other_waiting(self, key=None) -> bool:
+        ref = self._owner if key is None else key
+        return any(w.key != ref for w in self._waiters)
+
+    # ------------------------------------------------------------ leaving
+    def is_leaving(self, key, poll_at=None) -> bool:
+        """True while ``key`` may be on its way out of the card (see the class
+        docstring). ``poll_at`` is the ``clock()`` time of the health poll that
+        reports ``key`` resident: a poll taken after the incoming model's first
+        finished request proves the swap left ``key`` alone, and lifts the mark."""
+        if key not in self._leaving:
+            return False
+        if (poll_at is not None and self._settled_at is not None
+                and poll_at >= self._settled_at):
+            self._leaving.pop(key, None)
+            return False
+        return True
+
+    def note_owner_loaded(self, at) -> None:
+        """The front saw the current owner LOADED in a poll taken at ``at``
+        (``clock()`` time) after the swap. Its load -- and whatever it evicted
+        to make room -- is done, so a model still listed as loaded in a later
+        poll was left alone and may stop leaving, without waiting for the new
+        owner's first (possibly hour-long) answer to end."""
+        if self._swapped_at is None or at is None or at <= self._swapped_at:
+            return
+        if self._settled_at is None or at < self._settled_at:
+            self._settled_at = at
+
+    def leaving(self) -> list:
+        return sorted(self._leaving)
+
+    # ------------------------------------------------------------ acquire
+    def _run_now(self, key) -> None:
+        self._running += 1
+        self._running_by[key] = self._running_by.get(key, 0) + 1
+
+    async def acquire(self, key, resident: bool = False) -> None:
+        self._known.add(key)
         if self._owner is None:
             self._owner = key
             self._served = 0
+        if resident and key in self._leaving:
+            resident = False        # the caller's poll predates the swap
         # Fast path: the resident model, unless its batch cap is spent AND a
         # different model is waiting (then it must yield — fall through to queue).
         if key == self._owner and (self._served < self.cap
                                    or not self._other_waiting()):
-            self._running += 1
+            self._run_now(key)
             self._served += 1
+            return
+        # Another model already on the card: no swap needed, so it runs beside
+        # the owner -- unless a swap is waiting, which it would delay for ever.
+        if resident and key != self._owner and not self._waiters:
+            self._run_now(key)
             return
         w = _SwapWaiter(key)
         self._waiters.append(w)
-        if self._log:
-            try:
-                self._log(f"[gpu-swap] queued {key!r} behind owner {self._owner!r} "
-                          f"(running={self._running}, served={self._served}/{self.cap}, "
-                          f"waiting={len(self._waiters)})")
-            except Exception:
-                pass
+        self._say(f"[gpu-swap] queued {key!r} behind owner {self._owner!r} "
+                  f"(running={self._running}, served={self._served}/{self.cap}, "
+                  f"waiting={len(self._waiters)}"
+                  + (", leaving" if key in self._leaving else "") + ")")
         # If the GPU is idle right now nothing will pump this waiter later, so
         # process it immediately (may swap the owner to `key`).
         if self._running == 0:
@@ -224,41 +297,59 @@ class GpuSwapGate:
             if w in self._waiters:
                 self._waiters.remove(w)                 # never held a slot
             elif w.granted:
-                self._running -= 1                      # granted as we cancelled
+                self._dec(key)                          # granted as we cancelled
                 if self._running <= 0:
                     self._running = 0
                     self._pump()
             raise
 
+    def _dec(self, key) -> None:
+        self._running -= 1
+        n = self._running_by.get(key, 0) - 1
+        if n > 0:
+            self._running_by[key] = n
+        else:
+            self._running_by.pop(key, None)
+
     def release(self, key) -> None:
         """SYNCHRONOUS — safe to call from a `finally` even while the surrounding
         coroutine is being cancelled (no await to interrupt)."""
-        self._running -= 1
+        self._dec(key)
+        if key == self._owner and self._settled_at is None \
+                and self._swapped_at is not None:
+            # The incoming model has answered once (or failed to load): either
+            # way its load, and whatever it evicted, is behind it.
+            self._settled_at = self._clock()
         if self._running <= 0:
             self._running = 0
+            self._running_by.clear()
             self._pump()
 
     def _grant(self, w: "_SwapWaiter") -> None:
         self._waiters.remove(w)
-        self._running += 1
+        self._run_now(w.key)
         self._served += 1
         w.granted = True
         w.event.set()
 
     def _swap_to(self, key) -> None:
-        if self._log and key != self._owner:
-            try:
-                self._log(f"[gpu-swap] swapping GPU owner {self._owner!r} -> {key!r} "
-                          f"(waiting={len(self._waiters)})")
-            except Exception:
-                pass
+        if key != self._owner:
+            self._say(f"[gpu-swap] swapping GPU owner {self._owner!r} -> {key!r} "
+                      f"(waiting={len(self._waiters)})")
+            now = self._clock()
+            for k in self._known:
+                if k != key:
+                    self._leaving.setdefault(k, now)
+            self._swapped_at = now
+            self._settled_at = None
+        self._leaving.pop(key, None)
         self._owner = key
         self._served = 0
         for w in [x for x in self._waiters if x.key == key]:
             self._grant(w)
 
     def _pump(self) -> None:
-        """Owner is idle (_running == 0): decide who runs next. Called under lock."""
+        """Card is idle (_running == 0): decide who runs next."""
         if not self._waiters:
             return  # keep _owner as the last-resident model so a repeat runs free
         owner_w = [w for w in self._waiters if w.key == self._owner]
@@ -286,6 +377,8 @@ class GpuSwapGate:
 
     def snapshot(self) -> dict:
         return {"owner": self._owner, "running": self._running,
+                "running_by": dict(self._running_by),
                 "served": self._served, "cap": self.cap,
+                "leaving": self.leaving(),
                 "waiting": [{"key": w.key, "enqueued_at": w.enqueued_at}
                             for w in self._waiters]}

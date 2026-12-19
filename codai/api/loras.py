@@ -1162,6 +1162,8 @@ def _train_lora_sync(req: LoraTrainRequest) -> dict:
             if _freed:
                 print(f"  [lora] freed {_freed:.1f} GB from co-located engine(s) for training")
         except Exception as e:
+            if type(e).__name__ in ("VramSwapTimeout", "EvictionFailed"):
+                raise   # a co-located model still holds the card: don't train on top
             print(f"  [lora] could not unload models before training: {e}")
         device = "cuda" if __import__("torch").cuda.is_available() else "cpu"
         # Which flow-matching architecture is this? An explicit target wins,
@@ -1236,6 +1238,8 @@ def _train_lora_sync(req: LoraTrainRequest) -> dict:
         if _freed:
             print(f"  [lora] freed {_freed:.1f} GB from co-located engine(s) for training")
     except Exception as e:
+        if type(e).__name__ in ("VramSwapTimeout", "EvictionFailed"):
+            raise       # a co-located model still holds the card: don't train on top
         print(f"  [lora] could not unload models before training: {e}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"

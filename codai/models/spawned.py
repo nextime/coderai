@@ -124,6 +124,44 @@ def kill_cgroup(group, wait_s: float = 15.0) -> bool:
     return not cgroup_procs(group)
 
 
+def hard_kill(pid=None, group=None, wait_s: float = 10.0) -> bool:
+    """The last step of a stop that did not take: SIGKILL ``pid`` and every
+    descendant of it, then everything left in its memory cgroup ``group``.
+    True when neither the process nor anything in the group is left.
+
+    A server that ignored terminate and kill on its own pid can still be held
+    up by a child (a helper it forked, a process stuck in the driver), and
+    only the whole tree going away gives the card back."""
+    victims = []
+    if pid:
+        try:
+            import psutil
+            root = psutil.Process(int(pid))
+            victims = root.children(recursive=True) + [root]
+        except Exception:
+            victims = []
+        for v in victims:
+            try:
+                v.kill()
+            except Exception:
+                pass
+    emptied = kill_cgroup(group, wait_s=wait_s) if group else True
+    deadline = time.time() + wait_s
+    alive = []
+    while True:
+        alive = []
+        for v in victims:
+            try:
+                if v.is_running() and v.status() != "zombie":
+                    alive.append(v)
+            except Exception:
+                pass
+        if not alive or time.time() >= deadline:
+            break
+        time.sleep(0.2)
+    return not alive and emptied
+
+
 def stop_entry(info: dict, label: str = "") -> bool:
     """Stop one recorded server: its stop command while its port answers, then
     its cgroup. True when nothing of it is left that can be seen."""

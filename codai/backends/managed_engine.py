@@ -149,7 +149,11 @@ class ManagedEngineBackend(LlamaSrvBackend):
     def cleanup(self) -> None:
         from codai.api import managed_engine_worker as w
         if getattr(self, "_svc_key", None):
-            w.stop_service(self._svc_key)
+            if not w.stop_service(self._svc_key) and w.is_running(self._svc_key):
+                from codai.models.manager import EvictionFailed
+                raise EvictionFailed(f"{self._engine} server for "
+                                     f"{self._svc_key.split('::', 1)[-1]} did not "
+                                     f"exit, even after a hard kill")
         self._url = None
         self._bearer = ""
 

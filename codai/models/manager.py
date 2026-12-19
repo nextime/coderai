@@ -332,6 +332,112 @@ _EVICT_HEADROOM_FRACTION_KEY = "evict_headroom_fraction"
 #: a hung generation rather than as an eviction that stopped responding.
 _WAIT_IDLE_SAY_EVERY_S = 15.0
 
+#: The default ceiling on how long a load waits for a co-located engine to let
+#: a busy model finish and release the card (``server.gpu_swap_wait_timeout_s``).
+#: It is a safety net, not a scheduling budget: the front's swap gate already
+#: waits for the outgoing model's answers before it lets the incoming request
+#: through, so reaching it means a generation that has not ended in two hours.
+#: It used to be 180 s, and what that bought was a load placed on top of a model
+#: mid-answer -- an OOM for an engine that wants the whole card.
+DEFAULT_SWAP_WAIT_TIMEOUT_S = 7200.0
+
+#: Engines that run a model in a server of their own on this box's GPU. A model
+#: on one of them whose VRAM footprint cannot be estimated (a Hub pattern, an
+#: EXL3 directory, nothing measured yet) is treated as needing the whole card:
+#: these engines size themselves to the card, so "unknown" never means "small".
+LOCAL_GPU_ENGINES = ("llamasrv", "llamampere", "strata", "qwenflash",
+                     "magnitude", "maya", "glmflashlite", "k3", "kt", "colibri")
+
+
+_NGL_ZERO = re.compile(r"(?:^|\s)(?:-ngl|--n-gpu-layers|--gpu-layers)(?:=|\s+)0+(?:\s|$)")
+
+
+def _configured_off_gpu(cfg: dict, engine: str = None) -> bool:
+    """Whether a model entry keeps the model off the GPU: ``device: cpu``,
+    ``n_gpu_layers: 0``, an explicit ``used_vram_gb: 0``, or an ``extra_args``
+    that sets the GPU layers to 0 (``-ngl 0`` and spellings) -- in the entry
+    itself or in the block of the engine that SERVES it (``engine``, else the
+    entry's ``backend``). Another engine's block describes how that engine
+    would run it, not this one, and is ignored."""
+    if not isinstance(cfg, dict):
+        return False
+    raw = cfg.get("_raw_cfg") if isinstance(cfg.get("_raw_cfg"), dict) else {}
+    m = {**raw, **cfg}
+    engine = str(engine or m.get("backend") or "").strip().lower()
+    if str(m.get("device") or "").strip().lower() == "cpu":
+        return True
+    if "used_vram_gb" in m and m.get("used_vram_gb") in (0, 0.0, "0"):
+        return True
+    try:
+        if m.get("n_gpu_layers") is not None and int(m["n_gpu_layers"]) == 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    args = [m.get("extra_args")]
+    blk = m.get(engine) if engine else None
+    if isinstance(blk, dict):
+        args.append(blk.get("extra_args"))
+        try:
+            if blk.get("n_gpu_layers") is not None and int(blk["n_gpu_layers"]) == 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            a = " ".join(str(x) for x in a)
+        if a and _NGL_ZERO.search(" " + str(a) + " "):
+            return True
+    return False
+
+
+class _HeldIndex(int):
+    """An instance index that also carries the holder token of the reference
+    it was acquired with. It IS the int callers already use (pool indexing,
+    comparisons, passing it back to release_model_instance), so no caller
+    changes; release reads ``hold_token`` to drop exactly that reference's
+    holder entry, even when another thread releases it."""
+
+    def __new__(cls, value, token=None):
+        obj = int.__new__(cls, value)
+        obj.hold_token = token
+        return obj
+
+
+def _on_event_loop_thread() -> bool:
+    """True when called from a thread that is running an asyncio loop -- where
+    a blocking wait would stall every request and the health endpoint."""
+    try:
+        import asyncio as _aio
+        _aio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+class VramSwapTimeout(RuntimeError):
+    """A co-located engine did not release the card within
+    ``server.gpu_swap_wait_timeout_s``: a model there was still serving.
+
+    Raised instead of loading: on a card a big engine needs whole, loading on
+    top of a model mid-answer is an OOM for both, and a quiet fallback to CPU
+    offload is not what the operator asked for either. The request fails with
+    this message; the next one tries again."""
+
+
+class ModelLeaving(RuntimeError):
+    """The requested model is being evicted and cannot be handed out now.
+
+    Retryable (503 + Retry-After): the next attempt finds it gone and loads it
+    again. Raised instead of returning the instance -- a model on its way out
+    must never be given to a request that holds no reference to it."""
+
+
+class EvictionFailed(RuntimeError):
+    """A model's server did not exit when it was evicted, even after a hard kill.
+
+    Its VRAM is still held, so the model stays registered (and counted) rather
+    than being dropped from tracking as if the card were free."""
+
 _ENGINE_BACKENDS = ("ds4", "colibri", "k3", "kt", "vllm", "llamasrv",
                     "llamampere", "strata", "qwenflash", "magnitude", "maya",
                     "glmflashlite", "runpod")
@@ -1503,6 +1609,8 @@ class ModelManager:
     
     def cleanup(self):
         if self.backend is not None:
+            # A backend whose server would not exit raises EvictionFailed; the
+            # backend is kept then (it still owns a live process).
             self.backend.cleanup()
             self.backend = None
 
@@ -1930,6 +2038,11 @@ class ModelInstancePool:
         return self.all_busy() and self.can_add()
 
     def cleanup_all(self) -> None:
+        """Free every instance. An instance whose server survived its stop
+        (EvictionFailed) is KEPT in the pool, and the error re-raised once the
+        others are freed, so the caller can keep accounting for its VRAM."""
+        stuck = []
+        first = None
         with self._lock:
             for obj in self.instances:
                 try:
@@ -1937,10 +2050,14 @@ class ModelInstancePool:
                         obj.cleanup()
                     elif hasattr(obj, 'to'):
                         obj.to('cpu')
-                except Exception:
-                    pass
-            self.instances.clear()
-            self.ref_counts.clear()
+                except Exception as e:
+                    if type(e).__name__ == "EvictionFailed":
+                        stuck.append(obj)
+                        first = first or e
+            self.instances[:] = stuck
+            self.ref_counts[:] = [0] * len(stuck)
+        if first is not None:
+            raise first
 
 
 #: Namespaces that other code keeps its OWN pipelines under inside
@@ -2174,6 +2291,10 @@ class MultiModelManager:
                 freed = _rel(needed_gb)
                 if freed:
                     total += float(freed)
+            except (VramSwapTimeout, EvictionFailed):
+                # The sibling still holds the card: the exclusive operation
+                # that asked (training) must not start on top of it.
+                raise
             except Exception as e:
                 print(f"  Warning in external VRAM releaser: {e}")
         return total
@@ -2700,6 +2821,8 @@ class MultiModelManager:
                         # minute later with llama.cpp's own wording after evicting
                         # whatever was resident. Let it reach the caller.
                         raise
+                    except (VramSwapTimeout, EvictionFailed):
+                        raise   # card not freed: never load on top of a live model
                     except Exception as _ev_e:
                         print(f"  (ensure_vram_for warning: {_ev_e})")
                     # Outside that except on purpose: a VRAM reservation failing
@@ -3596,6 +3719,8 @@ class MultiModelManager:
         _requested_id = requested_model
         if requested_model in self.model_aliases:
             requested_model = self.model_aliases[requested_model]
+        # Never hand out a model that is being evicted (see _leaving_mark).
+        self._wait_while_leaving(requested_model, _requested_id)
         
         # Handle empty or "default" model names
         if not requested_model or requested_model == "default":
@@ -6090,6 +6215,218 @@ class MultiModelManager:
             return max(dit, encoder) + vae
         return dit + encoder + vae
 
+    # ------------------------------------------------------------------ #
+    # leaving: a model on its way out of the card
+    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    # holders: which threads hold a reference to a model
+    # ------------------------------------------------------------------ #
+    def _holders_state(self):
+        d = self.__dict__
+        if "_holders_lock" not in d:
+            d["_holders_lock"] = threading.Lock()
+            d.setdefault("_holders", {})
+        return d["_holders"], d["_holders_lock"]
+
+    def _hold_key(self, key):
+        """Record one reference to ``key`` and return its token. The owner is
+        the calling thread -- or nobody when taken on the event loop thread,
+        which every request shares, so it identifies no one. The token travels
+        with the reference (see _HeldIndex) and _unhold_key removes exactly
+        that entry, whichever thread releases it."""
+        if not key:
+            return None
+        holders, lock = MultiModelManager._holders_state(self)
+        who = None if _on_event_loop_thread() else threading.get_ident()
+        token = object()
+        with lock:
+            holders.setdefault(key, {})[token] = who
+        return token
+
+    def _unhold_key(self, key, token=None) -> None:
+        """Drop the entry ``token`` names. Without a token (a caller that built
+        its own index) only the calling thread's own entry may go -- never
+        another thread's."""
+        if not key:
+            return
+        holders, lock = MultiModelManager._holders_state(self)
+        with lock:
+            d = holders.get(key)
+            if not d:
+                return
+            if token is not None:
+                d.pop(token, None)
+            else:
+                me = threading.get_ident()
+                mine = next((t for t, w in d.items() if w == me), None)
+                if mine is not None:
+                    d.pop(mine, None)
+            if not d:
+                holders.pop(key, None)
+
+    def _holds_key(self, key) -> bool:
+        """Whether the CALLING thread holds a reference to ``key`` (never true
+        on the event loop thread)."""
+        if not key or _on_event_loop_thread():
+            return False
+        holders, lock = MultiModelManager._holders_state(self)
+        with lock:
+            return threading.get_ident() in (holders.get(key) or {}).values()
+
+    def _leaving_state(self):
+        """``(dict key -> nesting depth, Condition)``, created on first
+        use so a manager built without __init__ (tests) has them too."""
+        d = self.__dict__
+        if "_leaving_cv" not in d:
+            d["_leaving_cv"] = threading.Condition()
+            d.setdefault("_leaving", {})
+        return d["_leaving"], d["_leaving_cv"]
+
+    @contextlib.contextmanager
+    def _leaving_mark(self, key: str):
+        """Mark ``key`` as LEAVING for the length of the block.
+
+        From the moment an eviction picks a model until it is gone, a new
+        request for that model must not be handed the loaded instance -- that
+        is what kept a busy model busy for ever while a load waited on it.
+        Such a request waits (:meth:`_wait_while_leaving`) and then loads the
+        model afresh, and the front, which reads ``leaving_models`` from the
+        engine's health, stops treating it as resident. Nests: a key marked
+        by the eviction pass and again by _evict_one stays marked until both
+        are done."""
+        leaving, cv = self._leaving_state()
+        with cv:
+            leaving[key] = leaving.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with cv:
+                n = leaving.get(key, 1) - 1
+                if n > 0:
+                    leaving[key] = n
+                else:
+                    leaving.pop(key, None)
+                cv.notify_all()
+
+    def is_leaving(self, key: str) -> bool:
+        leaving, cv = self._leaving_state()
+        with cv:
+            return bool(key) and key in leaving
+
+    def leaving_models(self) -> list:
+        """Keys being evicted right now (reported in the engine's health)."""
+        leaving, cv = self._leaving_state()
+        with cv:
+            return sorted(leaving)
+
+    def _leaving_key_for(self, *names) -> Optional[str]:
+        """The leaving key one of ``names`` refers to, if any: the key itself,
+        or the same model under its type prefix / by its file name."""
+        leaving, cv = self._leaving_state()
+        with cv:
+            keys = list(leaving)
+        if not keys:
+            return None
+        for n in names:
+            if not n:
+                continue
+            n = str(n)
+            for k in keys:
+                if n == k or k.split(":", 1)[-1] == n \
+                        or os.path.basename(k) == os.path.basename(n):
+                    return k
+        return None
+
+    def _wait_while_leaving(self, *names, timeout: float = None) -> bool:
+        """Block while the model behind ``names`` is being evicted; True when
+        it was (the caller must then look it up again: it is gone).
+
+        Never hands a leaving model out by returning early, except to a thread
+        that already HOLDS a reference to it (the eviction is waiting for that
+        very thread; making it wait would deadlock). Raises
+        :class:`ModelLeaving` (retryable) at once on the event loop thread,
+        where blocking would stall every request; otherwise it queues until
+        the eviction is done, up to ``server.gpu_swap_wait_timeout_s``."""
+        key = self._leaving_key_for(*names)
+        if not key:
+            return False
+        if MultiModelManager._holds_key(self, key):
+            return False
+        if _on_event_loop_thread():
+            raise ModelLeaving(f"'{key}' is being evicted to make room for another "
+                               f"model; retry shortly")
+        leaving, cv = self._leaving_state()
+        print(f"  '{key}' is being evicted — this request waits for that to "
+              f"finish and then loads it again", flush=True)
+        # Queue for as long as the swap may take: this is the only queue a
+        # setup without the front's swap gate (one engine) has. The leaving
+        # model finishes its answers in flight, the eviction completes, and
+        # this request then loads it again. Bounded by the same safety limit
+        # as a sibling's release (server.gpu_swap_wait_timeout_s).
+        limit = self._swap_wait_timeout_s() if timeout is None else timeout
+        started = time.monotonic()
+        said = 0.0
+        while True:
+            with cv:
+                if key not in leaving:
+                    return True
+                cv.wait(1.0)
+                if key not in leaving:
+                    return True
+            waited = time.monotonic() - started
+            if waited >= limit:
+                raise ModelLeaving(f"'{key}' was still being evicted after "
+                                   f"{waited:.0f}s (server.gpu_swap_wait_timeout_s); "
+                                   f"retry shortly")
+            if waited - said >= _WAIT_IDLE_SAY_EVERY_S:
+                said = waited
+                print(f"  still waiting for '{key}' to finish leaving "
+                      f"({waited:.0f}s)", flush=True)
+
+    @contextlib.contextmanager
+    def waiting_on_sibling(self, url: str):
+        """Marks this engine as waiting for the co-located engine at ``url`` to
+        release the card (an outgoing /internal/evict-vram in flight). If THAT
+        engine now asks this one to wait for a busy model, the two may each be
+        waiting on a request the other holds -- a mutual wait no timeout short
+        of the safety limit would end -- so release_vram_for_sibling refuses
+        that wait at once. Pairwise on purpose: a request from any OTHER engine
+        is no cycle and is waited for as usual."""
+        lock = self.__dict__.setdefault("_sibling_wait_lock", threading.Lock())
+        key = (url or "").rstrip("/")
+        with lock:
+            w = self.__dict__.setdefault("_sibling_waits", {})
+            w[key] = w.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with lock:
+                w = self.__dict__.setdefault("_sibling_waits", {})
+                n = w.get(key, 1) - 1
+                if n > 0:
+                    w[key] = n
+                else:
+                    w.pop(key, None)
+
+    def is_waiting_on_sibling(self, url: str = None) -> bool:
+        """Whether this engine is waiting on the engine at ``url`` (on any, when
+        ``url`` is None)."""
+        w = self.__dict__.get("_sibling_waits") or {}
+        if url is None:
+            return bool(w)
+        return w.get((url or "").rstrip("/"), 0) > 0
+
+    def _swap_wait_timeout_s(self) -> float:
+        """``server.gpu_swap_wait_timeout_s`` (see DEFAULT_SWAP_WAIT_TIMEOUT_S)."""
+        try:
+            from codai.admin.routes import config_manager
+            v = getattr(config_manager.config.server, "gpu_swap_wait_timeout_s",
+                        DEFAULT_SWAP_WAIT_TIMEOUT_S)
+            v = float(v)
+            return v if v > 0 else DEFAULT_SWAP_WAIT_TIMEOUT_S
+        except Exception:
+            return DEFAULT_SWAP_WAIT_TIMEOUT_S
+
     def _is_key_busy(self, key: str) -> bool:
         """True if any instance for this key is currently serving a request.
 
@@ -6122,9 +6459,11 @@ class MultiModelManager:
         """
         with self._external_busy_lock:
             self._external_busy[key] = self._external_busy.get(key, 0) + 1
+        _tok = MultiModelManager._hold_key(self, key)
         try:
             yield
         finally:
+            MultiModelManager._unhold_key(self, key, _tok)
             with self._external_busy_lock:
                 n = self._external_busy.get(key, 1) - 1
                 if n > 0:
@@ -6224,6 +6563,14 @@ class MultiModelManager:
                     model_obj.cleanup()
                 elif hasattr(model_obj, 'to'):
                     model_obj.to('cpu')
+            except EvictionFailed as e:
+                # Its server would not die: still loaded, still holding VRAM.
+                self.models[key] = model_obj
+                self.models_in_vram.add(key)
+                if pool is not None:
+                    self.model_pools[key] = pool
+                print(f"  ✖ unload_model: '{key}' was NOT unloaded — {e}")
+                return False
             except Exception as e:
                 print(f"  Warning during unload of '{key}': {e}")
         del model_obj
@@ -6313,111 +6660,152 @@ class MultiModelManager:
 
         ``reason`` is recorded in the history so a swap can be explained after
         the fact rather than reconstructed from the log.
+
+        For the whole call the model is LEAVING (:meth:`_leaving_mark`): no new
+        request is handed it while the eviction waits for the ones in flight.
+
+        A backend whose server survives its stop (even after the hard kill)
+        raises :class:`EvictionFailed` from its cleanup. The model is then put
+        back -- registered, counted in VRAM, measured size kept -- and the error
+        is raised to the caller: the card is NOT free, and pretending it is
+        sends the next load on top of a live process.
         """
-        # Make absolutely sure nothing is mid-request on this model before we
-        # pull its tensors off the GPU. Pulling them from under a running
-        # generation crashes the CUDA context, so this wait is not a courtesy.
-        if self._is_key_busy(key):
-            self._wait_until_idle(key)
-            if key not in self.models and key not in self.model_pools:
-                return      # finished and already unloaded; nothing left to do
-        _free0 = self._get_free_vram_gb()
-        _known = self._measured_vram_gb.get(key)
-        model_obj = self.models.pop(key, None)
-        self.models_in_vram.discard(key)
-        self._last_used.pop(key, None)
-        self._keep_resident.discard(key)
-        # Debug-only: ground-truth the object state before cleanup so an
-        # orphaned/detached backend (VRAM that won't free) is visible.
-        try:
-            from codai.api.state import get_global_debug
-            if get_global_debug():
-                _absent = object()           # identity sentinel: never == anything
-                _be = getattr(model_obj, 'backend', _absent)
-                _has_model = (getattr(_be, 'model', None) is not None
-                              if (_be is not _absent and _be is not None) else False)
-                _pool = self.model_pools.get(key)
-                # Only ModelManager-wrapped models carry `.backend`; a diffusers
-                # pipeline / sd.cpp model legitimately has none, so "no attr" is
-                # NOT a fault here -- while model_obj being None means the key was
-                # already gone from self.models and nothing was freed. Those two
-                # read identically through getattr's default, so name them apart.
-                if model_obj is None:
-                    _bk = 'NO-ENTRY (key absent from self.models)'
-                elif _be is _absent:
-                    _bk = 'n/a (not a ModelManager)'
-                elif _be is None:
-                    _bk = 'None (detached -- VRAM may be stranded)'
-                else:
-                    _bk = 'set'
-                print(f"  evict-debug '{key}': obj_id={id(model_obj)} "
-                      f"obj_type={type(model_obj).__name__} backend={_bk} "
-                      f"backend.model={'set' if _has_model else 'None'} "
-                      f"pool_instances={_pool.count if _pool else 0}")
-        except Exception:
-            pass
-        # Clean every instance in the pool (not just the primary) so extra
-        # instances don't leak VRAM, then drop the pool.
-        pool = self.model_pools.pop(key, None)
-        if pool is not None:
+        with self._leaving_mark(key):
+            # Make absolutely sure nothing is mid-request on this model before we
+            # pull its tensors off the GPU. Pulling them from under a running
+            # generation crashes the CUDA context, so this wait is not a courtesy.
+            if self._is_key_busy(key):
+                self._wait_until_idle(key)
+                if key not in self.models and key not in self.model_pools:
+                    return      # finished and already unloaded; nothing left to do
+            _free0 = self._get_free_vram_gb()
+            _known = self._measured_vram_gb.get(key)
+            model_obj = self.models.pop(key, None)
+            self.models_in_vram.discard(key)
+            _lu = self._last_used.pop(key, None)
+            _kr = key in self._keep_resident
+            self._keep_resident.discard(key)
+            # Debug-only: ground-truth the object state before cleanup so an
+            # orphaned/detached backend (VRAM that won't free) is visible.
             try:
-                pool.cleanup_all()
-            except Exception as e:
-                print(f"  Warning cleaning pool for '{key}': {e}")
-        if model_obj is not None:
-            # Never free what another loaded model is still using. See
-            # _detach_components_shared_with_loaded: freeing a pipeline walks
-            # its components, and siblings on one weights file share those.
-            _skip_free, _detached = self._detach_components_shared_with_loaded(
-                key, model_obj)
-            if _detached:
-                print(f"  '{key}': {', '.join(_detached)} left alone — still "
-                      f"held by another loaded model")
-            if _skip_free:
-                print(f"  '{key}': the same pipeline object is loaded under "
-                      f"another key — dropping this entry only, freeing nothing")
-                model_obj = None
-        if model_obj is not None:
+                from codai.api.state import get_global_debug
+                if get_global_debug():
+                    _absent = object()           # identity sentinel: never == anything
+                    _be = getattr(model_obj, 'backend', _absent)
+                    _has_model = (getattr(_be, 'model', None) is not None
+                                  if (_be is not _absent and _be is not None) else False)
+                    _pool = self.model_pools.get(key)
+                    # Only ModelManager-wrapped models carry `.backend`; a diffusers
+                    # pipeline / sd.cpp model legitimately has none, so "no attr" is
+                    # NOT a fault here -- while model_obj being None means the key was
+                    # already gone from self.models and nothing was freed. Those two
+                    # read identically through getattr's default, so name them apart.
+                    if model_obj is None:
+                        _bk = 'NO-ENTRY (key absent from self.models)'
+                    elif _be is _absent:
+                        _bk = 'n/a (not a ModelManager)'
+                    elif _be is None:
+                        _bk = 'None (detached -- VRAM may be stranded)'
+                    else:
+                        _bk = 'set'
+                    print(f"  evict-debug '{key}': obj_id={id(model_obj)} "
+                          f"obj_type={type(model_obj).__name__} backend={_bk} "
+                          f"backend.model={'set' if _has_model else 'None'} "
+                          f"pool_instances={_pool.count if _pool else 0}")
+            except Exception:
+                pass
+            # Clean every instance in the pool (not just the primary) so extra
+            # instances don't leak VRAM, then drop the pool.
+            pool = self.model_pools.pop(key, None)
+            _stuck = None
+            if pool is not None:
+                try:
+                    pool.cleanup_all()
+                except EvictionFailed as e:
+                    _stuck = e
+                except Exception as e:
+                    print(f"  Warning cleaning pool for '{key}': {e}")
+            if model_obj is not None:
+                # Never free what another loaded model is still using. See
+                # _detach_components_shared_with_loaded: freeing a pipeline walks
+                # its components, and siblings on one weights file share those.
+                _skip_free, _detached = self._detach_components_shared_with_loaded(
+                    key, model_obj)
+                if _detached:
+                    print(f"  '{key}': {', '.join(_detached)} left alone — still "
+                          f"held by another loaded model")
+                if _skip_free:
+                    print(f"  '{key}': the same pipeline object is loaded under "
+                          f"another key — dropping this entry only, freeing nothing")
+                    model_obj = None
+            if model_obj is not None and _stuck is None:
+                try:
+                    if hasattr(model_obj, 'cleanup'):
+                        model_obj.cleanup()
+                    elif hasattr(model_obj, 'components'):
+                        # Diffusers pipeline. device_map/accelerate-offloaded pipelines
+                        # (balanced/disk/model/sequential) AND quantized (bitsandbytes)
+                        # pipelines REJECT `.to('cpu')` — a naive move silently leaves the
+                        # weights resident and strands VRAM (the OOM death spiral where the
+                        # next load OOMs on a near-full card). Use the thorough free
+                        # (remove accelerate hooks → drop component refs → empty_cache);
+                        # it also correctly frees a plain full-GPU pipeline.
+                        from codai.api.video import _free_pipeline_vram
+                        _free_pipeline_vram(model_obj)
+                    elif hasattr(model_obj, 'to'):
+                        # Non-pipeline model with no device_map: a plain move frees it.
+                        model_obj.to('cpu')
+                except EvictionFailed as e:
+                    _stuck = e
+                except Exception as e:
+                    print(f"  Warning during eviction of '{key}': {e}")
+            if _stuck is not None:
+                # Its server survived even a hard kill: the VRAM is still held.
+                # Dropping the model from tracking now would tell every later load
+                # the card is free when it is not -- so it goes back, counted.
+                if model_obj is not None:
+                    self.models[key] = model_obj
+                    self.models_in_vram.add(key)
+                if _lu is not None:
+                    self._last_used[key] = _lu
+                if _kr:
+                    self._keep_resident.add(key)
+                if pool is not None:
+                    self.model_pools[key] = pool
+                if _known:
+                    self._measured_vram_gb.setdefault(key, _known)
+                print(f"  ✖ ERROR: evicting '{key}' did not free its VRAM — {_stuck}. "
+                      f"It stays registered as loaded; stop the process by hand or "
+                      f"restart the engine.", flush=True)
+                try:
+                    self.record_history("evict-failed", key,
+                                        reason=reason or "unspecified",
+                                        error=str(_stuck))
+                except Exception:
+                    pass
+                raise _stuck
+            del model_obj
+            for _ in range(3):
+                gc.collect()
             try:
-                if hasattr(model_obj, 'cleanup'):
-                    model_obj.cleanup()
-                elif hasattr(model_obj, 'components'):
-                    # Diffusers pipeline. device_map/accelerate-offloaded pipelines
-                    # (balanced/disk/model/sequential) AND quantized (bitsandbytes)
-                    # pipelines REJECT `.to('cpu')` — a naive move silently leaves the
-                    # weights resident and strands VRAM (the OOM death spiral where the
-                    # next load OOMs on a near-full card). Use the thorough free
-                    # (remove accelerate hooks → drop component refs → empty_cache);
-                    # it also correctly frees a plain full-GPU pipeline.
-                    from codai.api.video import _free_pipeline_vram
-                    _free_pipeline_vram(model_obj)
-                elif hasattr(model_obj, 'to'):
-                    # Non-pipeline model with no device_map: a plain move frees it.
-                    model_obj.to('cpu')
-            except Exception as e:
-                print(f"  Warning during eviction of '{key}': {e}")
-        del model_obj
-        for _ in range(3):
-            gc.collect()
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-        # Return freed CPU heap (the evicted model's host-side copy / offloaded
-        # weights) to the OS, and let the kernel reclaim any swap backing it —
-        # otherwise RSS stays high across evict/load cycles and the machine
-        # slowly fills RAM + swap.
-        _trim_cpu_ram()
-        try:
-            _freed = self._get_free_vram_gb() - _free0
-            self.record_history("evict", key, reason=reason or "unspecified",
-                                freed_gb=max(0.0, _freed),
-                                expected_gb=_known)
-        except Exception:
-            pass
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            # Return freed CPU heap (the evicted model's host-side copy / offloaded
+            # weights) to the OS, and let the kernel reclaim any swap backing it —
+            # otherwise RSS stays high across evict/load cycles and the machine
+            # slowly fills RAM + swap.
+            _trim_cpu_ram()
+            try:
+                _freed = self._get_free_vram_gb() - _free0
+                self.record_history("evict", key, reason=reason or "unspecified",
+                                    freed_gb=max(0.0, _freed),
+                                    expected_gb=_known)
+            except Exception:
+                pass
 
     @staticmethod
     def _get_process_ram_gb() -> float:
@@ -6564,7 +6952,10 @@ class MultiModelManager:
                 continue
             print(f"RAM eviction: unloading '{key}' to free host RAM "
                   f"(RSS {self._get_process_ram_gb():.1f} GB > cap target {target_gb:.1f} GB)")
-            self._evict_one(key)
+            try:
+                self._evict_one(key)
+            except EvictionFailed:
+                continue        # still registered and counted; _evict_one said why
         # Last resort: a STALE active model (one no longer the live/current model)
         # if idle. The current/live model is never evicted here — that churn is
         # exactly what we're avoiding.
@@ -6574,8 +6965,11 @@ class MultiModelManager:
             _active = self.active_in_vram
             if not self._is_key_busy(_active) and self._wait_until_idle(_active):
                 print(f"RAM eviction: unloading stale active model '{_active}' to free host RAM")
-                self._evict_one(_active)
-                self.active_in_vram = None
+                try:
+                    self._evict_one(_active)
+                    self.active_in_vram = None
+                except EvictionFailed:
+                    pass
         _freed = _before - self._get_process_ram_gb()
         if _freed > 0.05:
             print(f"RAM eviction freed {_freed:.1f} GB (RSS now {self._get_process_ram_gb():.1f} GB)")
@@ -6733,7 +7127,7 @@ class MultiModelManager:
         return max(0.0, base)
 
     def _evict_models_for_vram(self, needed_gb: float, protect="",
-                               for_key: str = ""):
+                               for_key: str = "", whole_card: bool = False):
         """Unload loaded models (LRU first) until we have at least needed_gb free VRAM.
 
         Never evicts a model that is actively serving a request — doing so would
@@ -6801,8 +7195,30 @@ class MultiModelManager:
         _protect_one = next(iter(_protected)) if len(_protected) == 1 else ""
         _headroom = self._evict_headroom_gb(needed_gb, for_key or _protect_one)
         target_gb = needed_gb + _headroom
+        if whole_card:
+            # Size unknown on an engine that sizes itself to the card: free
+            # everything there is (see ensure_vram_for). No headroom on top of
+            # "all of it", and no target that the card could ever satisfy, so
+            # every pass -- the sibling engines included -- runs to the end.
+            target_gb = float("inf")
 
-        _evict_key = self._evict_one
+        _failed = []
+
+        def _no_vram(key) -> bool:
+            # Only for whole-card: "evict everything" means everything that
+            # holds VRAM. A CPU-resident model gives the load nothing back.
+            if not whole_card:
+                return False
+            return self._holds_no_vram(key)
+
+        def _evict_key(key, reason=""):
+            # A server that survived its stop keeps its VRAM and stays
+            # registered (see _evict_one); go on with the other candidates and
+            # say so at the end instead of abandoning the pass.
+            try:
+                self._evict_one(key, reason=reason)
+            except EvictionFailed as e:
+                _failed.append((key, str(e)))
 
         def _size_label(key: str) -> str:
             m = self._measured_vram_gb.get(key)
@@ -6826,6 +7242,8 @@ class MultiModelManager:
             if key == self.active_in_vram:
                 continue
             if key in self._keep_resident:
+                continue
+            if _no_vram(key):
                 continue
             if self._get_free_vram_gb() >= target_gb:
                 break
@@ -6860,25 +7278,29 @@ class MultiModelManager:
                     # working through this list; its VRAM is already back.
                     continue
                 print(f"  '{key}' is busy serving a request — waiting for it to "
-                      f"finish, then evicting it")
-                if not self._wait_until_idle(key):
-                    continue        # unloaded under us; its VRAM is already back
-                if key not in self.models:
-                    continue
-                print(f"On-request VRAM eviction: unloading '{key}' "
-                      f"({_size_label(key)}) after it finished serving")
-                if key == self.active_in_vram:
-                    self.active_in_vram = None
-                _evict_key(key, reason=f"vram: another load needed "
-                                       f"{needed_gb:.1f} GB (waited for it "
-                                       f"to finish serving)")
+                      f"finish, then evicting it (no new request is given it)")
+                # LEAVING from here: the requests in flight finish, no new one
+                # joins them -- otherwise a model in steady use never goes idle.
+                with self._leaving_mark(key):
+                    if not self._wait_until_idle(key):
+                        continue    # unloaded under us; its VRAM is already back
+                    if key not in self.models:
+                        continue
+                    print(f"On-request VRAM eviction: unloading '{key}' "
+                          f"({_size_label(key)}) after it finished serving")
+                    if key == self.active_in_vram:
+                        self.active_in_vram = None
+                    _evict_key(key, reason=f"vram: another load needed "
+                                           f"{needed_gb:.1f} GB (waited for it "
+                                           f"to finish serving)")
 
         # Second pass: evict the active model if still not enough AND it is idle
         # (unless it's keep-resident — that's handled by the last-resort pass).
         if (self._get_free_vram_gb() < target_gb and self.active_in_vram
                 and self.active_in_vram not in _protected
                 and self.active_in_vram not in self._keep_resident
-                and self.active_in_vram in self.models):
+                and self.active_in_vram in self.models
+                and not _no_vram(self.active_in_vram)):
             _active = self.active_in_vram
             if self._is_key_busy(_active):
                 print(f"  Active model '{_active}' is busy — waiting for it to go idle "
@@ -6886,12 +7308,13 @@ class MultiModelManager:
             # No else: the wait has no deadline, so the only ways out are the
             # model going idle or it being unloaded under us, and both mean its
             # VRAM is available.
-            self._wait_until_idle(_active)
-            if _active in self.models:
-                print(f"On-request VRAM eviction: unloading active model '{_active}' "
-                      f"({_size_label(_active)}) to free VRAM")
-                _evict_key(_active, reason=f"vram: another load needed {needed_gb:.1f} GB "
-                                          f"(was the active model)")
+            with self._leaving_mark(_active):
+                self._wait_until_idle(_active)
+                if _active in self.models:
+                    print(f"On-request VRAM eviction: unloading active model '{_active}' "
+                          f"({_size_label(_active)}) to free VRAM")
+                    _evict_key(_active, reason=f"vram: another load needed {needed_gb:.1f} GB "
+                                              f"(was the active model)")
             self.active_in_vram = None
 
         # Last resort among tracked models: evict the keep-resident set (the small
@@ -6900,14 +7323,15 @@ class MultiModelManager:
         # "never fight the LLM" half of the co-residency policy.
         if self._get_free_vram_gb() < target_gb and self._keep_resident:
             for key in list(self._lru_order()):
-                if key not in self._keep_resident:
+                if key not in self._keep_resident or _no_vram(key):
                     continue
                 if self._get_free_vram_gb() >= target_gb:
                     break
                 if self._is_key_busy(key):
                     print(f"  keep-resident '{key}' is busy — waiting for it to "
                           f"finish, then evicting it")
-                    self._wait_until_idle(key)
+                    with self._leaving_mark(key):
+                        self._wait_until_idle(key)
                     if key not in self.models:
                         continue
                 print(f"On-request VRAM eviction (last resort): unloading keep-resident "
@@ -6922,10 +7346,18 @@ class MultiModelManager:
         # forcing the next image request into CPU/disk offload.
         if self._get_free_vram_gb() < target_gb and self._external_vram_releasers:
             for _rel in list(self._external_vram_releasers):
+                # Ask for the SHORTFALL, not the whole load: what this engine
+                # freed itself is already free, and a sibling told the full
+                # figure evicts models it did not need to. "Everything" for a
+                # whole-card load is passed as inf.
+                _short = (float("inf") if whole_card
+                          else max(0.0, target_gb - self._get_free_vram_gb()))
                 try:
-                    freed = _rel(needed_gb)
+                    freed = _rel(_short)
                     if freed:
                         print(f"On-request VRAM eviction: external releaser freed {freed:.1f} GB")
+                except (VramSwapTimeout, EvictionFailed):
+                    raise
                 except Exception as e:
                     print(f"  Warning in external VRAM releaser: {e}")
                 if self._get_free_vram_gb() >= target_gb:
@@ -6934,6 +7366,15 @@ class MultiModelManager:
         # Report what we actually freed so a failure to free is visible.
         _free_after = self._get_free_vram_gb()
         if _free_after < needed_gb:
+            if _failed:
+                # A server that would not die still holds the room this load
+                # needs; loading anyway lands on top of it.
+                raise EvictionFailed("could not free VRAM: " + "; ".join(
+                    f"'{k}': {e}" for k, e in _failed))
+            if whole_card:
+                print(f"  Freed {_free_after - _free_before:.1f} GB for a load of "
+                      f"unknown size (now {_free_after:.1f} GB free)")
+                return
             # Say WHICH of the three it was. The old wording blamed "busy
             # models or VRAM held elsewhere" unconditionally, and that was
             # usually false: measured over one production day, 10 of 12 of
@@ -6968,73 +7409,140 @@ class MultiModelManager:
 
     def release_idle_vram(self, needed_gb: float = 0.0,
                           wait_for_busy: bool = False,
-                          wait_timeout: float = 180.0) -> float:
-        """Evict loaded models to free VRAM for a CO-LOCATED sibling engine sharing
-        this GPU (the GGUF-isolation split runs a torch engine and a gguf engine on
-        one NVIDIA card; neither can evict the other's models, so the one needing
-        room asks the other to release via /internal/evict-vram). Returns GB freed.
+                          wait_timeout: float = None) -> float:
+        """Free VRAM for a co-located engine; returns the GB freed.
 
-        Pass 1 evicts every IDLE model immediately. Pass 2 — only when the caller
-        passes `needed_gb` and `wait_for_busy` and Pass 1 didn't free enough — WAITS
-        for each still-busy model to reach a safe idle point (between requests, e.g.
-        between video clip parts) and then evicts it too. This is the cross-engine
-        analogue of the local `_wait_until_idle` eviction: it turns a would-be
-        CONTENTION (the sibling loading into VRAM an active render still needs → both
-        OOM) into a CLEAN SWAP (the render's current unit finishes, its model is
-        evicted, the sibling loads alone, and the render reloads + resumes on its
-        next unit). Bounded by `wait_timeout` so two mutually-waiting busy engines
-        can't deadlock — one gives up and falls back to its own offload."""
+        A thin wrapper over :meth:`release_vram_for_sibling`, kept for callers
+        that only want the figure."""
+        return self.release_vram_for_sibling(
+            needed_gb, wait_for_busy=wait_for_busy,
+            wait_timeout=wait_timeout)["freed_gb"]
+
+    def _release_order(self, keys) -> list:
+        """Eviction order for a sibling's request, cheapest first: idle before
+        busy, then least recently used, then the smallest (cheapest to load
+        again)."""
+        def _size(k):
+            # Recorded figures only: the full estimator can scan the HF cache,
+            # which is far too slow to run per model on every sibling request.
+            try:
+                cfg = (getattr(self, "config", {}) or {}).get(k) or {}
+                return float(self._measured_vram_gb.get(k)
+                             or cfg.get("measured_vram_gb")
+                             or cfg.get("used_vram_gb") or 0.0)
+            except Exception:
+                return 0.0
+        return sorted(keys, key=lambda k: (bool(self._is_key_busy(k)),
+                                           self._last_used.get(k, 0.0),
+                                           _size(k)))
+
+    def release_vram_for_sibling(self, needed_gb: float = 0.0,
+                                 wait_for_busy: bool = False,
+                                 wait_timeout: float = None,
+                                 asker: str = None) -> dict:
+        """Evict models to free VRAM for a CO-LOCATED engine sharing this GPU
+        (several engines -- torch, gguf, llama-server, a managed MoE engine --
+        can sit on one card, and none can evict another's models, so the one
+        needing room asks the others via /internal/evict-vram).
+
+        Frees what was ASKED FOR, cheapest first (:meth:`_release_order`), and
+        stops: the old pass 1 evicted every idle model whatever the figure, so a
+        sibling needing 2 GB cost this engine its whole working set.
+        ``needed_gb`` of 0 keeps that old meaning (no figure: every idle model,
+        no waiting); ``inf`` means the whole card.
+
+        A busy model is not skipped once idle ones are spent: with
+        ``wait_for_busy`` it becomes LEAVING (no new request is given it), its
+        in-flight answers finish, and then it is evicted -- a clean swap. The
+        front's swap gate normally drains it before the sibling ever asks, so
+        the wait is a safety net, bounded by ``wait_timeout``
+        (``server.gpu_swap_wait_timeout_s`` when None). Running out of it is
+        reported (``timed_out``) and logged loudly, and the caller refuses its
+        load rather than placing it on top of a model mid-answer.
+
+        Returns ``{"freed_gb", "evicted", "timed_out", "failed"}``."""
+        import time as _time
         before = self._get_free_vram_gb()
+        if wait_timeout is None or wait_timeout <= 0:
+            wait_timeout = self._swap_wait_timeout_s()
+        try:
+            needed_gb = float(needed_gb or 0.0)
+        except (TypeError, ValueError):
+            needed_gb = 0.0
+        evicted, timed_out, failed = [], [], []
 
-        def _freed_enough() -> bool:
-            return needed_gb > 0 and (self._get_free_vram_gb() - before) >= needed_gb
+        def _freed() -> float:
+            return max(0.0, self._get_free_vram_gb() - before)
 
-        # Pass 1: evict everything idle right now (cheap, non-blocking).
+        def _enough() -> bool:
+            return needed_gb > 0 and _freed() >= needed_gb
+
+        def _evict(key, why):
+            try:
+                print(f"  [cosite-evict] releasing '{key}' for a co-located engine"
+                      + (f" ({why})" if why else ""))
+                self._evict_one(key, reason="cosite: a co-located engine needed "
+                                            "the GPU" + (f" ({why})" if why else ""))
+                if key == self.active_in_vram:
+                    self.active_in_vram = None
+                evicted.append(key)
+            except EvictionFailed as e:
+                failed.append(key)
+                print(f"  [cosite-evict] '{key}' could not be released: {e}")
+            except Exception as e:
+                failed.append(key)
+                print(f"  [cosite-evict] failed to release '{key}': {e}")
+
+        order = self._release_order(list(self._lru_order()))
         _busy = []
-        for key in list(self._lru_order()):
+        for key in order:
+            if _enough():
+                break
             if self._is_key_busy(key):
                 _busy.append(key)
                 continue
-            try:
-                print(f"  [cosite-evict] releasing '{key}' for a co-located engine")
-                self._evict_one(key, reason="cosite: a co-located engine needed the GPU")
-                if key == self.active_in_vram:
-                    self.active_in_vram = None
-            except Exception as e:
-                print(f"  [cosite-evict] failed to release '{key}': {e}")
+            _evict(key, "")
 
-        # Pass 2: for a sibling that will otherwise OOM, wait for busy models to go
-        # idle at their next request boundary, then evict — a clean cross-engine swap.
-        if wait_for_busy and _busy and not _freed_enough():
-            import time as _time
-            _deadline = _time.time() + max(0.0, wait_timeout)
+        mutual = False
+        if wait_for_busy and _busy and needed_gb > 0 and not _enough() \
+                and asker and self.is_waiting_on_sibling(asker):
+            # This engine is itself waiting for THE ASKING engine to free the
+            # card, and that engine now asks it to wait for its own busy model. If that
+            # model's request is what is waiting on the other engine, both sit
+            # until the safety limit. Refuse this half at once: the asker
+            # fails its load (503), which releases what IT holds, and the
+            # other wait completes.
+            mutual = True
+            timed_out = [k for k in _busy
+                         if k in self.models or k in self.model_pools]
+            print(f"  [cosite-evict] ✖ {asker} asked to wait for busy {timed_out} "
+                  f"while this engine is itself waiting on {asker} — a mutual "
+                  f"wait; refusing instead of waiting", flush=True)
+            _busy = []
+        if wait_for_busy and _busy and needed_gb > 0 and not _enough():
+            _deadline = _time.time() + wait_timeout
             for key in _busy:
-                if _freed_enough():
+                if _enough():
                     break
                 if key not in self.models and key not in self.model_pools:
                     continue  # already gone
-                _remaining = _deadline - _time.time()
-                if _remaining <= 0:
-                    print(f"  [cosite-evict] wait budget exhausted — leaving '{key}' "
-                          f"busy (sibling will fall back to its own offload)")
-                    break
-                print(f"  [cosite-evict] '{key}' busy — waiting up to {_remaining:.0f}s "
-                      f"for it to finish its current unit, then releasing (clean swap)…")
-                if self._wait_until_idle(key, timeout=_remaining):
-                    try:
-                        print(f"  [cosite-evict] releasing now-idle '{key}' for a "
-                              f"co-located engine")
-                        self._evict_one(key)
-                        if key == self.active_in_vram:
-                            self.active_in_vram = None
-                    except Exception as e:
-                        print(f"  [cosite-evict] failed to release '{key}': {e}")
-                else:
-                    print(f"  [cosite-evict] '{key}' still busy after wait — leaving it "
-                          f"loaded")
-
-        after = self._get_free_vram_gb()
-        return max(0.0, after - before)
+                with self._leaving_mark(key):
+                    _remaining = _deadline - _time.time()
+                    print(f"  [cosite-evict] '{key}' is serving — it takes no new "
+                          f"request; waiting for its answers in flight to finish, "
+                          f"then releasing it (safety limit {_remaining:.0f}s)")
+                    if self._wait_until_idle(key, timeout=max(0.0, _remaining)):
+                        if key in self.models or key in self.model_pools:
+                            _evict(key, "after its answers finished")
+                    else:
+                        timed_out.append(key)
+                        print(f"  [cosite-evict] ✖ '{key}' was still serving after "
+                              f"{wait_timeout:.0f}s (server.gpu_swap_wait_timeout_s): "
+                              f"NOT released; the co-located engine refuses its "
+                              f"load rather than loading on top of it", flush=True)
+                        break
+        return {"freed_gb": _freed(), "evicted": evicted,
+                "timed_out": timed_out, "failed": failed, "mutual": mutual}
 
     def ensure_vram_for(self, model_key: str, resolved_name: str = None,
                         extra_vram_gb: float = 0.0, requested_id: str = None) -> None:
@@ -7068,6 +7576,23 @@ class MultiModelManager:
             _why, _path, _types = _verdict
             raise GgufUnreadable(f"{model_key}: {_why}", path=_path, types=_types)
         needed_gb = self._get_model_used_vram_gb(model_key, resolved_name, requested_id)
+        if needed_gb <= 0 and self._unknown_size_takes_whole_card(
+                model_key, resolved_name, requested_id):
+            # No estimate at all (a Hub pattern, an EXL3 directory, never
+            # measured) for a model whose engine sizes itself to the card.
+            # Returning here used to skip eviction entirely, so the engine
+            # started on a card another model still filled.
+            total = 0.0
+            try:
+                total = float(self._total_vram_gb() or 0.0)
+            except Exception:
+                total = 0.0
+            print(f"Loading '{model_key}': VRAM need unknown — treating it as "
+                  f"needing the whole card ({total:.1f} GB) and evicting "
+                  f"everything else on it")
+            self._evict_models_for_vram(max(total, 1.0), protect=model_key,
+                                        for_key=model_key, whole_card=True)
+            return
         if extra_vram_gb and extra_vram_gb > 0:
             needed_gb += extra_vram_gb
         if needed_gb <= 0:
@@ -7078,6 +7603,67 @@ class MultiModelManager:
             print(f"Loading '{model_key}': need {needed_gb:.1f} GB VRAM{_extra}, "
                   f"have {free_gb:.1f} GB free — evicting models to make room")
             self._evict_models_for_vram(needed_gb)
+
+    def _holds_no_vram(self, key: str) -> bool:
+        """A loaded model that occupies no VRAM: configured off the GPU (see
+        _configured_off_gpu) or measured at ~0 GB on the card."""
+        try:
+            cfg = (getattr(self, "config", {}) or {}).get(key) or {}
+            eng = (cfg.get("backend") if isinstance(cfg, dict) else None) or \
+                (getattr(self, "model_backend_types", {}) or {}).get(key)
+            if _configured_off_gpu(cfg, eng):
+                return True
+            m = self._measured_vram_gb.get(key)
+            return m is not None and float(m) < 0.05
+        except Exception:
+            return False
+
+    def _unknown_size_takes_whole_card(self, model_key: str, resolved_name=None,
+                                       requested_id=None) -> bool:
+        """Whether a model with NO VRAM estimate must be given the whole card.
+
+        Only for a model served on this box's GPU by an engine that runs it in
+        a server of its own (LOCAL_GPU_ENGINES) -- those size themselves to the
+        card -- and never for one configured off the GPU (``n_gpu_layers: 0``,
+        ``device: cpu``, an explicit ``used_vram_gb: 0``) or served remotely.
+        An unsized in-process model (a CPU speech model, a small embedder) keeps
+        the old behaviour: no eviction on a guess."""
+        cfg = {}
+        try:
+            bts = getattr(self, "model_backend_types", {}) or {}
+            for k in (requested_id, resolved_name, model_key):
+                if k:
+                    cfg = _model_entry_for(k, engine=str(bts.get(model_key) or "")) or {}
+                    if cfg:
+                        break
+        except Exception:
+            cfg = {}
+        if not cfg:
+            for k in (model_key, resolved_name, requested_id):
+                if k and isinstance(getattr(self, "config", {}).get(k), dict):
+                    cfg = self.config.get(k) or {}
+                    break
+        raw = cfg.get("_raw_cfg") if isinstance(cfg.get("_raw_cfg"), dict) else {}
+        merged = {**raw, **cfg}
+        try:
+            if _model_is_remote(str(requested_id or resolved_name or model_key), merged):
+                return False
+        except Exception:
+            pass
+        engine = str(merged.get("backend") or "").strip().lower()
+        if engine not in LOCAL_GPU_ENGINES:
+            engine = ""
+            for n in (requested_id, resolved_name, model_key):
+                try:
+                    e = resolve_engine_backend(str(n)) if n else None
+                except Exception:
+                    e = None
+                if e:
+                    engine = e
+                    break
+        if _configured_off_gpu(merged, engine):
+            return False
+        return engine in LOCAL_GPU_ENGINES
 
     @staticmethod
     def _ram_admission_enabled() -> bool:
@@ -7134,6 +7720,142 @@ class MultiModelManager:
         except (TypeError, ValueError):
             return 0.0
 
+    #: Engines that declare their host-RAM need from their own settings
+    #: (see _declared_ram_need) rather than from "file size minus free VRAM".
+    DECLARED_RAM_BACKENDS = ("llamasrv", "llamampere", "magnitude")
+
+    @staticmethod
+    def _engine_setting(backend: str, ent: dict, field: str):
+        """A per-model engine setting: the entry's ``<backend>`` block (or a
+        block under one of the engine's former keys), else the engine-wide
+        config. None when neither has it."""
+        blk = ent.get(backend) if isinstance(ent.get(backend), dict) else None
+        cfg_obj = None
+        try:
+            cfg_obj = {"llamasrv": get_active_llamasrv_config,
+                       "llamampere": get_active_llamampere_config,
+                       "magnitude": get_active_magnitude_config}[backend]()
+        except Exception:
+            cfg_obj = None
+        if not blk:
+            for old in (getattr(cfg_obj, "LEGACY_ENGINE_KEYS", ()) or ()):
+                if isinstance(ent.get(old), dict):
+                    blk = ent[old]
+                    break
+        if blk and blk.get(field) not in (None, ""):
+            return blk.get(field)
+        return getattr(cfg_obj, field, None) if cfg_obj is not None else None
+
+    def _declared_ram_need(self, ent: dict, model_key: str, resolved_name=None,
+                           requested_id=None):
+        """The host RAM a model on a llama-server engine or Magnitude will
+        take, from that engine's own settings. ``Need``, True (the engine sizes
+        itself from what is free: no pre-check), or None (not one of these
+        engines, or nothing to go on -- the generic estimate applies).
+
+        The generic estimate is "the file minus the free VRAM", which for an
+        MoE engine that streams its experts from disk is the wrong question: a
+        154 GB DeepSeek file on a 24 GB card read as a 130 GB host need and was
+        refused on a 62 GiB host it runs on. What these engines really hold:
+
+        * llama-server / llamAmpere -- the pinned hot-expert RAM tier
+          (``ram_tier`` in MiB, --moe-ram-mib) plus the non-expert weights
+          that do not fit in the free VRAM, plus the load staging allowance.
+          Routed experts outside the tier are file-backed (mmap) and
+          reclaimable. A fixed memory cgroup (``ram_cgroup_gb``) is the need
+          when set; ``measured_ram_gb`` wins when recorded.
+        * Magnitude -- its host memory ceiling ``ram_max_gb`` (GiB; a smaller
+          measured figure wins). 0 means Magnitude sizes itself from what the
+          host leaves free: no pre-check, as for Strata.
+
+        This only changes what the RAM check is told; it adds no eviction."""
+        from codai.models import host_ram
+        backend = str((ent or {}).get("backend") or "").strip().lower()
+        if backend not in self.DECLARED_RAM_BACKENDS:
+            return None
+        try:
+            measured = float(ent.get("measured_ram_gb") or 0) or None
+        except (TypeError, ValueError):
+            measured = None
+
+        def _num(v):
+            try:
+                return float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        if backend == "magnitude":
+            cap_gib = _num(self._engine_setting(backend, ent, "ram_max_gb"))
+            if cap_gib <= 0:
+                print(f"Loading '{model_key}': Magnitude sizes its own host RAM "
+                      f"(no ram_max_gb); no pre-check")
+                return True
+            cap_gb = cap_gib * 1.073741824
+            if measured and measured < cap_gb:
+                return host_ram.Need(round(measured, 2), "measured",
+                                     f"measured {measured:.1f} GB (ram_max_gb "
+                                     f"{cap_gib:g} GiB)")
+            return host_ram.Need(round(cap_gb, 2), "declared",
+                                 f"Magnitude's ram_max_gb is {cap_gib:g} GiB")
+
+        # llama-server / llamAmpere
+        if measured:
+            return host_ram.Need(round(measured, 2), "measured",
+                                 f"measured {measured:.1f} GB on an earlier load")
+        if str(self._engine_setting(backend, ent, "ram_cgroup") or "").strip().lower() \
+                not in ("", "off", "false", "0", "none"):
+            grp_gib = _num(self._engine_setting(backend, ent, "ram_cgroup_gb"))
+            if grp_gib > 0:
+                return host_ram.Need(round(grp_gib * 1.073741824, 2), "cgroup",
+                                     f"its server runs in a {grp_gib:g} GiB memory cgroup")
+        path = None
+        for cand in (ent.get("path"), resolved_name, model_key, requested_id):
+            if not cand:
+                continue
+            c = str(cand)
+            if not os.path.isfile(c):
+                try:
+                    c = _resolve_local_gguf(c) or ""
+                except Exception:
+                    c = ""
+            if c and os.path.isfile(c):
+                path = c
+                break
+        if not path:
+            return None
+        try:
+            from codai.backends.gguf_mtp import expert_split
+            total_b, expert_b = expert_split(path)
+        except Exception:
+            total_b, expert_b = 0, 0
+        if total_b <= 0:
+            return None
+        tier = str(self._engine_setting(backend, ent, "ram_tier") or "off").strip().lower()
+        tier_gb = 0.0
+        tier_txt = "no RAM tier"
+        if tier not in ("off", "auto", "", "0", "none", "false"):
+            try:
+                tier_gb = float(tier) * 1048576 / 1e9
+                tier_txt = f"a {float(tier):g} MiB RAM tier"
+            except ValueError:
+                tier_gb = 0.0
+        elif tier == "auto":
+            tier_txt = "an auto-sized RAM tier (fits what is free)"
+        non_expert_gb = (total_b - expert_b) / 1e9
+        try:
+            free_vram = float(self._get_free_vram_gb(exclude_key=model_key) or 0.0)
+        except TypeError:
+            free_vram = float(self._get_free_vram_gb() or 0.0)
+        except Exception:
+            free_vram = 0.0
+        spill_gb = max(0.0, non_expert_gb - free_vram)
+        need = tier_gb + spill_gb + host_ram.STAGING_GB
+        return host_ram.Need(
+            round(need, 2), "declared",
+            f"{tier_txt} + {spill_gb:.1f} GB of {non_expert_gb:.1f} GB non-expert "
+            f"weights that do not fit the free VRAM + {host_ram.STAGING_GB:g} GB "
+            f"staging; {expert_b / 1e9:.1f} GB of experts stream from disk")
+
     def _self_sized_verdict(self, cfg: dict, model_key: str, resolved_name=None,
                             requested_id=None):
         """For a model on a self-sizing engine (Strata): True when it may load
@@ -7157,6 +7879,14 @@ class MultiModelManager:
                     ent = _model_entry_for(k, engine=str(bts.get(model_key) or ""))
                     if ent:
                         break
+        declared = self._declared_ram_need(ent or {}, model_key, resolved_name,
+                                           requested_id)
+        if declared is True:
+            return True
+        if declared is not None:
+            if host_ram.verdict(declared, self._host_ram_budget()).ok:
+                return True
+            return declared
         gib = self._self_sized_ram_need(ent or {})
         if gib is None:
             return None
@@ -7603,6 +8333,12 @@ class MultiModelManager:
                     existing_model = v
                     break
 
+        # A model being evicted right now is not "already loaded": wait for the
+        # eviction to finish, then go on as for a model that is not resident
+        # (this load then makes room for it the usual way).
+        if existing_model is not None and self._wait_while_leaving(model_key):
+            existing_model = self.models.get(model_key)
+
         # =====================================================================
         # PER-MODEL LOAD MODE: Check per-model config first.
         # Per-model "load" = pre-loaded (treat as loadall for this model).
@@ -8034,6 +8770,8 @@ class MultiModelManager:
                         print(f"STT load: need ~{needed_gb:.1f} GB VRAM for "
                               f"'{model_key}' — evicting to make room")
                         self._evict_models_for_vram(needed_gb)
+                except (VramSwapTimeout, EvictionFailed):
+                    raise       # the card was not freed: do not load on top
                 except Exception as e:
                     print(f"  STT VRAM pre-eviction warning for '{model_key}': {e}")
             backend = loader()
@@ -8057,13 +8795,28 @@ class MultiModelManager:
         instance is chosen. Returns (instance_idx, model_obj) or None if no
         instance is loaded. Callers MUST call release_model_instance() when done.
         """
+        _leaving = getattr(self, "is_leaving", None)
+        if (_leaving is not None and _leaving(model_key)
+                and not MultiModelManager._holds_key(self, model_key)):
+            # Being evicted: taking a reference now would keep it busy and
+            # hold the eviction (and the load waiting on it) indefinitely. The
+            # caller falls through to get_model_for_request, which waits for the
+            # eviction to finish and loads it again. A request that ALREADY
+            # holds it is the exception: the eviction is waiting for that
+            # request, so refusing it a second reference is a deadlock.
+            return None
         pool = self.model_pools.get(model_key)
         if pool and pool.count > 0:
-            return pool.acquire(session_key=session_key)
+            got = pool.acquire(session_key=session_key)
+            if got:
+                tok = MultiModelManager._hold_key(self, model_key)
+                return _HeldIndex(got[0], tok), got[1]
+            return got
         obj = self.models.get(model_key)
         if obj is not None:
             self._serving_change(model_key, +1)
-            return 0, obj
+            tok = MultiModelManager._hold_key(self, model_key)
+            return _HeldIndex(0, tok), obj
         return None
 
     def _serving_change(self, key: str, delta: int) -> None:
@@ -8120,6 +8873,8 @@ class MultiModelManager:
             pool.release(instance_idx)
         else:
             self._serving_change(model_key, -1)
+        MultiModelManager._unhold_key(self, model_key,
+                                      getattr(instance_idx, "hold_token", None))
         self._stamp_served(model_key)
     
     def get_model(self, key: str) -> Optional[ModelManager]:
