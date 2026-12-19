@@ -44,7 +44,7 @@ _FIELDS = (
     # qwenflash
     "store_path", "ram_gb", "chunk", "vram_limit_gb", "ram_limit_gb",
     # magnitude
-    "model_store", "cache_root", "drafter",
+    "model_store", "cache_root", "drafter", "ram_max_gb", "ram_reserve_gb",
     # maya (kv is shared with strata)
     "expert_cache", "expert_profile", "dflash", "ram_headroom_gb",
     # glmflashlite (store_path, ram_gb shared with qwenflash)

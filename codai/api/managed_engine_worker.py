@@ -231,7 +231,7 @@ def ensure_service(cfg, model: str, ctx: Optional[int] = None,
                                + _tail())
         if adapter.healthy(url, key):
             try:
-                served = adapter.warmup(cfg, url, key, model=model, model_name=model_name)
+                served = adapter.warmup(cfg, url, key, model=model, model_name=model_name, ctx=ctx)
                 with _lock:
                     if svc_key in _services:
                         _services[svc_key]["served"] = served or ""

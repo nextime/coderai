@@ -437,6 +437,73 @@ def test_magnitude_warmup_attaches_the_drafter_before_it_loads_the_model(monkeyp
     assert calls.index(put[0]) < calls.index(("POST", "http://h:1/api/v1/instances", {"modelId": mid}))
 
 
+def test_magnitude_warmup_attaches_the_window_to_the_model_not_a_flag(monkeypatch, tmp_path):
+    """Magnitude 0.3.40 has no window flag (a launch with --context-tokens is
+    refused); the window is set per model in its local-models configuration,
+    before the load, and other models' windows are kept."""
+    model = tmp_path / "DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00007.gguf"
+    model.write_bytes(b"GGUF")
+    mid = "local:src-iq2_xxs:0123456789ab"
+    other = {"modelId": "local:o:111111111111", "context": {"_tag": "Auto"}}
+    calls = []
+
+    class R:
+        def __init__(self, body=None):
+            self.status_code, self._b, self.text = 200, body or {}, ""
+
+        def json(self):
+            return self._b
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, **k):
+        if url.endswith("/v1/models"):
+            return R({"data": [{"id": mid}]})
+        return R({"roots": [], "added": [], "hidden": [], "drafters": [], "contexts": [other]})
+
+    import requests
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "put", lambda url, **k: calls.append(("PUT", k["json"])) or R())
+    monkeypatch.setattr(requests, "post", lambda url, **k: calls.append(("POST", k["json"])) or R())
+    cfg = C.MagnitudeConfig()
+    adapter_for("magnitude").warmup(cfg, "http://h:1", "", model=str(model), model_name="ds",
+                                    ctx=1048576)
+    assert calls[0][0] == "PUT" and calls[-1] == ("POST", {"modelId": mid})
+    assert calls[0][1]["contexts"] == [other, {"modelId": mid,
+                                               "context": {"_tag": "Fixed", "tokens": 1048576}}]
+    assert calls[0][1]["drafters"] == []          # drafter on auto: untouched
+
+
+def test_magnitude_launch_takes_its_ram_limits_and_no_window_flag(tmp_path):
+    root = tmp_path / "mag"
+    root.mkdir()
+    (root / "CODERAI_BUILD.json").write_text(json.dumps({"bin": "/b", "installation": "/i"}))
+    m = tmp_path / "m" / "x.gguf"
+    m.parent.mkdir()
+    m.write_bytes(b"GGUF")
+    cfg = C.MagnitudeConfig()
+    cfg.ram_max_gb, cfg.ram_reserve_gb = 54, 8
+    L = adapter_for("magnitude").launch(cfg, root, model=str(m), host="127.0.0.1", port=1,
+                                        key="k", ctx=1048576, model_name="ds", entry={})
+    assert "--context-tokens" not in L.argv
+    mem = Path(L.argv[L.argv.index("--memory-limits-config") + 1])
+    assert json.loads(mem.read_text()) == {"host": {"maxBytes": 54 * 1024 ** 3,
+                                                    "reserveBytes": 8 * 1024 ** 3}}
+    L = adapter_for("magnitude").launch(C.MagnitudeConfig(), root, model=str(m), host="127.0.0.1",
+                                        port=1, key="k", ctx=None, model_name="ds2", entry={})
+    assert "--memory-limits-config" not in L.argv          # unset: Magnitude decides
+
+
+def test_magnitude_lets_pictures_through_only_with_a_projector_next_to_the_model(tmp_path):
+    m = tmp_path / "x-00001-of-00002.gguf"
+    m.write_bytes(b"GGUF")
+    a = adapter_for("magnitude")
+    assert not a.vision_on(C.MagnitudeConfig(), {}, str(m))
+    (tmp_path / "mmproj-X-BF16.gguf").write_bytes(b"GGUF")
+    assert a.vision_on(C.MagnitudeConfig(), {}, str(m))
+
+
 def test_a_models_own_magnitude_block_sets_its_drafter():
     """The setting is per model (one install serves models with different drafters)."""
     from codai.backends import managed_engine as me
@@ -473,7 +540,7 @@ class _FakeAdapter(EngineAdapter):
     def launch(self, cfg, root, *, model, host, port, key, ctx, model_name, entry):
         return Launch(argv=[sys.executable, str(self.script), str(port)], cwd=root)
 
-    def warmup(self, cfg, url, key, *, model, model_name):
+    def warmup(self, cfg, url, key, *, model, model_name, ctx=None):
         self.warmed.append(url)
         return "engine-own-id"
 

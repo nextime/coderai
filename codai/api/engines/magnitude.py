@@ -70,7 +70,51 @@ def attach_drafter(configuration: dict, model_id: str, choice: dict) -> dict:
     return out
 
 
+def attach_context(configuration: dict, model_id: str, tokens: int) -> dict:
+    """``configuration`` with ``model_id`` loaded at a fixed window of ``tokens``.
+
+    Magnitude (0.3.31 on) takes the window per model in its local-models
+    configuration, not as a server flag; every other model's choice is kept."""
+    out = dict(configuration or {})
+    kept = [c for c in out.get("contexts") or [] if c.get("modelId") != model_id]
+    out["contexts"] = kept + [{"modelId": model_id,
+                               "context": {"_tag": "Fixed", "tokens": int(tokens)}}]
+    for key in ("roots", "added", "hidden", "drafters"):
+        out.setdefault(key, [])
+    return out
+
+
+def memory_limits(cfg) -> Optional[dict]:
+    """Magnitude's host memory limits from ``ram_max_gb`` / ``ram_reserve_gb``
+    (GiB), or None when neither is set and Magnitude decides alone."""
+    host = {}
+    for field, key in (("ram_max_gb", "maxBytes"), ("ram_reserve_gb", "reserveBytes")):
+        try:
+            gb = float(getattr(cfg, field, 0) or 0)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"magnitude: {field} must be a number of GiB")
+        if gb > 0:
+            host[key] = int(gb * 1024 ** 3)
+    return {"host": host} if host else None
+
+
+def _projector_next_to(model: str) -> bool:
+    p = Path(os.path.expanduser(model or ""))
+    folder = p if p.is_dir() else p.parent
+    try:
+        return any(f.name.lower().startswith("mmproj") and f.suffix == ".gguf"
+                   for f in folder.iterdir())
+    except OSError:
+        return False
+
+
 class MagnitudeAdapter(EngineAdapter):
+
+    @staticmethod
+    def vision_on(cfg, entry: dict, model: str = "") -> bool:
+        """Magnitude binds a projector it finds in the model's folder by itself,
+        so pictures are let through when one is there."""
+        return _projector_next_to(model)
 
     def _build(self, root: Path) -> dict:
         try:
@@ -107,8 +151,12 @@ class MagnitudeAdapter(EngineAdapter):
         argv = [b["bin"], "serve", "--installation", b["installation"],
                 "--bind", f"{host}:{port}", "--model-store", str(store),
                 "--cache-root", str(cache), "--local-models-config", str(local)]
-        if ctx:
-            argv += ["--context-tokens", str(int(ctx))]
+        limits = memory_limits(cfg)
+        if limits:
+            mem = state / "memory-limits.json"
+            mem.write_text(json.dumps(limits))
+            argv += ["--memory-limits-config", str(mem)]
+        # The window is not a flag: it is attached to the model in warmup().
         # LD_LIBRARY_PATH emptied, as Magnitude's own launcher does on Linux: the
         # binary finds its bundled NVRTC by rpath, and an inherited path (a pod's
         # pip CUDA stack) must not shadow it.
@@ -123,7 +171,8 @@ class MagnitudeAdapter(EngineAdapter):
             return False
         return body.get("status") == "ok"
 
-    def warmup(self, cfg, url: str, key: str, *, model: str, model_name: str) -> Optional[str]:
+    def warmup(self, cfg, url: str, key: str, *, model: str, model_name: str,
+               ctx: Optional[int] = None) -> Optional[str]:
         import requests
         h = {"Authorization": f"Bearer {key}"} if key else {}
         ids = []
@@ -143,14 +192,19 @@ class MagnitudeAdapter(EngineAdapter):
         # derives from the files' content, so it can only be set once the scan
         # has named the model -- and must be, before the load that uses it.
         choice = drafter_choice(getattr(cfg, "drafter", "auto"), model)
-        if choice is not None:
+        if choice is not None or ctx:
             conf = url + "/api/v1/local-models/configuration"
             r = requests.get(conf, headers=h, timeout=30)
             r.raise_for_status()
-            r = requests.put(conf, headers=h, json=attach_drafter(r.json(), pick, choice), timeout=60)
+            body = r.json()
+            if choice is not None:
+                body = attach_drafter(body, pick, choice)
+            if ctx:
+                body = attach_context(body, pick, int(ctx))
+            r = requests.put(conf, headers=h, json=body, timeout=60)
             if r.status_code >= 400:
-                raise RuntimeError(f"attaching drafter {getattr(cfg, 'drafter', '')!r} to {pick} "
-                                   f"failed: HTTP {r.status_code} {r.text[:400]}")
+                raise RuntimeError(f"configuring {pick} (drafter {getattr(cfg, 'drafter', '')!r}, "
+                                   f"context {ctx}) failed: HTTP {r.status_code} {r.text[:400]}")
         r = requests.post(url + "/api/v1/instances", headers=h, json={"modelId": pick},
                           timeout=float(getattr(cfg, "ready_timeout_s", 3600) or 3600))
         if r.status_code >= 400:

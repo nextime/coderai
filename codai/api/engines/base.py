@@ -58,9 +58,11 @@ class EngineAdapter:
     def ready_body(self, response) -> bool:
         return True
 
-    def warmup(self, cfg, url: str, key: str, *, model: str, model_name: str) -> Optional[str]:
+    def warmup(self, cfg, url: str, key: str, *, model: str, model_name: str,
+               ctx: Optional[int] = None) -> Optional[str]:
         """Load the model before traffic, if the engine loads lazily. Returns the
-        model id the engine expects in requests, when it is not ours."""
+        model id the engine expects in requests, when it is not ours. ``ctx`` is
+        the window the model was launched for, for an engine that sets it at load."""
         return None
 
 

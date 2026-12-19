@@ -1494,6 +1494,9 @@ class MagnitudeConfig(ManagedEngineConfig):
     # The engine build the release manifest names for that archive; the binary
     # must report exactly this, or the install is refused.
     release_native_build: str = "0.1.0+src.90bd17779f387081decdb1f9"
+
+    # Requests Magnitude serves at once (continuous batching); each one holds
+    # its own share of the KV memory.
     parallel: int = 8
     model_store: str = ""                 # blank = <install>/models
     cache_root: str = ""                  # blank = <install>/cache (kernel tuning lives here)
@@ -1502,6 +1505,11 @@ class MagnitudeConfig(ManagedEngineConfig):
     # model's built-in MTP heads); "none": no drafting; a path (absolute, or
     # relative to the model's folder); or "hf:<owner>/<repo>/<file>@<commit>".
     drafter: str = "auto"
+    # Host RAM Magnitude may use for the model's tiers (experts, tables, KV),
+    # in GiB: a ceiling (ram_max_gb) and/or an amount it must leave to the rest
+    # of the machine (ram_reserve_gb). 0 = Magnitude's own choice.
+    ram_max_gb: float = 0.0
+    ram_reserve_gb: float = 0.0
 
 
 @dataclass

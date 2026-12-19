@@ -38,7 +38,7 @@ The per-model block, which goes under the engine's key, may set the following fi
 - **All three engines:** `ctx`, `parallel`, `extra_args`, `extra_env`, `ready_timeout_s`.
 - **Strata:** `drafting`, `data_dir`, `kv`, `ram_keep_gb`.
 - **qwenflash:** `store_path`, `ram_gb`, `chunk`, `vram_limit_gb`, `ram_limit_gb`.
-- **Magnitude:** `model_store`, `cache_root`, `drafter`.
+- **Magnitude:** `model_store`, `cache_root`, `drafter`, `ram_max_gb`, `ram_reserve_gb`.
 
 The source revision, the release and the CUDA archs are install-level, and a model cannot
 change them.
@@ -151,6 +151,10 @@ The pod images build for `80;86;89;90` (A100, Ampere workstation cards, Ada, Hop
     - A file path, absolute or relative to the model's folder (for example `DeepSeek-V4.1-Flash-1214-DSpark.gguf`). A path that does not exist refuses the load rather than loading without a drafter.
     - `hf:<owner>/<repo>/<file>@<commit>` names a file on the Hub, pinned to a full 40-character commit.
   - Magnitude names a local model by a digest of its files, so coderai attaches the drafter after the folder scan has named the model and before it loads it (`PUT /api/v1/local-models/configuration`).
+  - The context window is not a launch flag (0.3.40 has none). coderai attaches it to the model in the same configuration, as a fixed window of the model's `ctx` (or `n_ctx`), before the load.
+  - `ram_max_gb` caps the host RAM Magnitude uses for the model's tiers (experts, tables, KV); `ram_reserve_gb` is RAM it must leave to the rest of the machine. Both are in GiB; 0 lets Magnitude decide. They go to `--memory-limits-config`.
+  - Pictures are let through when an `mmproj*.gguf` sits in the model's folder: Magnitude binds that projector by itself.
+  - Measured on a 3090 with 62 GiB RAM (DDR4-2133) and a PCIe 3 NVMe: DeepSeek V4.1 Flash 1214 IQ2_XXS-Engram-Q3_K with DSpark at a 1M window loads in 13 minutes the first time (kernel tuning), uses 23.4 GB of VRAM and the 54 GiB RAM cap, and decodes at 2-4 tok/s: the rest of the 232 GB is read from the NVMe on every token.
 
 ## On RunPod
 
