@@ -372,6 +372,19 @@ from the model's `loop` block wins over the same name there.
 why not, what the file says), `POST /admin/api/models/loop {"model", "loop"}` (validated;
 `{}` turns it off), and the `loop` field of `POST /admin/api/model-configure`.
 
+## Carried llamAmpere patches
+
+The `llamampere` engine is not the bare fork release: coderai carries a patch series on top
+of `git_ref` (`packaging/runpod/llamampere-patches/series`, applied by
+`packaging/runpod/apply_llamampere_patches.sh`) -- the quantizer workers and graceful stop,
+the MoE RAM tier below, and the Glimmer 1.5 vision/video projector ported from llama.cpp,
+which the release predates. Every build applies the same series: the OCI image, the pod
+image, and the local auto-build, which patches its `src` after the fetch and before cmake.
+The script is idempotent and brings a tree that carries only the first patches of the
+series (patched by an older coderai) up to the rest; a patch that does not apply stops the
+build. A `git_ref` or `repo_url` other than the defaults is built bare, with a warning,
+because the series is written for that one release.
+
 ## MoE RAM tier (`llamampere`, per model)
 
 For a MoE whose CPU-side experts are bigger than the RAM the server may use,

@@ -6,7 +6,8 @@
 #
 # Every patch is checked with `git apply --check` against the tree as left by the patches before it;
 # nothing is applied unless the whole series checks clean, and any failure exits non-zero. A tree
-# that already has the series (it reverse-applies, last patch first) is left alone and reported.
+# that already has the series (it reverse-applies, last patch first) is left alone and reported; a tree
+# that has a leading part of it (patched before later patches were added) gets only the rest.
 set -euo pipefail
 
 TREE="${1:?usage: $0 <llamAmpere src tree>}"
@@ -41,27 +42,36 @@ for f in "${FILES[@]}"; do
         cp -p "$f" "$SCRATCH/$f"
     fi
 done
-# already applied? The whole series reverse-applies, last patch first, on a copy of the touched files
-mkdir -p "$SCRATCH/rev"
-for f in "${FILES[@]}"; do
-    if [[ -e "$f" ]]; then
-        mkdir -p "$SCRATCH/rev/$(dirname "$f")"
-        cp -p "$f" "$SCRATCH/rev/$f"
-    fi
+# already applied? Find the longest leading part of the series that reverse-applies, last patch of it first,
+# on a copy of the touched files: all of it means nothing to do, a part of it (a tree patched by an older
+# coderai, before patches were added to the series) means only the rest is applied.
+have_prefix() {   # have_prefix K: patches 1..K reverse-apply on a scratch copy
+    local k=$1 i f
+    rm -rf "$SCRATCH/rev"; mkdir -p "$SCRATCH/rev"
+    for f in "${FILES[@]}"; do
+        if [[ -e "$f" ]]; then
+            mkdir -p "$SCRATCH/rev/$(dirname "$f")"
+            cp -p "$f" "$SCRATCH/rev/$f"
+        fi
+    done
+    for (( i=k-1; i>=0; i-- )); do
+        (cd "$SCRATCH/rev" && git apply --reverse --check "$PATCH_DIR/${PATCHES[$i]}" >/dev/null 2>&1 \
+            && git apply --reverse "$PATCH_DIR/${PATCHES[$i]}" >/dev/null 2>&1) || return 1
+    done
+}
+done_n=0
+for (( k=${#PATCHES[@]}; k>0; k-- )); do
+    if have_prefix "$k"; then done_n=$k; break; fi
 done
-applied=1
-for (( i=${#PATCHES[@]}-1; i>=0; i-- )); do
-    p="${PATCHES[$i]}"
-    if ! (cd "$SCRATCH/rev" && git apply --reverse --check "$PATCH_DIR/$p" >/dev/null 2>&1 && git apply --reverse "$PATCH_DIR/$p" >/dev/null 2>&1); then
-        applied=0
-        break
-    fi
-done
-if [[ $applied == 1 ]]; then
+rm -rf "$SCRATCH/rev"
+if [[ $done_n == ${#PATCHES[@]} ]]; then
     echo "llamAmpere patches already applied to $TREE (${#PATCHES[@]} patches)"
     exit 0
 fi
-rm -rf "$SCRATCH/rev"
+if [[ $done_n -gt 0 ]]; then
+    echo "llamAmpere patches 1-$done_n already in $TREE; applying the remaining $(( ${#PATCHES[@]} - done_n ))"
+fi
+PATCHES=("${PATCHES[@]:$done_n}")
 
 for p in "${PATCHES[@]}"; do
     if ! (cd "$SCRATCH" && git apply --check "$PATCH_DIR/$p" && git apply "$PATCH_DIR/$p"); then
@@ -75,4 +85,4 @@ for p in "${PATCHES[@]}"; do
     git apply "$PATCH_DIR/$p" || { echo "patch failed to apply: $p (tree $TREE); the tree is partly patched" >&2; exit 1; }
     echo "applied $p"
 done
-echo "llamAmpere patches applied to $TREE (${#PATCHES[@]} patches)"
+echo "llamAmpere patches applied to $TREE (${#PATCHES[@]} patches, $(( done_n + ${#PATCHES[@]} )) in the series)"

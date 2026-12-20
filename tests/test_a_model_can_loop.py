@@ -674,6 +674,89 @@ def test_the_pod_image_applies_the_carried_patches():
     assert names and all((series.parent / n).is_file() for n in names)
 
 
+def test_the_series_carries_the_glimmer_15_projector():
+    """Muse Glimmer 1.5's projector is not in v0.8.2.3: a rebuild without the port
+    refuses its mmproj ("unknown projector type")."""
+    series = ROOT / "packaging" / "runpod" / "llamampere-patches" / "series"
+    names = [l.strip() for l in series.read_text().splitlines()
+             if l.strip() and not l.lstrip().startswith("#")]
+    glimmer = [n for n in names if "Glimmer-1.5" in n]
+    assert glimmer, names
+    text = (series.parent / glimmer[0]).read_text()
+    assert "MUSE_GLIMMER_1_5" in text
+
+
+def test_the_local_build_applies_the_carried_patches(monkeypatch, tmp_path):
+    """The local auto-build applies the same series as the images, for the fork at
+    the release the series is written for, and for nothing else."""
+    from codai.api import llamasrv_worker as w
+    from codai.config import LlamaSrvConfig, LlamAmpereConfig
+    ran = []
+    monkeypatch.setattr(w, "_run_logged", lambda cmd, **kw: ran.append(cmd))
+    assert w.apply_carried_patches(LlamAmpereConfig(), tmp_path) is True
+    assert ran and ran[0][0] == "bash" and ran[0][1].endswith("apply_llamampere_patches.sh") \
+        and ran[0][2] == str(tmp_path)
+    ran.clear()
+    assert w.apply_carried_patches(LlamaSrvConfig(tree="repo"), tmp_path) is False
+    assert w.apply_carried_patches(LlamAmpereConfig(git_ref="v9.9.9"), tmp_path) is False
+    assert not ran
+    src = pathlib.Path(w.__file__).read_text()
+    body = src[src.index("def ensure_built"):]
+    assert body.index("ensure_source(cfg, tail)") < body.index("apply_carried_patches(cfg, src, tail)") \
+        < body.index('"cmake", "-S"'), "patch after the fetch, before the configure"
+
+
+def _fake_series(tmp_path):
+    """A copy of the patch script beside a two-patch series, and a tree it fits."""
+    import shutil
+    import subprocess
+    pk = tmp_path / "pk"
+    (pk / "llamampere-patches").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging" / "runpod" / "apply_llamampere_patches.sh", pk)
+    tree = tmp_path / "tree"
+    (tree / "src").mkdir(parents=True)
+    (tree / "CMakeLists.txt").write_text("project(x)\n")
+    (tree / "src" / "a.c").write_text("int a;\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(tree)]
+    subprocess.run(git + ["init", "-q"], check=True)
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-qm", "base"], check=True)
+    for i, line in ((1, "int b;\n"), (2, "int c;\n")):
+        with open(tree / "src" / "a.c", "a") as f:
+            f.write(line)
+        diff = subprocess.run(git + ["diff"], check=True, capture_output=True, text=True).stdout
+        (pk / "llamampere-patches" / f"000{i}.patch").write_text(diff)
+        subprocess.run(git + ["commit", "-qam", f"p{i}"], check=True)
+    subprocess.run(git + ["reset", "-q", "--hard", "HEAD~2"], check=True)
+    (pk / "llamampere-patches" / "series").write_text("# test\n0001.patch\n0002.patch\n")
+    return pk / "apply_llamampere_patches.sh", tree
+
+
+def test_a_tree_with_the_first_patches_gets_only_the_rest(tmp_path):
+    """A source tree patched by an older coderai (before a patch was added to the
+    series) is brought up to the series, not refused -- and a second run is a no-op."""
+    import subprocess
+    script, tree = _fake_series(tmp_path)
+    subprocess.run(["git", "-C", str(tree), "apply",
+                    str(script.parent / "llamampere-patches" / "0001.patch")], check=True)
+    out = subprocess.run(["bash", str(script), str(tree)], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "1-1 already" in out.stdout and "applied 0002.patch" in out.stdout
+    assert (tree / "src" / "a.c").read_text() == "int a;\nint b;\nint c;\n"
+    again = subprocess.run(["bash", str(script), str(tree)], capture_output=True, text=True)
+    assert again.returncode == 0 and "already applied" in again.stdout
+    assert (tree / "src" / "a.c").read_text() == "int a;\nint b;\nint c;\n"
+
+
+def test_a_pristine_tree_gets_the_whole_series(tmp_path):
+    import subprocess
+    script, tree = _fake_series(tmp_path)
+    out = subprocess.run(["bash", str(script), str(tree)], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "already" not in out.stdout
+    assert (tree / "src" / "a.c").read_text() == "int a;\nint b;\nint c;\n"
+
+
 def test_one_llamampere_release_everywhere():
     """The config, every image build arg and the docs name the same release,
     and the retired one is gone."""

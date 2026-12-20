@@ -1,0 +1,680 @@
+From 9cd8206fe2a1e68a02539fb974485ec3ba1b6571 Mon Sep 17 00:00:00 2001
+From: Stefy Lanza <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 10:00:37 +0200
+Subject: [PATCH] mtmd : support Glimmer 1.5 vision and video (port of upstream
+ b4db4ebf8, #35153)
+
+Adds the muse-glimmer-1.5 projector type: row-major ij position encoding
+for images, video with exact pt=2 temporal patch embedding and pre-shuffle
+average pooling, and the matching converter update. Ported onto llamAmpere
+v0.8.2.3: the conflicting hunks keep this tree's warmup batch, n_output_tokens
+signature and ffprobe-based video probe (the nb_frames-from-duration fallback
+is applied there).
+---
+ conversion/muse_glimmer.py         | 19 +++++++--
+ gguf-py/gguf/constants.py          |  1 +
+ tools/mtmd/models/muse-glimmer.cpp | 63 ++++++++++++++++++++++++++----
+ tools/mtmd/mtmd-graph.cpp          |  1 +
+ tools/mtmd/mtmd-helper.cpp         | 42 ++++++++++++++------
+ tools/mtmd/mtmd-image.cpp          | 20 ++++++++++
+ tools/mtmd/mtmd-image.h            |  4 ++
+ tools/mtmd/mtmd-impl.h             |  2 +
+ tools/mtmd/mtmd-model.cpp          | 36 ++++++++++++++---
+ tools/mtmd/mtmd-model.h            | 16 +++++---
+ tools/mtmd/mtmd-subcontext.cpp     | 19 ++++++---
+ tools/mtmd/mtmd.cpp                | 38 ++++++++++++++----
+ tools/mtmd/mtmd.h                  |  9 +++--
+ 13 files changed, 220 insertions(+), 50 deletions(-)
+
+diff --git a/conversion/muse_glimmer.py b/conversion/muse_glimmer.py
+index f00b3e6b5..03a897bd9 100644
+--- a/conversion/muse_glimmer.py
++++ b/conversion/muse_glimmer.py
+@@ -95,7 +95,12 @@ class MuseGlimmerVisionModel(MmprojModel):
+         assert self.hparams_vision is not None
+         c = self.hparams_vision  # enriched vision_config from get_vision_config()
+ 
+-        self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.MUSE_GLIMMER)
++        is_1_5 = c.get("use_ij_pos_encoding", False)
++        ratio = 4 if is_1_5 else 1
++        if int(c.get("video_compression_ratio", ratio)) != ratio:
++            raise ValueError(f"Expected video_compression_ratio={ratio}, got {c['video_compression_ratio']}")
++        proj = gguf.VisionProjectorType.MUSE_GLIMMER_1_5 if is_1_5 else gguf.VisionProjectorType.MUSE_GLIMMER
++        self.gguf_writer.add_clip_vision_projector_type(proj)
+         self.gguf_writer.add_vision_attention_layernorm_eps(float(c["layer_norm_eps"]))
+         self.gguf_writer.add_vision_spatial_merge_size(int(c["merge_size"]))
+ 
+@@ -119,12 +124,20 @@ class MuseGlimmerVisionModel(MmprojModel):
+         if ".attn.q_proj." in name or ".attn.k_proj." in name:
+             n_heads = int(self.hparams_vision["num_attention_heads"])
+             data_torch = _unpermute_for_rope(data_torch, n_heads)
+-        # Lay out the pt=2 temporal slabs of the patch embedding as a conv2d for build_inp()
++        # Split the pt=2 temporal slabs of the patch embedding into v.patch_embd.weight (.0) and
++        # v.patch_embd.weight.1 for exact Conv3d(kt=2) temporal merging on video frame pairs
++        # (for still images, build_inp_temporal_merge() sums both conv2d slices identically).
+         if name.endswith("patch_embedder.patch_embedding.weight"):
+             n_embd = data_torch.shape[0]
+             pt = int(self.hparams_vision["patch_temporal"])
+             ps = int(self.hparams_vision["patch_size"])
+-            data_torch = data_torch.view(n_embd, pt, 3, ps, ps).sum(dim=1)  # (n_embd, 3, ps, ps)
++            slabs = data_torch.view(n_embd, pt, 3, ps, ps)
++            base_name = self.map_tensor_name(name)
++            if pt == 2:
++                yield (base_name, slabs[:, 0].contiguous())
++                yield (base_name + ".1", slabs[:, 1].contiguous())
++                return
++            data_torch = slabs.sum(dim=1)  # fallback for pt != 2
+         stem, _, suffix = name.rpartition(".")
+         if stem in self._MM_MLP_MAP:
+             tensor_key, idx = self._MM_MLP_MAP[stem]
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 5f1db2b0a..b6cb7202b 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -7887,6 +7887,7 @@ class VisionProjectorType:
+     MIMO_AUDIO     = "mimo_audio"
+     GRANITE4_VISION = "granite4_vision"
+     MUSE_GLIMMER   = "muse-glimmer"
++    MUSE_GLIMMER_1_5 = "muse-glimmer-1.5"
+     COHERE2V       = "cohere2v"
+     D1OMNI_V       = "d1omni_v"  # lfm2 vision, without separator tokens
+     D1OMNI_A       = "d1omni_a"  # lfm2a audio, with a residual block after the projector
+diff --git a/tools/mtmd/models/muse-glimmer.cpp b/tools/mtmd/models/muse-glimmer.cpp
+index 869954f99..04853d829 100644
+--- a/tools/mtmd/models/muse-glimmer.cpp
++++ b/tools/mtmd/models/muse-glimmer.cpp
+@@ -12,10 +12,18 @@
+ //   muse_glimmer_ds_perm  [n_tok] i32         : pixel-shuffle gather (original order)
+ //   attn_mask             [n_tok, n_tok] f32 (f16 with flash attn) : block-diagonal window mask (sparse layers)
+ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
+-    const int ds = hparams.n_merge;              // downsample factor (2)
++    GGML_ASSERT(n_batch == 1 || n_batch == 2);
++
++    const int ds = hparams.n_merge;                      // pixel-shuffle downsample factor (2)
+     const int sf = hparams.muse_glimmer_sparse_factor;   // 4
++    const int pf = img_batch->is_video ? hparams.video_pool_factor : 1;
++    GGML_ASSERT(n_patches_x % (ds * pf) == 0 && n_patches_y % (ds * pf) == 0);
++
+     const int n_tok     = n_patches;
+-    const int n_out     = (n_patches_x / ds) * (n_patches_y / ds);
++    const int pooled_x  = n_patches_x / pf;
++    const int pooled_y  = n_patches_y / pf;
++    const int n_pooled  = pooled_x * pooled_y;
++    const int n_out     = (pooled_x / ds) * (pooled_y / ds);
+     const float rope_base = hparams.rope_theta;  // 10000
+ 
+     auto inp_i32 = [&](const char * name, int64_t n) {
+@@ -29,13 +37,42 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
+     ggml_tensor * pos_h    = inp_i32("muse_glimmer_pos_h",    n_tok);
+     ggml_tensor * sp_perm  = inp_i32("muse_glimmer_sp_perm",  n_tok);
+     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
+-    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_tok);
++    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
+ 
+     ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
+ 
+-    // patchify via build_inp (conv2d over raw pixels) + bilinear-resized learned pos-emb
+-    ggml_tensor * x = build_inp();                                                     // [n_embd, n_tok, 1]
+-    x = ggml_add(ctx0, x, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
++    // patchify + bilinear-resized learned pos-emb
++    const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
++    const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
++    const int pos_w_out = swap_pos_wh ? n_patches_y : n_patches_x;
++    const int pos_h_out = swap_pos_wh ? n_patches_x : n_patches_y;
++    ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
++    pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
++    pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
++    pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
++    pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
++
++    // Exact pt=2 temporal Conv3d via (patch_embeddings_0, patch_embeddings_1) when available;
++    // falls back to temporal-average conv2d for legacy folded mmproj files without patch_embeddings_1.
++    ggml_tensor * x = nullptr;
++    if (model.patch_embeddings_1 != nullptr) {
++        x = build_inp_temporal_merge();                                        // [n_patches_x, n_patches_y, n_embd, 1]
++        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
++        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));                          // [n_embd, n_tok]
++    } else if (n_batch == 2) {
++        ggml_tensor * inp_raw = build_inp_raw();
++        const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
++        const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
++        ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw, img.nx(), img.ny(), 3, nb1, nb2, 0);
++        ggml_tensor * inp_1 = ggml_view_3d(ctx0, inp_raw, img.nx(), img.ny(), 3, nb1, nb2, nb2 * 3);
++        ggml_tensor * inp_avg = ggml_scale(ctx0, ggml_add(ctx0, inp_0, inp_1), 0.5f);
++        x = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_avg, patch_size, patch_size, 0, 0, 1, 1);
++        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
++        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));                          // [n_embd, n_tok]
++    } else {
++        x = build_inp();                                                       // [n_embd, n_tok, 1]
++    }
++    x = ggml_add(ctx0, x, pos_embd);
+     cb(x, "after_posemb", -1);
+ 
+     // group patches into pgrid x pgrid windows (sparse attention order)
+@@ -60,13 +97,23 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
+     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
+     x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);
+ 
+-    // un-permute back to original grid order
++    // un-permute back to original raster grid order (post_ln is token-wise, so inv_perm commutes with it)
+     x = ggml_get_rows(ctx0, x, inv_perm);
+     cb(x, "after_inv_perm", -1);
+ 
++    // 1.5+ video spatial compression: contiguous pf x pf average pool of raster-order patch grid before pixel shuffle
++    if (pf > 1) {
++        x = ggml_reshape_3d(ctx0, x, n_embd, n_patches_x, n_patches_y);        // [C, W, H]
++        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 2, 0, 1, 3));                // [W, H, C]
++        x = ggml_pool_2d(ctx0, x, GGML_OP_POOL_AVG, pf, pf, pf, pf, 0, 0);     // [W/pf, H/pf, C]
++        x = ggml_permute(ctx0, x, 1, 2, 0, 3);                                 // [C, W/pf, H/pf]
++        x = ggml_cont_2d(ctx0, x, n_embd, n_pooled);                           // [C, n_pooled]
++        cb(x, "after_video_pool", -1);
++    }
++
+     // pixel-shuffle downsample: gather f*f spatial neighbors then concat channel-outer.
+     // out[c*(ds*ds)+s, o] = x[ds_perm gathered][o*(ds*ds)+s, c]
+-    x = ggml_get_rows(ctx0, x, ds_perm);                 // [n_embd, n_tok], grouped
++    x = ggml_get_rows(ctx0, x, ds_perm);                 // [n_embd, n_pooled], grouped
+     x = ggml_reshape_3d(ctx0, x, n_embd, ds * ds, n_out);// [c, s, o]
+     x = ggml_permute(ctx0, x, 1, 0, 2, 3);               // [s, c, o]
+     x = ggml_cont(ctx0, x);
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index 01c4c0ac6..dc482e065 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -830,6 +830,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const
+                 builder = std::make_unique<mtmd_graph_inkling2v>(ctx, img);
+             } break;
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+             {
+                 builder = std::make_unique<mtmd_graph_muse_glimmer>(ctx, img);
+             } break;
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index aefe504b2..662869370 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -592,7 +592,8 @@ mtmd_helper_video_seq::~mtmd_helper_video_seq() {
+ }
+ 
+ int32_t mtmd_helper_video_seq::ts_per_n_frames() const {
+-    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL ? 2 : 0;
++    return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI
++        || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL || tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER ? 2 : 0;
+ }
+ 
+ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_helper_video_src & src, float fps_target_arg) {
+@@ -613,11 +614,14 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
+         target_frames = n;
+         fps_target    = (float) n / duration;
+ 
+-        // same frames as the reference processors: round(linspace(0, n_frames - 1, n))
+-        const double step = n > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
++        // same frames as the reference processors:
++        // MuseGlimmer uses float64 linspace truncation; Qwen3VL/LFM3 round to nearest integer
++        const double step = n > 1 && src.n_frames > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
+         frame_indices.resize(n);
+         for (int32_t i = 0; i < n; i++) {
+-            frame_indices[i] = (int32_t) std::nearbyint(i * step);
++            frame_indices[i] = tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER
++                             ? (int32_t) (i * step)
++                             : (int32_t) std::nearbyint(i * step);
+         }
+         src_fps      = src.fps;
+         n_src_frames = src.n_frames;
+@@ -755,14 +759,25 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
+         }
+         if (idx % ts_per_n_frames == 0) {
+             char ts_buf[64];
+-            double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
+-            if (!frame_indices.empty()) {
+-                // stamp from the source frames; a short last group repeats its last frame
+-                const size_t first = idx;
+-                const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
+-                ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
++            if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
++                const double ts_s = !frame_indices.empty()
++                                  ? (double) frame_indices[idx] / src_fps
++                                  : (double) idx / info.fps;
++                if (idx == 0) {
++                    snprintf(ts_buf, sizeof(ts_buf), "Time: %.1fs", ts_s);
++                } else {
++                    snprintf(ts_buf, sizeof(ts_buf), "<|vid_frame_separator|>Time: %.1fs", ts_s);
++                }
++            } else {
++                double ts_s = ((double)idx + 0.5*(double)(ts_per_n_frames - 1)) / info.fps;
++                if (!frame_indices.empty()) {
++                    // stamp from the source frames; a short last group repeats its last frame
++                    const size_t first = idx;
++                    const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
++                    ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
++                }
++                snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
+             }
+-            snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
+             pending_frame = frame;
+             *out_text = mtmd_strdup(ts_buf);
+             return *out_text ? 0 : -2;
+@@ -943,6 +958,11 @@ struct mtmd_helper_video : mtmd_helper_video_seq {
+             return false;
+         }
+ 
++        if (src.n_frames <= 0 && src.duration > 0.0f && src.fps > 0.0f) {
++            // containers like WebM/VP9-in-MP4 may omit nb_frames while providing stream/format duration
++            src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
++        }
++
+         mtmd_video_config cfg{MTMD_VIDEO_TEMPLATE_DEFAULT, 0.0f, 0, 0, 0};
+         if (use_video_config) {
+             cfg = mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps);
+diff --git a/tools/mtmd/mtmd-image.cpp b/tools/mtmd/mtmd-image.cpp
+index c69930f85..9ac1af561 100644
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -2145,6 +2145,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
+     return output;
+ }
+ 
++mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const mtmd_image_u8 & img) const {
++    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
++    const int max_tokens = hparams.video_max_frame_tokens;
++
++    const mtmd_image_size original_size = img.get_size();
++    const mtmd_image_size target_size   = muse_glimmer_grid_size(
++        original_size.width, original_size.height, patch_hw, max_tokens);
++
++    mtmd_image_u8 resized_image;
++    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
++
++    mtmd_image_preproc_out output;
++    output.append(hparams, resized_image, true);
++    return output;
++}
++
++int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
++    return hparams.video_max_frames;
++}
++
+ //
+ // mtmd_image_preprocessor_inkling2v
+ //
+diff --git a/tools/mtmd/mtmd-image.h b/tools/mtmd/mtmd-image.h
+index b11f001ab..7ad5b6c6b 100644
+--- a/tools/mtmd/mtmd-image.h
++++ b/tools/mtmd/mtmd-image.h
+@@ -39,6 +39,8 @@ struct mtmd_image_preprocessor {
+     virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img); }
+     // frame size of a video with n_frames sampled frames, as the reference video processor; false if none
+     virtual bool get_video_frame_size(int /*n_frames*/, int /*width*/, int /*height*/, mtmd_image_size & /*out*/) const { return false; }
++    // model-specific max sampled video frames (0 = use template default)
++    virtual int get_video_max_frames() const { return 0; }
+ };
+ 
+ /**
+@@ -351,6 +353,8 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
+ struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
+     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
+     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
++    mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
++    int get_video_max_frames() const override;
+ };
+ 
+ // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels
+diff --git a/tools/mtmd/mtmd-impl.h b/tools/mtmd/mtmd-impl.h
+index e2157f767..33a844d3a 100644
+--- a/tools/mtmd/mtmd-impl.h
++++ b/tools/mtmd/mtmd-impl.h
+@@ -573,6 +573,7 @@ enum projector_type {
+     PROJECTOR_TYPE_LFM3A_GEN,
+     PROJECTOR_TYPE_DRAMA3_GEN,
+     PROJECTOR_TYPE_MUSE_GLIMMER,
++    PROJECTOR_TYPE_MUSE_GLIMMER_1_5,
+     PROJECTOR_TYPE_SENSENOVA_U1,
+     PROJECTOR_TYPE_COHERE2V,
+     PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
+@@ -661,6 +662,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
+     { PROJECTOR_TYPE_LFM3A_GEN,         "lfm3a_gen"},
+     { PROJECTOR_TYPE_DRAMA3_GEN,        "drama3_gen"},
+     { PROJECTOR_TYPE_MUSE_GLIMMER,      "muse-glimmer"},
++    { PROJECTOR_TYPE_MUSE_GLIMMER_1_5,  "muse-glimmer-1.5"},
+     { PROJECTOR_TYPE_SENSENOVA_U1,      "sensenova_u1"},
+     { PROJECTOR_TYPE_COHERE2V,          "cohere2v"},
+     { PROJECTOR_TYPE_MUSE_SPARK_AUDIO,  "muse-spark-audio"},
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index c3a7b9c41..3f7dcc61a 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -794,13 +794,18 @@ struct mtmd_model_loader {
+                         hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
+                     } break;
+                 case PROJECTOR_TYPE_MUSE_GLIMMER:
++                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+                     {
+                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
+                         hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
+                         hparams.rope_theta = 10000.0f;
+                         hparams.muse_glimmer_patch_temporal = 2;
+                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
+-                        get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
++                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
++                        const bool is_1_5 = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
++                        hparams.video_pool_factor      = is_1_5 ? 2 : 1;
++                        hparams.video_max_frame_tokens = is_1_5 ? 256 : 144;
++                        hparams.video_max_frames       = is_1_5 ? 600 : 96;
+                         hparams.set_limit_image_tokens(1, 4096);
+                         hparams.set_warmup_n_tokens(32*32);
+                     } break;
+@@ -1936,6 +1941,7 @@ struct mtmd_model_loader {
+                     model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
+                 } break;
+             case PROJECTOR_TYPE_MUSE_GLIMMER:
++            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+                 {
+                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
+                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
+@@ -3832,9 +3838,9 @@ int mtmd_model::image_max_tokens() const {
+     return hparams.image_max_pixels / patch_area;
+ }
+ 
+-int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
++int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
+     const auto & params = hparams;
+-    const int n_total = n_output_tokens(img);
++    const int n_total = n_output_tokens(img, is_video);
+     const auto & proj = proj_type;
+     switch (proj) {
+         case PROJECTOR_TYPE_QWEN2VL:
+@@ -3851,6 +3857,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+         case PROJECTOR_TYPE_HUNYUANVL:
+         case PROJECTOR_TYPE_YOUTUVL:
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
++            {
++                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
++                return img->nx() / (params.patch_size * eff_ds);
++            }
+         case PROJECTOR_TYPE_LFM3VL:
+             return (img->nx() / params.patch_size) / 2;
+         case PROJECTOR_TYPE_STEP3VL:
+@@ -3868,7 +3879,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+     return n_total;
+ }
+ 
+-int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
++int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) const {
+     const auto & params = hparams;
+     const auto & proj = proj_type;
+     switch (proj) {
+@@ -3886,6 +3897,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+         case PROJECTOR_TYPE_HUNYUANVL:
+         case PROJECTOR_TYPE_YOUTUVL:
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
++            {
++                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
++                return img->ny() / (params.patch_size * eff_ds);
++            }
+         case PROJECTOR_TYPE_LFM3VL:
+             return (img->ny() / params.patch_size) / 2;
+         case PROJECTOR_TYPE_STEP3VL:
+@@ -3900,7 +3916,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+     return 1;
+ }
+ 
+-int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
++int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const {
+     const auto & params = hparams;
+ 
+     // for models with fixed size image, the input image is already pre-processed and resized to square
+@@ -3976,6 +3992,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+         case PROJECTOR_TYPE_GLM5V:
+         case PROJECTOR_TYPE_YOUTUVL:
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
++            {
++                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
++                const int x_patch = img->nx() / (params.patch_size * eff_ds);
++                const int y_patch = img->ny() / (params.patch_size * eff_ds);
++                n_patches = x_patch * y_patch;
++            } break;
+         case PROJECTOR_TYPE_LFM3VL:
+             {
+                 // dynamic size (2 conv, so double patch size)
+@@ -4301,6 +4324,7 @@ int mtmd_model::n_mmproj_embd() const {
+         case PROJECTOR_TYPE_MINIMAX_M3:
+             return mm_merger_fc2_b->ne[0];
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+         case PROJECTOR_TYPE_INKLING2V:
+             return mm_2_w->ne[1];
+         case PROJECTOR_TYPE_QWEN2VL:
+@@ -4418,6 +4442,8 @@ int mtmd_model::n_temporal_merge() const {
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
+         case PROJECTOR_TYPE_LFM3VL:
++        case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+         case PROJECTOR_TYPE_NEMOTRON_OMNI:
+         case PROJECTOR_TYPE_LING3VL:
+             return 2;
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index f3361dc18..d3e9c36f3 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -143,10 +143,14 @@ struct mtmd_hparams {
+     int32_t downsample_query_side;
+     int32_t downsample_window_side;
+ 
+-    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
++    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
+     // NOTE: these perhaps shouldn't have the architecture prefix
+-    int32_t muse_glimmer_patch_temporal = 0;
+-    int32_t muse_glimmer_sparse_factor  = 0;
++    int32_t muse_glimmer_patch_temporal          = 0;
++    int32_t muse_glimmer_sparse_factor           = 0;
++
++    int32_t video_pool_factor      = 1;
++    int32_t video_max_frame_tokens = 0;
++    int32_t video_max_frames       = 0;
+ 
+     // audio
+     int32_t n_mel_bins = 0; // whisper preprocessor
+@@ -1288,12 +1292,12 @@ struct mtmd_model {
+     // this should be equal to the embedding dimension of the text model
+     int n_mmproj_embd() const;
+ 
+-    int n_output_tokens(const mtmd_image_f32 * img) const;
++    int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
+ 
+     // for M-RoPE, this will be the number of token positions in X and Y directions
+     // for other models, X will be the total number of tokens and Y will be 1
+-    int n_output_tokens_x(const mtmd_image_f32 * img) const;
+-    int n_output_tokens_y(const mtmd_image_f32 * img) const;
++    int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
++    int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
+ 
+     // max number of output tokens per image, -1 if not dynamic size
+     int image_max_tokens() const;
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 798d875bb..92868d69f 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -153,6 +153,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
+     if (model.modality == MTMD_MODALITY_VISION) {
+         const int sz = hparams.warmup_image_size;
+         img.set_size({sz, sz}, false, false);
++        if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
++            batch.entries.push_back(img);
++        }
+         LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
+     } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
+         // TODO: improve this, move to per-model impl
+@@ -814,6 +817,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+                 set_input_i32("pos_h", positions_h);
+             } break;
+         case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+             {
+                 const int grid_w = pos_w;            // image_size_width  / patch_size
+                 const int grid_h = pos_h;            // image_size_height / patch_size
+@@ -868,13 +872,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+                 }
+                 set_input_attn_mask(sp_mask);
+ 
+-                // pixel-shuffle gather (original order): f*f spatial neighbours grouped
+-                std::vector<int32_t> dsp; dsp.reserve(n_tok);
+-                for (int oy = 0; oy < grid_h / f; oy++)
+-                    for (int ox = 0; ox < grid_w / f; ox++)
++                // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
++                const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
++                const int pooled_w = grid_w / pf;
++                const int pooled_h = grid_h / pf;
++                std::vector<int32_t> dsp; dsp.reserve((size_t) pooled_w * pooled_h);
++                for (int oy = 0; oy < pooled_h / f; oy++)
++                    for (int ox = 0; ox < pooled_w / f; ox++)
+                         for (int ry = 0; ry < f; ry++)
+                             for (int rx = 0; rx < f; rx++)
+-                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
++                                dsp.push_back((oy * f + ry) * pooled_w + (ox * f + rx));
+                 set_input_i32("muse_glimmer_ds_perm", dsp);
+             } break;
+         case PROJECTOR_TYPE_MINICPMV:
+@@ -2295,7 +2302,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+     if (embeddings != nullptr) {
+         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
+         const int n_tokens_out = embeddings->ne[1];
+-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
++        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
+         if (n_tokens_out != expected_n_tokens_out) {
+             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
+             GGML_ABORT("Invalid number of output tokens");
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index a4388fc10..b01bcef0f 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -940,9 +940,12 @@ struct mtmd_context {
+                     image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(models.v.get());
+                 } break;
+             case PROJECTOR_TYPE_MUSE_GLIMMER:
++            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+                 {
+                     img_beg = "<|image_start|>";
+                     img_end = "<|image_end|>";
++                    vid_beg = "<|vid_start|>";
++                    vid_end = "<|vid_end|>";
+                     image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(models.v.get());
+                 } break;
+             case PROJECTOR_TYPE_LFM3VL:
+@@ -1565,7 +1568,7 @@ struct mtmd_tokenizer {
+                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
+                         } else if (out_str) {
+                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
+-                            expanded.push_back({ptr, nullptr, parse_special});
++                            expanded.push_back({ptr, nullptr, parse_special || is_video});
+                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
+                         }
+                     } else if (res == -1) {
+@@ -1706,7 +1709,13 @@ struct mtmd_tokenizer {
+                 return 2;
+             }
+ 
+-            if (!ctx->img_beg.empty()) {
++            // MuseGlimmer wraps the whole video with <|vid_start|>...<|vid_end|> and separates groups with
++            // <|vid_frame_separator|> (no <|image_start|>/<|image_end|> around individual video frame pairs).
++            const bool is_video = bitmaps[0]->is_video_frame();
++            const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
++                                    ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
++            const bool emit_img_markers = !(is_glimmer && is_video);
++            if (emit_img_markers && !ctx->img_beg.empty()) {
+                 add_text(ctx->img_beg, true); // add image begin token
+             }
+             if (ctx->has_prompt_img_size) {
+@@ -1865,7 +1874,7 @@ struct mtmd_tokenizer {
+ 
+                 size_t n_tokens = 0;
+                 for (auto & e : preproc_out.entries) {
+-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e);
++                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
+                     if (ctx->ctx_v->model.n_temporal_merge() == 2) {
+                         // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
+                         break;
+@@ -1879,8 +1888,8 @@ struct mtmd_tokenizer {
+ 
+                 if (mtmd_decode_use_mrope(ctx)) {
+                     // for Qwen2VL, we need this information for M-RoPE decoding positions
+-                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0]);
+-                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0]);
++                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
++                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                 } else {
+                     // other models, we only need the total number of tokens
+                     image_tokens->nx = n_tokens;
+@@ -1903,7 +1912,7 @@ struct mtmd_tokenizer {
+ 
+                 mtmd_image_f32_batch batch_f32;
+                 batch_f32.is_audio = false;
+-                batch_f32.is_video = bitmaps[0]->is_video_frame();
++                batch_f32.is_video = is_video;
+                 batch_f32.entries = std::move(preproc_out.entries);
+                 // do NOT use preproc_out from this point on, it's moved
+ 
+@@ -1923,7 +1932,7 @@ struct mtmd_tokenizer {
+                 cur.entries.emplace_back(std::move(chunk));
+             }
+ 
+-            if (!ctx->img_end.empty()) {
++            if (emit_img_markers && !ctx->img_end.empty()) {
+                 add_text(ctx->img_end, true); // add image end token
+             }
+ 
+@@ -3420,6 +3429,17 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
+         return cfg;
+     }
+ 
++    if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
++        const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
++                                 ? preproc->get_video_max_frames() : 600;
++        int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
++        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
++        n = std::max(2, (n / 2) * 2);
++        cfg.n_frames = n;
++        // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
++        return cfg;
++    }
++
+     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
+     n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+     n = std::min(n, src_n_frames);
+@@ -3444,6 +3464,10 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
+         case PROJECTOR_TYPE_QWEN3VL:
+             tmpl = MTMD_VIDEO_TEMPLATE_QWEN3VL;
+             break;
++        case PROJECTOR_TYPE_MUSE_GLIMMER:
++        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
++            tmpl = MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
++            break;
+         default:
+             break;
+     }
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 66c3569d7..f75b60f8d 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -60,10 +60,11 @@ enum mtmd_input_chunk_type {
+ 
+ // how the frames and timestamps of a video are laid out in the prompt
+ enum mtmd_video_template {
+-    MTMD_VIDEO_TEMPLATE_DEFAULT,   // "Video:" prefix, then a "[XmY.YYs]" timestamp every N ms
+-    MTMD_VIDEO_TEMPLATE_LFM3,      // "<X.X seconds>" before every group of 2 frames
+-    MTMD_VIDEO_TEMPLATE_LFM3_OMNI, // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
+-    MTMD_VIDEO_TEMPLATE_QWEN3VL,   // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
++    MTMD_VIDEO_TEMPLATE_DEFAULT,      // "Video:" prefix, then a "[XmY.YYs]" timestamp every N ms
++    MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
++    MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
++    MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
++    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float64 linspace trunc)
+ };
+ 
+ // opaque types
+-- 
+2.53.0
+

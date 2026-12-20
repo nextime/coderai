@@ -121,8 +121,9 @@ RUN set -eux; \
 # Measured here twice -- and with a non-fatal build both attempts read as "the
 # image built fine" while the engine quietly had no binary.
 # coderai's carried llamAmpere patches (the MoE RAM tier and the quantizer workers,
-# also sent upstream), applied to the clone before it is built -- the same series
-# the pod image and the local engine use (packaging/runpod/llamampere-patches).
+# also sent upstream; the Glimmer 1.5 projector ported from llama.cpp), applied to the
+# clone before it is built -- the same series the pod image and the local engine use
+# (packaging/runpod/llamampere-patches).
 COPY packaging/runpod/apply_llamampere_patches.sh /tmp/llamampere-patching/
 COPY packaging/runpod/llamampere-patches /tmp/llamampere-patching/llamampere-patches
 RUN set -eux; \

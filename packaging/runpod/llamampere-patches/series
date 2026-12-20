@@ -1,7 +1,9 @@
 # coderai carried patches for llamAmpere v0.8.2.3 (tag v0.8.2.3 = f1e5de7), applied in order by ../apply_llamampere_patches.sh.
-# Same commits as the upstream PRs (JakeATX/llamAmpere #195 quantizer workers + graceful stop, #196 MoE RAM tier).
+# 0001-0005: same commits as the upstream PRs (JakeATX/llamAmpere #195 quantizer workers + graceful stop, #196 MoE RAM tier).
+# 0006: Glimmer 1.5 vision/video projector, port of upstream llama.cpp b4db4ebf8 (#35153), which v0.8.2.3 predates.
 0001-amp-quant-AMP_WORKER-i-N-splits-the-tensor-encoding-.patch
 0002-amp-quant-stop-after-the-current-tensor-on-SIGINT-SI.patch
 0003-moe-hot-expert-RAM-tier-moe-ram-mib.patch
 0004-moe-RAM-tier-cold-experts-read-with-O_DIRECT-in-the-.patch
 0005-ggml-cuda-host-reader-for-host-to-device-copies-from.patch
+0006-mtmd-support-Glimmer-1.5-vision-and-video-port-of-up.patch

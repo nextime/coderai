@@ -326,6 +326,47 @@ def _fetch_repo_tree(cfg, dest: Path, tail) -> Path:
     return dest
 
 
+#: coderai's carried llamAmpere patches (MoE RAM tier, quantizer workers, the Glimmer 1.5
+#: projector, ...) and the script that applies them -- the same series the OCI image and the
+#: pod image apply to their clones, so a binary built here is the binary they bake.
+_LLAMAMPERE_PATCHER = (Path(__file__).resolve().parents[2]
+                       / "packaging" / "runpod" / "apply_llamampere_patches.sh")
+
+
+def apply_carried_patches(cfg, src: Path, tail=None) -> bool:
+    """Apply the carried llamAmpere series to a fetched tree before it is built.
+
+    Only for the ``llamampere`` engine building the fork at the release the series is
+    written for (``LlamAmpereConfig``'s defaults): another ref or repo gets a warning,
+    because the series would not apply to it and a build refused for that would hide
+    the ref change. The script is idempotent -- a tree that already carries the whole
+    series is left alone -- and refuses the build when a patch does not apply, since a
+    binary silently missing them serves the same models with fewer features (no RAM
+    tier, a projector it calls unknown). Returns whether the series is in the tree."""
+    if engine_key(cfg) != "llamampere":
+        return False
+    if (getattr(cfg, "tree", "") or "").strip().lower() != "repo":
+        return False
+    from codai.config import LlamAmpereConfig
+    pinned = LlamAmpereConfig()
+    ref = (getattr(cfg, "git_ref", "") or "").strip()
+    url = (getattr(cfg, "repo_url", "") or "").strip().rstrip("/")
+    if ref != pinned.git_ref or url.removesuffix(".git") != pinned.repo_url.rstrip("/"):
+        print(f"[llamampere] WARNING: {url or '?'} at {ref or '(no ref)'} is not the release "
+              f"coderai's carried patches are written for ({pinned.git_ref}), so they are "
+              "NOT applied: this build has no MoE RAM tier and none of the other carried "
+              "changes (packaging/runpod/llamampere-patches).", flush=True)
+        return False
+    if not _LLAMAMPERE_PATCHER.is_file():
+        raise RuntimeError(
+            f"the carried llamAmpere patches are missing ({_LLAMAMPERE_PATCHER}); building "
+            f"{src} without them would produce a server without coderai's changes.")
+    tail = tail if tail is not None else collections.deque(maxlen=40)
+    _run_logged(["bash", str(_LLAMAMPERE_PATCHER), str(src)], cwd=src,
+                label="llamAmpere carried patches", tail=tail)
+    return True
+
+
 def ensure_source(cfg, tail=None) -> Path:
     tail = tail if tail is not None else collections.deque(maxlen=40)
     src = _install_dir(cfg) / "src"
@@ -405,6 +446,7 @@ def ensure_built(cfg) -> Path:
     arch, caps = resolve_architectures(cfg)
     tail = collections.deque(maxlen=60)
     src = ensure_source(cfg, tail)
+    apply_carried_patches(cfg, src, tail)
     build = install_dir / "build"
 
     cm = ["cmake", "-S", str(src), "-B", str(build),
