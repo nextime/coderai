@@ -36,7 +36,7 @@ ARG SAGEATTENTION_ARCH=8.6
 # expect a fallback.
 ARG BUILD_LLAMAMPERE=1
 ARG LLAMAMPERE_REPO=https://github.com/JakeATX/llamAmpere
-ARG LLAMAMPERE_REF=v0.8.2.3
+ARG LLAMAMPERE_REF=v0.9.1.2
 ARG LLAMAMPERE_ARCHS=86
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -120,8 +120,8 @@ RUN set -eux; \
 # fix it: the path has to be searched AND the library named, hence `-lcuda`.
 # Measured here twice -- and with a non-fatal build both attempts read as "the
 # image built fine" while the engine quietly had no binary.
-# coderai's carried llamAmpere patches (the MoE RAM tier and the quantizer workers,
-# also sent upstream; the Glimmer 1.5 projector ported from llama.cpp), applied to the
+# coderai's carried llamAmpere patches (DeepSeek V4.1 layer-major prefill, the Mistral 5
+# Nano / NemoChonk port, the Glimmer 1.5 projector ported from llama.cpp), applied to the
 # clone before it is built -- the same series the pod image and the local engine use
 # (packaging/runpod/llamampere-patches).
 COPY packaging/runpod/apply_llamampere_patches.sh /tmp/llamampere-patching/

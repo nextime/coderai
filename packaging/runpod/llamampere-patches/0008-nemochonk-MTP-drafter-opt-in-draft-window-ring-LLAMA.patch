@@ -1,0 +1,39 @@
+From a82da38c3cea4a718de5b8e1de17e9a6d308bc32 Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 19:23:13 +0200
+Subject: [PATCH 8/8] nemochonk MTP drafter: opt-in draft-window ring
+ (LLAMA_NEMOCHONK_DRAFT_RING=1)
+
+The NemoChonk drafter takes the hybrid-idx memory path, where the draft attention window ring was
+wired for qwen4exp only, so its KV held the whole context and its compute reserve put the
+indexer's [n_kv x rows] scores over every cell (3.1 GB at a 1M context, the largest compute
+buffer on the card). With LLAMA_NEMOCHONK_DRAFT_RING=1 it gets the same ring (window + sink +
+one ubatch): at 1M the shared compute drops to the target's 2368 MiB and the draft KV to the
+window. Default off.
+---
+ src/llama-model.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6800350b2..197c35231 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -6270,8 +6270,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         // and KV-tail loans (LLAMA_Q4_MTP_UB=0 restores prior tagging).
+                         const char * q4_mtp_ub_env = std::getenv("LLAMA_Q4_MTP_UB");
+                         const bool q4_mtp_ub_on = !(q4_mtp_ub_env && std::strcmp(q4_mtp_ub_env, "0") == 0);
++                        // LLAMA_NEMOCHONK_DRAFT_RING=1 (default off): the NemoChonk MTP drafter gets the same ring, so its
++                        // KV and its compute reserve follow the draft window instead of the whole context (at 1M: 3.1 GB)
++                        static const bool nemochonk_ring = [] {
++                            const char * e = std::getenv("LLAMA_NEMOCHONK_DRAFT_RING");
++                            return e != nullptr && std::atoi(e) != 0;
++                        }();
+                         const bool draft_window =
+-                            arch == LLM_ARCH_QWEN4EXP &&
++                            (arch == LLM_ARCH_QWEN4EXP || (arch == LLM_ARCH_NEMOCHONK && nemochonk_ring)) &&
+                             params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                             cparams.draft_attn_window > 0 &&
+                             (!q4_mtp_ub_on || cparams.draft_attn_window < cparams.n_ctx_seq);
+-- 
+2.53.0
+

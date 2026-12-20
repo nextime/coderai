@@ -1281,7 +1281,7 @@ class LlamAmpereConfig(LlamaSrvConfig):
 
     tree: str = "repo"
     repo_url: str = "https://github.com/JakeATX/llamAmpere"
-    git_ref: str = "v0.8.2.3"
+    git_ref: str = "v0.9.1.2"
     # The fork is Ampere-tuned, so unlike the stock tree this does not default
     # to "whatever cards this host has": building it for an architecture its
     # author never tested is how you get plausible output instead of an error.

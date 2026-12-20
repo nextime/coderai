@@ -25,7 +25,7 @@
 #                built for one architecture must not be rented onto another card.
 #
 # Build (the script stages the fork tree first):
-#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.8.2.3 \
+#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.9.1.2 \
 #     CUDA_ARCHS=86 packaging/runpod/build_capability_image.sh llamampere
 # The staged tree lands at packaging/runpod/llamampere-src (the fork's `src/`,
 # which holds CMakeLists.txt), with coderai's carried patches applied

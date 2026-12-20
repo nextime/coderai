@@ -1,8 +1,8 @@
-From 9cd8206fe2a1e68a02539fb974485ec3ba1b6571 Mon Sep 17 00:00:00 2001
-From: Stefy Lanza <nextime@nexlab.it>
-Date: Sun, 20 Dec 2026 10:00:37 +0200
-Subject: [PATCH] mtmd : support Glimmer 1.5 vision and video (port of upstream
- b4db4ebf8, #35153)
+From 552f105e02a02de23b24472219d0a13254c504cd Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 13:22:41 +0200
+Subject: [PATCH 3/3] mtmd : support Glimmer 1.5 vision and video (port of
+ upstream b4db4ebf8, #35153)
 
 Adds the muse-glimmer-1.5 projector type: row-major ij position encoding
 for images, video with exact pt=2 temporal patch embedding and pre-shuffle
@@ -68,10 +68,10 @@ index f00b3e6b5..03a897bd9 100644
          if stem in self._MM_MLP_MAP:
              tensor_key, idx = self._MM_MLP_MAP[stem]
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 5f1db2b0a..b6cb7202b 100644
+index bf5c4a53e..9ec5f50a2 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -7887,6 +7887,7 @@ class VisionProjectorType:
+@@ -8009,6 +8009,7 @@ class VisionProjectorType:
      MIMO_AUDIO     = "mimo_audio"
      GRANITE4_VISION = "granite4_vision"
      MUSE_GLIMMER   = "muse-glimmer"
@@ -267,10 +267,10 @@ index aefe504b2..662869370 100644
          if (use_video_config) {
              cfg = mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps);
 diff --git a/tools/mtmd/mtmd-image.cpp b/tools/mtmd/mtmd-image.cpp
-index c69930f85..9ac1af561 100644
+index 58b58c3f7..241a302ed 100644
 --- a/tools/mtmd/mtmd-image.cpp
 +++ b/tools/mtmd/mtmd-image.cpp
-@@ -2145,6 +2145,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
+@@ -2214,6 +2214,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
      return output;
  }
  
@@ -320,7 +320,7 @@ index b11f001ab..7ad5b6c6b 100644
  
  // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels
 diff --git a/tools/mtmd/mtmd-impl.h b/tools/mtmd/mtmd-impl.h
-index e2157f767..33a844d3a 100644
+index f1d309279..ba35cfd2c 100644
 --- a/tools/mtmd/mtmd-impl.h
 +++ b/tools/mtmd/mtmd-impl.h
 @@ -573,6 +573,7 @@ enum projector_type {
@@ -340,10 +340,10 @@ index e2157f767..33a844d3a 100644
      { PROJECTOR_TYPE_COHERE2V,          "cohere2v"},
      { PROJECTOR_TYPE_MUSE_SPARK_AUDIO,  "muse-spark-audio"},
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index c3a7b9c41..3f7dcc61a 100644
+index 17108dfc1..1cc0532b9 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
-@@ -794,13 +794,18 @@ struct mtmd_model_loader {
+@@ -801,13 +801,18 @@ struct mtmd_model_loader {
                          hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
                      } break;
                  case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -363,7 +363,7 @@ index c3a7b9c41..3f7dcc61a 100644
                          hparams.set_limit_image_tokens(1, 4096);
                          hparams.set_warmup_n_tokens(32*32);
                      } break;
-@@ -1936,6 +1941,7 @@ struct mtmd_model_loader {
+@@ -1943,6 +1948,7 @@ struct mtmd_model_loader {
                      model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
                  } break;
              case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -371,7 +371,7 @@ index c3a7b9c41..3f7dcc61a 100644
                  {
                      // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                      model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
-@@ -3832,9 +3838,9 @@ int mtmd_model::image_max_tokens() const {
+@@ -3868,9 +3874,9 @@ int mtmd_model::image_max_tokens() const {
      return hparams.image_max_pixels / patch_area;
  }
  
@@ -383,7 +383,7 @@ index c3a7b9c41..3f7dcc61a 100644
      const auto & proj = proj_type;
      switch (proj) {
          case PROJECTOR_TYPE_QWEN2VL:
-@@ -3851,6 +3857,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+@@ -3887,6 +3893,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
          case PROJECTOR_TYPE_HUNYUANVL:
          case PROJECTOR_TYPE_YOUTUVL:
          case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -395,7 +395,7 @@ index c3a7b9c41..3f7dcc61a 100644
          case PROJECTOR_TYPE_LFM3VL:
              return (img->nx() / params.patch_size) / 2;
          case PROJECTOR_TYPE_STEP3VL:
-@@ -3868,7 +3879,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+@@ -3904,7 +3915,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
      return n_total;
  }
  
@@ -404,7 +404,7 @@ index c3a7b9c41..3f7dcc61a 100644
      const auto & params = hparams;
      const auto & proj = proj_type;
      switch (proj) {
-@@ -3886,6 +3897,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+@@ -3922,6 +3933,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
          case PROJECTOR_TYPE_HUNYUANVL:
          case PROJECTOR_TYPE_YOUTUVL:
          case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -416,7 +416,7 @@ index c3a7b9c41..3f7dcc61a 100644
          case PROJECTOR_TYPE_LFM3VL:
              return (img->ny() / params.patch_size) / 2;
          case PROJECTOR_TYPE_STEP3VL:
-@@ -3900,7 +3916,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+@@ -3936,7 +3952,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
      return 1;
  }
  
@@ -425,7 +425,7 @@ index c3a7b9c41..3f7dcc61a 100644
      const auto & params = hparams;
  
      // for models with fixed size image, the input image is already pre-processed and resized to square
-@@ -3976,6 +3992,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+@@ -4012,6 +4028,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
          case PROJECTOR_TYPE_GLM5V:
          case PROJECTOR_TYPE_YOUTUVL:
          case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -439,7 +439,7 @@ index c3a7b9c41..3f7dcc61a 100644
          case PROJECTOR_TYPE_LFM3VL:
              {
                  // dynamic size (2 conv, so double patch size)
-@@ -4301,6 +4324,7 @@ int mtmd_model::n_mmproj_embd() const {
+@@ -4337,6 +4360,7 @@ int mtmd_model::n_mmproj_embd() const {
          case PROJECTOR_TYPE_MINIMAX_M3:
              return mm_merger_fc2_b->ne[0];
          case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -447,7 +447,7 @@ index c3a7b9c41..3f7dcc61a 100644
          case PROJECTOR_TYPE_INKLING2V:
              return mm_2_w->ne[1];
          case PROJECTOR_TYPE_QWEN2VL:
-@@ -4418,6 +4442,8 @@ int mtmd_model::n_temporal_merge() const {
+@@ -4454,6 +4478,8 @@ int mtmd_model::n_temporal_merge() const {
          case PROJECTOR_TYPE_QWEN25VL:
          case PROJECTOR_TYPE_QWEN3VL:
          case PROJECTOR_TYPE_LFM3VL:
@@ -457,10 +457,10 @@ index c3a7b9c41..3f7dcc61a 100644
          case PROJECTOR_TYPE_LING3VL:
              return 2;
 diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
-index f3361dc18..d3e9c36f3 100644
+index 22a548b58..a972f2c56 100644
 --- a/tools/mtmd/mtmd-model.h
 +++ b/tools/mtmd/mtmd-model.h
-@@ -143,10 +143,14 @@ struct mtmd_hparams {
+@@ -144,10 +144,14 @@ struct mtmd_hparams {
      int32_t downsample_query_side;
      int32_t downsample_window_side;
  
@@ -478,7 +478,7 @@ index f3361dc18..d3e9c36f3 100644
  
      // audio
      int32_t n_mel_bins = 0; // whisper preprocessor
-@@ -1288,12 +1292,12 @@ struct mtmd_model {
+@@ -1289,12 +1293,12 @@ struct mtmd_model {
      // this should be equal to the embedding dimension of the text model
      int n_mmproj_embd() const;
  
@@ -495,10 +495,10 @@ index f3361dc18..d3e9c36f3 100644
      // max number of output tokens per image, -1 if not dynamic size
      int image_max_tokens() const;
 diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
-index 798d875bb..92868d69f 100644
+index 40dbf54cc..116465dbe 100644
 --- a/tools/mtmd/mtmd-subcontext.cpp
 +++ b/tools/mtmd/mtmd-subcontext.cpp
-@@ -153,6 +153,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
+@@ -157,6 +157,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
      if (model.modality == MTMD_MODALITY_VISION) {
          const int sz = hparams.warmup_image_size;
          img.set_size({sz, sz}, false, false);
@@ -508,7 +508,7 @@ index 798d875bb..92868d69f 100644
          LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
      } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
          // TODO: improve this, move to per-model impl
-@@ -814,6 +817,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+@@ -893,6 +896,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                  set_input_i32("pos_h", positions_h);
              } break;
          case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -516,7 +516,7 @@ index 798d875bb..92868d69f 100644
              {
                  const int grid_w = pos_w;            // image_size_width  / patch_size
                  const int grid_h = pos_h;            // image_size_height / patch_size
-@@ -868,13 +872,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+@@ -947,13 +951,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                  }
                  set_input_attn_mask(sp_mask);
  
@@ -538,7 +538,7 @@ index 798d875bb..92868d69f 100644
                  set_input_i32("muse_glimmer_ds_perm", dsp);
              } break;
          case PROJECTOR_TYPE_MINICPMV:
-@@ -2295,7 +2302,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+@@ -2374,7 +2381,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
      if (embeddings != nullptr) {
          // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
          const int n_tokens_out = embeddings->ne[1];
@@ -548,10 +548,10 @@ index 798d875bb..92868d69f 100644
              LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
              GGML_ABORT("Invalid number of output tokens");
 diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
-index a4388fc10..b01bcef0f 100644
+index 34e3746b0..c9fc7e0a7 100644
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
-@@ -940,9 +940,12 @@ struct mtmd_context {
+@@ -943,9 +943,12 @@ struct mtmd_context {
                      image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(models.v.get());
                  } break;
              case PROJECTOR_TYPE_MUSE_GLIMMER:
@@ -564,7 +564,7 @@ index a4388fc10..b01bcef0f 100644
                      image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(models.v.get());
                  } break;
              case PROJECTOR_TYPE_LFM3VL:
-@@ -1565,7 +1568,7 @@ struct mtmd_tokenizer {
+@@ -1568,7 +1571,7 @@ struct mtmd_tokenizer {
                              LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                          } else if (out_str) {
                              auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
@@ -573,7 +573,7 @@ index a4388fc10..b01bcef0f 100644
                              LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                          }
                      } else if (res == -1) {
-@@ -1706,7 +1709,13 @@ struct mtmd_tokenizer {
+@@ -1709,7 +1712,13 @@ struct mtmd_tokenizer {
                  return 2;
              }
  
@@ -588,7 +588,7 @@ index a4388fc10..b01bcef0f 100644
                  add_text(ctx->img_beg, true); // add image begin token
              }
              if (ctx->has_prompt_img_size) {
-@@ -1865,7 +1874,7 @@ struct mtmd_tokenizer {
+@@ -1868,7 +1877,7 @@ struct mtmd_tokenizer {
  
                  size_t n_tokens = 0;
                  for (auto & e : preproc_out.entries) {
@@ -597,7 +597,7 @@ index a4388fc10..b01bcef0f 100644
                      if (ctx->ctx_v->model.n_temporal_merge() == 2) {
                          // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                          break;
-@@ -1879,8 +1888,8 @@ struct mtmd_tokenizer {
+@@ -1882,8 +1891,8 @@ struct mtmd_tokenizer {
  
                  if (mtmd_decode_use_mrope(ctx)) {
                      // for Qwen2VL, we need this information for M-RoPE decoding positions
@@ -608,7 +608,7 @@ index a4388fc10..b01bcef0f 100644
                  } else {
                      // other models, we only need the total number of tokens
                      image_tokens->nx = n_tokens;
-@@ -1903,7 +1912,7 @@ struct mtmd_tokenizer {
+@@ -1906,7 +1915,7 @@ struct mtmd_tokenizer {
  
                  mtmd_image_f32_batch batch_f32;
                  batch_f32.is_audio = false;
@@ -617,7 +617,7 @@ index a4388fc10..b01bcef0f 100644
                  batch_f32.entries = std::move(preproc_out.entries);
                  // do NOT use preproc_out from this point on, it's moved
  
-@@ -1923,7 +1932,7 @@ struct mtmd_tokenizer {
+@@ -1926,7 +1935,7 @@ struct mtmd_tokenizer {
                  cur.entries.emplace_back(std::move(chunk));
              }
  
@@ -626,7 +626,7 @@ index a4388fc10..b01bcef0f 100644
                  add_text(ctx->img_end, true); // add image end token
              }
  
-@@ -3420,6 +3429,17 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
+@@ -3515,6 +3524,17 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
          return cfg;
      }
  
@@ -644,7 +644,7 @@ index a4388fc10..b01bcef0f 100644
      int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
      n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
      n = std::min(n, src_n_frames);
-@@ -3444,6 +3464,10 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
+@@ -3539,6 +3559,10 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
          case PROJECTOR_TYPE_QWEN3VL:
              tmpl = MTMD_VIDEO_TEMPLATE_QWEN3VL;
              break;
@@ -656,7 +656,7 @@ index a4388fc10..b01bcef0f 100644
              break;
      }
 diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
-index 66c3569d7..f75b60f8d 100644
+index 2e8603d70..4e41fe5a8 100644
 --- a/tools/mtmd/mtmd.h
 +++ b/tools/mtmd/mtmd.h
 @@ -60,10 +60,11 @@ enum mtmd_input_chunk_type {
@@ -675,6 +675,3 @@ index 66c3569d7..f75b60f8d 100644
  };
  
  // opaque types
--- 
-2.53.0
-

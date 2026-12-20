@@ -1,9 +1,17 @@
-# coderai carried patches for llamAmpere v0.8.2.3 (tag v0.8.2.3 = f1e5de7), applied in order by ../apply_llamampere_patches.sh.
-# 0001-0005: same commits as the upstream PRs (JakeATX/llamAmpere #195 quantizer workers + graceful stop, #196 MoE RAM tier).
-# 0006: Glimmer 1.5 vision/video projector, port of upstream llama.cpp b4db4ebf8 (#35153), which v0.8.2.3 predates.
-0001-amp-quant-AMP_WORKER-i-N-splits-the-tensor-encoding-.patch
-0002-amp-quant-stop-after-the-current-tensor-on-SIGINT-SI.patch
-0003-moe-hot-expert-RAM-tier-moe-ram-mib.patch
-0004-moe-RAM-tier-cold-experts-read-with-O_DIRECT-in-the-.patch
-0005-ggml-cuda-host-reader-for-host-to-device-copies-from.patch
-0006-mtmd-support-Glimmer-1.5-vision-and-video-port-of-up.patch
+# coderai carried patches for llamAmpere v0.9.1.2 (tag v0.9.1.2 = b28b4a089), applied in order by ../apply_llamampere_patches.sh.
+# The former 0001-0004 (AMP_WORKER quantizer workers + graceful stop, MoE RAM tier --moe-ram-mib, O_DIRECT cold reads)
+# are upstream in v0.9.1.2 (reworked, JakeATX/llamAmpere #195/#196). The former 0005 (ggml-cuda host reader) is dropped:
+# v0.9.1.2's scheduler expert-copy hook (llama_context::sched_copy_experts) already reads RAM-tier experts with O_DIRECT.
+# 0001: DeepSeek V4.1 B1 layer-major prompt prefill + RAM-tier admission (squash of branch ds41-b1).
+# 0002: Mistral 5 Nano / NemoChonk port (upstream llama.cpp #35028, #35052) + MoE cache tricks (squash of branch nano-chonk).
+# 0003: Glimmer 1.5 vision/video projector, port of upstream llama.cpp b4db4ebf8 (#35153).
+# 0004: opt-in (LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM=1) layer_inp_dev VRAM headroom scaled to the buffer on 24 GB-class cards (a DFlash drafter's 65 MiB device buffer was refused, 8K prefill 1242 -> ~1420 tok/s on Muse Glimmer 1.5).
+# 0005-0008: Mistral 5 Nano at 1M (branch nano-1m): the MTP drafter takes the position jump after an image; LLAMA_UB_KV_BOUND with an MTP drafter + LLAMA_UB_BOUND_GUARD_CALLS (prompt ubatch no longer sized over the whole 1M KV); the Nano streamer reserve follows LLAMA_UB_FIT_ROWS; LLAMA_NEMOCHONK_DRAFT_RING=1.
+0001-deepseek41-B1-layer-major-prompt-prefill-RAM-tier-ad.patch
+0002-nemochonk-Mistral-5-Nano-NemoChonk-port-MoE-cache-tr.patch
+0003-mtmd-support-Glimmer-1.5-vision-and-video-port-of-up.patch
+0004-layer_inp_dev-opt-in-VRAM-headroom-scaled-to-the-buf.patch
+0005-mtmd-draft-mtp-the-drafter-s-cache-takes-the-positio.patch
+0006-ub-bound-also-with-an-MTP-drafter-sharing-the-comput.patch
+0007-nemochonk-qwen4exp-streamer-the-boot-reserve-follows.patch
+0008-nemochonk-MTP-drafter-opt-in-draft-window-ring-LLAMA.patch

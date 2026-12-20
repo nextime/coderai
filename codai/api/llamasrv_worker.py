@@ -326,8 +326,8 @@ def _fetch_repo_tree(cfg, dest: Path, tail) -> Path:
     return dest
 
 
-#: coderai's carried llamAmpere patches (MoE RAM tier, quantizer workers, the Glimmer 1.5
-#: projector, ...) and the script that applies them -- the same series the OCI image and the
+#: coderai's carried llamAmpere patches (DeepSeek V4.1 layer-major prefill, the Mistral 5
+#: Nano port, the Glimmer 1.5 projector, ...) and the script that applies them -- the same series the OCI image and the
 #: pod image apply to their clones, so a binary built here is the binary they bake.
 _LLAMAMPERE_PATCHER = (Path(__file__).resolve().parents[2]
                        / "packaging" / "runpod" / "apply_llamampere_patches.sh")
@@ -354,8 +354,8 @@ def apply_carried_patches(cfg, src: Path, tail=None) -> bool:
     if ref != pinned.git_ref or url.removesuffix(".git") != pinned.repo_url.rstrip("/"):
         print(f"[llamampere] WARNING: {url or '?'} at {ref or '(no ref)'} is not the release "
               f"coderai's carried patches are written for ({pinned.git_ref}), so they are "
-              "NOT applied: this build has no MoE RAM tier and none of the other carried "
-              "changes (packaging/runpod/llamampere-patches).", flush=True)
+              "NOT applied: this build has none of the carried changes (DeepSeek V4.1 "
+              "layer-major prefill, the Mistral 5 Nano port, the Glimmer 1.5 projector) (packaging/runpod/llamampere-patches).", flush=True)
         return False
     if not _LLAMAMPERE_PATCHER.is_file():
         raise RuntimeError(
@@ -917,7 +917,7 @@ def ensure_service(cfg, model_file: Optional[str] = None,
         # The working directory must EXIST. `_install_dir` is the source/build
         # tree, which is absent in a capability image: the binary was compiled in
         # at build time and no tree was ever cloned, so cwd'ing there is a fatal
-        # FileNotFoundError ("No such file or directory: .../llamAmpere-v0.8.2.3").
+        # FileNotFoundError ("No such file or directory: .../llamAmpere-v0.9.1.2").
         # When the binary came from the env (baked), run from its own directory,
         # which always exists; fall back to the tree only when it is really there.
         _tree_dir = _install_dir(cfg)

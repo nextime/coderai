@@ -8,7 +8,7 @@
 # lacks: the `spark2_5` model graph (Spark-X2.5 / rizzo-flow decision models) and
 # the SJ-KVaRN `sjkvarn*` KV caches every local `llamampere` entry already uses.
 # Build it (one CUDA arch per tag, like a tuned llamasrv fork):
-#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.8.2.3 \
+#   CODERAI_LLAMAMPERE_DIR=$HOME/.coderai/llamasrv/llamAmpere-v0.9.1.2 \
 #     CUDA_ARCHS=86 packaging/runpod/build_capability_image.sh llamampere
 nvidia-cuda-runtime-cu12==12.8.90
 nvidia-cublas-cu12==12.8.4.1

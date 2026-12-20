@@ -1,0 +1,131 @@
+From ada9ec211c95408b0ae7ca4ce5dc2a19cd445b9a Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 17:51:03 +0200
+Subject: [PATCH 5/8] mtmd + draft-mtp: the drafter's cache takes the position
+ jump an image leaves
+
+The MTP drafter's process_range() leaves an image batch out of its own draft cache. On a plain-RoPE
+target (NemoChonk / Mistral 5 Nano) the first text batch after the image then starts past the last
+stored position, and llama_batch_allocr::init refused it (inconsistent sequence positions), so every
+image request with --spec-type draft-mtp failed with HTTP 500.
+
+New llama_set_pos_jump_ok(ctx, ok): the batch allocator accepts a forward jump at a batch start
+(positions must still increase). The MTP state sets it on a draft context with its own memory; the
+image span stays a gap in the draft cache, as on M-RoPE targets. Default off elsewhere; batches with
+consecutive positions are unchanged.
+---
+ common/speculative.cpp | 5 +++++
+ include/llama.h        | 5 +++++
+ src/llama-batch.cpp    | 7 ++++++-
+ src/llama-batch.h      | 4 ++++
+ src/llama-context.cpp  | 8 ++++++++
+ src/llama-context.h    | 2 ++
+ 6 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1bde22690..18035864b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3860,6 +3860,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+ 
+         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
++        if (!is_mem_shared) {
++            // process_range() leaves an image batch out of the draft cache: the text after it continues at the
++            // target's positions, past the gap (an M-RoPE draft context accepts the jump already)
++            llama_set_pos_jump_ok(ctx_dft, true);
++        }
+         same_position_draft = is_mem_shared && llama_model_uses_shared_position_draft(llama_get_model(ctx_dft));
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+         chain_graph   = !is_mem_shared && !chain_heads && chain_enabled &&
+diff --git a/include/llama.h b/include/llama.h
+index 07e06bbe3..91e265f65 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1666,6 +1666,11 @@ extern "C" {
+     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
+     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+ 
++    // A drafter context that never receives the media (image/audio) rows of a prompt: let a batch start past the
++    // last stored position of its sequence (the media span stays a gap in its cache). Positions must still increase.
++    // Default false: positions must stay consecutive (Y = X + 1), as before. M-RoPE contexts already allow the jump.
++    LLAMA_API void llama_set_pos_jump_ok(struct llama_context * ctx, bool ok);
++
+     // Select which appended NextN block the DECODER_MTP graph runs (offset past
+     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
+     // chain multiple trained NextN heads. Default 0 (first head).
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 547e508dc..787ffbee0 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -445,7 +445,12 @@ bool llama_batch_allocr::init(
+                 bool ok = true;
+ 
+                 if (seq_pos_min(s) != p0 + 1) {
+-                    ok = false;
++                    // a drafter that skipped a media span (llama_set_pos_jump_ok) continues past the gap
++                    ok = pos_jump_ok && seq_pos_min(s) > p0 + 1;
++                    if (ok) {
++                        LLAMA_LOG_DEBUG("%s: seq %d continues at %d past a gap after %d (media span not in this cache)\n",
++                                __func__, s, seq_pos_min(s), p0);
++                    }
+                 }
+ 
+                 if (!ok) {
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index 3377f544c..f2a317ec1 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -215,6 +215,9 @@ public:
+     // memory whose per-ubatch state follows the cell of the ubatch start, e.g. the SJ-KVaRN sealed end)
+     void set_split_pos_grid(uint32_t grid) { split_pos_grid = grid; }
+ 
++    // llama_set_pos_jump_ok: a text batch may start past the stored max (a media span left out of this cache)
++    void set_pos_jump_ok(bool ok) { pos_jump_ok = ok; }
++
+     // LLAMA_VERIFY_RAGGED: split_equal may take every sequence set's remaining rows as one ragged ubatch when they all
+     // fit (llama_verify_ragged_fits) and differ; 0 = off (default)
+     void set_split_ragged(uint32_t rows_max, uint32_t total_max) { ragged_rows_max = rows_max; ragged_total_max = total_max; }
+@@ -259,6 +262,7 @@ private:
+     void clear();
+ 
+     uint32_t split_pos_grid = 0;
++    bool     pos_jump_ok    = false;
+     uint32_t split_cut      = 0;
+ 
+     uint32_t ragged_rows_max  = 0;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c827a3a37..73db157b2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -22310,6 +22310,14 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
+     ctx->set_embeddings_nextn(value, masked);
+ }
+ 
++void llama_set_pos_jump_ok(llama_context * ctx, bool ok) {
++    ctx->set_pos_jump_ok(ok);
++}
++
++void llama_context::set_pos_jump_ok(bool ok) {
++    balloc->set_pos_jump_ok(ok);
++}
++
+ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
+     return ctx->set_embeddings_nextn_dev(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 896a2d1fe..748b3f17f 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -238,6 +238,8 @@ struct llama_context {
+     int32_t set_loop_passes(int32_t n_passes);
+     int32_t get_loop_passes() const;
+     void set_embeddings_nextn(bool value, bool masked);
++    // a drafter context that leaves media rows out: accept a forward position jump at a batch start
++    void set_pos_jump_ok(bool ok);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+-- 
+2.53.0
+

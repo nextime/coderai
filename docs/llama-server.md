@@ -271,7 +271,7 @@ question nobody has.
   "llamasrv":      { "enabled": true, "tree": "bindings" },
   "llamampere": { "enabled": true, "tree": "repo",
                      "repo_url": "https://github.com/JakeATX/llamAmpere",
-                     "git_ref": "v0.8.2.3", "cuda_architectures": "86" }
+                     "git_ref": "v0.9.1.2", "cuda_architectures": "86" }
 }
 ```
 ```json
@@ -302,7 +302,7 @@ model, exactly** — the engine builds the unlooped graph and loads none of the 
 Only llamAmpere implements it, so it is engine-gated: a model with looping enabled on any
 other engine (stock `llamasrv`, the in-process path, vLLM, a managed MoE engine, a remote
 `service_url`) is **refused** — at save with a 400 the models page shows, and at load —
-rather than served unlooped. The pinned release (`v0.8.2.3`) has loop support and ships
+rather than served unlooped. The pinned release (`v0.9.1.2`) has loop support and ships
 the loop converters used below.
 
 ```json
@@ -376,9 +376,11 @@ why not, what the file says), `POST /admin/api/models/loop {"model", "loop"}` (v
 
 The `llamampere` engine is not the bare fork release: coderai carries a patch series on top
 of `git_ref` (`packaging/runpod/llamampere-patches/series`, applied by
-`packaging/runpod/apply_llamampere_patches.sh`) -- the quantizer workers and graceful stop,
-the MoE RAM tier below, and the Glimmer 1.5 vision/video projector ported from llama.cpp,
-which the release predates. Every build applies the same series: the OCI image, the pod
+`packaging/runpod/apply_llamampere_patches.sh`) -- DeepSeek V4.1's layer-major prompt
+prefill with RAM-tier admission (`LLAMA_B1_*`), the Mistral 5 Nano (NemoChonk) port with its
+MoE cache options, and the Glimmer 1.5 vision/video projector ported from llama.cpp, which
+the release predates. The quantizer workers, graceful stop and the MoE RAM tier below were
+carried until v0.8.2.3 and are in the fork itself since v0.9.1.2. Every build applies the same series: the OCI image, the pod
 image, and the local auto-build, which patches its `src` after the fetch and before cmake.
 The script is idempotent and brings a tree that carries only the first patches of the
 series (patched by an older coderai) up to the rest; a patch that does not apply stops the
@@ -444,7 +446,7 @@ the app overlay cannot refresh.
 |---|---|---|
 | `BUILD_LLAMAMPERE` | `1` | compile the fork at all |
 | `LLAMAMPERE_REPO` | `https://github.com/JakeATX/llamAmpere` | which fork |
-| `LLAMAMPERE_REF` | `v0.8.2.3` | the pinned tag — never a branch |
+| `LLAMAMPERE_REF` | `v0.9.1.2` | the pinned tag — never a branch |
 | `LLAMAMPERE_ARCHS` | `86` | baked SASS targets |
 
 Two things about a baked binary are worth being blunt about.
@@ -469,7 +471,7 @@ matches the image (same Ubuntu, glibc and CUDA) and drop it at the path the work
 from the config, `~/.coderai/llamasrv/<repo>-<ref>/build/bin/llama-server`:
 
 ```bash
-REF=v0.8.2.3
+REF=v0.9.1.2
 DIR=~/.coderai/llamasrv/llamAmpere-$REF
 git clone --depth 1 --branch $REF https://github.com/JakeATX/llamAmpere $DIR/src
 docker run --rm -v $DIR:/work nvidia/cuda:12.6.3-devel-ubuntu24.04 bash -c '

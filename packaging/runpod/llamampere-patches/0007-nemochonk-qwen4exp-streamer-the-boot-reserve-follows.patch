@@ -1,0 +1,32 @@
+From 0d757a1c464f9c336b3b7f5e1edfe766aa17b26d Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 18:48:54 +0200
+Subject: [PATCH 7/8] nemochonk/qwen4exp streamer: the boot reserve follows
+ LLAMA_UB_FIT_ROWS
+
+The prompt expert streamer fixed the boot (and memory-fit) reserve at 512 rows. At a 1M context
+that reserve's indexer scores over the whole cache cost ~3 GB that decode never uses, and the MoE
+cache had to give them up. It now takes LLAMA_UB_FIT_ROWS (default 512, so unchanged unless set),
+as the ladder path already did.
+---
+ src/llama-context.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3e04e0d34..2bf086c67 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3181,7 +3181,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
+                 !((model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) && moe_cache == nullptr);
+         if (ink_rows_cap) {
+             if (sched_reserve_tokens == 0) {
+-                sched_reserve_tokens = 512;
++                // LLAMA_UB_FIT_ROWS (default 512) as on the ladder path: at a long context the boot reserve's
++                // [n_kv x rows] indexer scores dominate, and decode never needs more than a few rows
++                sched_reserve_tokens = std::min(cparams.n_ubatch, llama_ub_fit_rows_cfg());
+             }
+             // without the streamer, prompt ubatches stay at 512 rows (the MoE cache batch cap), as with -ub 512
+             if (llama_ink_stream::wanted(model) && !model.no_alloc()) {
+-- 
+2.53.0
+

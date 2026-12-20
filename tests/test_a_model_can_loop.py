@@ -675,7 +675,7 @@ def test_the_pod_image_applies_the_carried_patches():
 
 
 def test_the_series_carries_the_glimmer_15_projector():
-    """Muse Glimmer 1.5's projector is not in v0.8.2.3: a rebuild without the port
+    """Muse Glimmer 1.5's projector is not in v0.8.2.3 nor v0.9.1.2: a rebuild without the port
     refuses its mmproj ("unknown projector type")."""
     series = ROOT / "packaging" / "runpod" / "llamampere-patches" / "series"
     names = [l.strip() for l in series.read_text().splitlines()
@@ -684,6 +684,19 @@ def test_the_series_carries_the_glimmer_15_projector():
     assert glimmer, names
     text = (series.parent / glimmer[0]).read_text()
     assert "MUSE_GLIMMER_1_5" in text
+
+
+def test_the_series_carries_the_nano_port_and_the_deepseek_prefill():
+    """v0.9.1.2 has neither Mistral 5 Nano (NemoChonk: "unknown model architecture") nor
+    DeepSeek V4.1's layer-major prompt prefill (the LLAMA_B1_* settings do nothing)."""
+    series = ROOT / "packaging" / "runpod" / "llamampere-patches" / "series"
+    names = [l.strip() for l in series.read_text().splitlines()
+             if l.strip() and not l.lstrip().startswith("#")]
+    text = "".join((series.parent / n).read_text() for n in names)
+    assert "LLM_ARCH_NEMOCHONK" in text
+    assert "LLAMA_B1_TIER_ADMIT" in text
+    # the former carried 0001-0005 are in the release (or obsolete): never re-applied over it
+    assert not any("host-reader" in n or "AMP_WORKER" in n or "moe-ram-mib" in n for n in names)
 
 
 def test_the_local_build_applies_the_carried_patches(monkeypatch, tmp_path):
@@ -763,7 +776,7 @@ def test_one_llamampere_release_everywhere():
     import subprocess
     from codai.config import LlamAmpereConfig
     ref = LlamAmpereConfig().git_ref
-    assert ref == "v0.8.2.3"
+    assert ref == "v0.9.1.2"
     hits = subprocess.run(["git", "grep", "-n", "0\\.6\\.4", "--", ".", ":!third_party"],
                           cwd=ROOT, capture_output=True, text=True).stdout
     assert not hits.strip(), hits

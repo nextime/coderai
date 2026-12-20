@@ -313,7 +313,7 @@ SAGEATTENTION_ARCH="${SAGEATTENTION_ARCH:-8.6}"
 # runtime -- override it when targeting a card other than 8.6 (sm_86).
 BUILD_LLAMAMPERE="${BUILD_LLAMAMPERE:-1}"
 LLAMAMPERE_REPO="${LLAMAMPERE_REPO:-https://github.com/JakeATX/llamAmpere}"
-LLAMAMPERE_REF="${LLAMAMPERE_REF:-v0.8.2.3}"
+LLAMAMPERE_REF="${LLAMAMPERE_REF:-v0.9.1.2}"
 LLAMAMPERE_ARCHS="${LLAMAMPERE_ARCHS:-86}"
 
 write_build_manifest() {

@@ -103,7 +103,7 @@ fi
 if [[ "$PROFILE" == "llamampere" ]]; then
     # Default: where the local `llamampere` engine builds the pinned release
     # (codai/api/llamasrv_worker.default_install_dir()/<repo>-<git_ref>).
-    FORK_DIR="${CODERAI_LLAMAMPERE_DIR:-${CODERAI_LLAMASRV_DIR:-$HOME/.coderai/llamasrv}/llamAmpere-v0.8.2.3}"
+    FORK_DIR="${CODERAI_LLAMAMPERE_DIR:-${CODERAI_LLAMASRV_DIR:-$HOME/.coderai/llamasrv}/llamAmpere-v0.9.1.2}"
     SRC_ROOT="$FORK_DIR/src"
     DST=packaging/runpod/llamampere-src
     if [[ ! -f "$SRC_ROOT/CMakeLists.txt" ]]; then

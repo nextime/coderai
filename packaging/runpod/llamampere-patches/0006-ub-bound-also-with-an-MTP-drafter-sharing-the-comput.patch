@@ -1,0 +1,47 @@
+From 38d88e4fb86d2f42b2c3dff7a9c9a6558e8637be Mon Sep 17 00:00:00 2001
+From: "Stefy Lanza (nextime / spora )" <nextime@nexlab.it>
+Date: Sun, 20 Dec 2026 18:01:13 +0200
+Subject: [PATCH 6/8] ub bound: also with an MTP drafter sharing the compute;
+ guard calls configurable
+
+LLAMA_UB_KV_BOUND=1 sizes a prompt reserve above the fit rows over the used cells plus the prompt
+instead of the whole cache. It was off whenever a helper context shared the compute buffers, so with
+an MTP drafter every prompt reserve was sized over the whole context: at 1M context the indexer's
+[n_kv x rows] scores made 12288 rows need 84.8 GB and the prompt ran in 1536-row ubatches.
+
+An MTP compute peer no longer disables the bound: its own reserve grows the shared buffer when it
+needs more (donor regrow) and every call re-checks the bound. LLAMA_UB_BOUND_GUARD_CALLS (default 8)
+sets how many later batches of the same prompt the bound covers; 0 = this call only.
+---
+ src/llama-context.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 73db157b2..3e04e0d34 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -11870,10 +11870,19 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
+     // Not with a helper sharing the compute or another KV scratch user (the same conditions as the loan).
+     ub_bound_next_cache = nullptr;
+     ub_bound_next = 0;
+-    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && compute_peer == nullptr &&
++    // An MTP drafter sharing the compute buffers (compute_peer of type MTP) does not stop the bound: its own reserve
++    // grows the shared buffer when it needs more (ggml_gallocr donor regrow), and every call re-checks the bound.
++    // LLAMA_UB_BOUND_GUARD_CALLS (default 8) = later calls of the same prompt the bound also covers; 0 = this call only
++    // (a long prompt sent in one batch: the bound is the used cells + this call, re-reserved if a later call needs more).
++    const bool peer_is_mtp = compute_peer != nullptr && compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
++    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && (compute_peer == nullptr || peer_is_mtp) &&
+             mtp_scratch_clients.empty() && !mtp_scratch_active && b1_kv_backend == nullptr && !b1) {
+         if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
+-            const uint64_t guard = (uint64_t) n_tokens + 8ull * std::max(cparams.n_ubatch, cparams.n_batch);
++            static const uint64_t guard_calls = [] {
++                const char * e = getenv("LLAMA_UB_BOUND_GUARD_CALLS");
++                return e && e[0] ? (uint64_t) strtoull(e, nullptr, 10) : 8ull;
++            }();
++            const uint64_t guard = (uint64_t) n_tokens + guard_calls * std::max(cparams.n_ubatch, cparams.n_batch);
+             const uint32_t cells = kv->reserve_cells((uint32_t) std::min<uint64_t>(guard, UINT32_MAX - 1024));
+             if (cells < kv->get_size()) {
+                 ub_bound_next_cache = kv;
+-- 
+2.53.0
+
