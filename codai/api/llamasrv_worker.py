@@ -563,7 +563,25 @@ def _memory_group(cfg, svc_key: str):
     engine = engine_key(cfg)
     base = os.path.basename(str(svc_key or "model"))
     slug = "".join(c if c.isalnum() or c in "._-" else "-" for c in base)[:80].strip("-") or "model"
-    return engine_cgroup.for_launch(cfg, engine, f"{engine}-{slug}")
+    least, why = _least_ram_gib(cfg, svc_key)
+    return engine_cgroup.for_launch(cfg, engine, f"{engine}-{slug}",
+                                    min_gib=least, min_why=why)
+
+
+def _least_ram_gib(cfg, svc_key: str):
+    """``(GiB, why)``: the smallest memory group the server can run in, from
+    ``ram_cgroup_min_gb`` or what it pins plus its overhead; 0 = no minimum."""
+    from codai.models import engine_cgroup, llama_ram
+    own = engine_cgroup._gib_setting(cfg, "ram_cgroup_min_gb", 0.0, engine_key(cfg))
+    if own:
+        return own, f"ram_cgroup_min_gb is {own:g} GiB"
+    # The key is "<engine>::<model file>" (resolve_service_key).
+    pinned, what = llama_ram.pinned_host_bytes(
+        str(svc_key).split("::", 1)[-1], getattr(cfg, "extra_args", ""), getattr(cfg, "ram_tier", "off"))
+    if not pinned:
+        return 0.0, ""
+    return (round(pinned / llama_ram.GiB + llama_ram.OVERHEAD_GIB, 2),
+            f"{what} + {llama_ram.OVERHEAD_GIB:g} GiB to run in")
 
 
 #: A cache or speculative type of "auto": pass no flag, let the engine decide.

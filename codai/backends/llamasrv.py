@@ -431,5 +431,6 @@ _LLAMASRV_FIELDS = (
     "cache_type_v", "spec_type", "spec_draft_n_max", "extra_args", "extra_env",
     "ready_timeout_s", "rope_scaling",
     "ram_tier", "ram_tier_headroom_mib", "ram_tier_reserve_mib",
-    "ram_cgroup", "ram_keep_gb", "ram_cgroup_gb", "ram_cgroup_high_margin_gb",
+    "ram_cgroup", "ram_keep_gb", "ram_cgroup_gb", "ram_cgroup_min_gb",
+    "ram_cgroup_high_margin_gb",
 )

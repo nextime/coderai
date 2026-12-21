@@ -215,15 +215,30 @@ def coderai_anon_gib() -> Optional[float]:
     return None
 
 
-def for_launch(cfg, engine: str, name: str, default: str = "off") -> Tuple[Optional[Path], str]:
+def for_launch(cfg, engine: str, name: str, default: str = "off",
+               min_gib: float = 0.0, min_why: str = "") -> Tuple[Optional[Path], str]:
     """The group a launch of ``name`` should start in, and a line saying why;
-    ``(None, "")`` when the engine runs outside one."""
+    ``(None, "")`` when the engine runs outside one.
+
+    ``min_gib``: the least the engine can run in. A share of the RAM free right
+    now that is smaller is refused (:class:`HostRamExhausted`, a 503 the client
+    can retry) rather than launched into: it would thrash and be OOM-killed. A
+    size fixed by ``ram_cgroup_gb`` is the admin's choice and is not judged."""
     if not wanted(cfg, engine, default):
         return None, ""
     limit = limit_gib(cfg, engine)
     if limit is None or limit < 2:
         raise RuntimeError(f"{engine}: only {limit} GiB would be left for it after the "
                            f"{keep_gib(cfg, engine)} GiB reserve")
+    if min_gib and limit < min_gib and not _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine):
+        from codai.models.host_ram import Budget, HostRamExhausted, Need
+        gb = GiB / 1e9
+        raise HostRamExhausted(
+            name, Need(round(min_gib * gb, 2), "declared", min_why or f"{min_gib:.1f} GiB"),
+            Budget(round(limit * gb, 2), "kernel",
+                   f"the {limit:g} GiB memory group it would get now, after the "
+                   f"{keep_gib(cfg, engine):g} GiB reserve"),
+            "Retry when other programs on the host have released RAM.")
     margin = high_margin_bytes(cfg, engine)
     grp = prepare(name, int(limit * GiB), high_margin=margin)
     how = ("fixed by ram_cgroup_gb" if _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)

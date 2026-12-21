@@ -7844,6 +7844,15 @@ class MultiModelManager:
         # Per-layer token lookup tables (PLE / Engram) are read row by row from
         # the mapped file on the CPU: page cache, like the streamed experts.
         non_expert_gb = max(0, total_b - expert_b - lookup_b) / 1e9
+        # Experts loaded into RAM (mmap off) stay there: a need, not page cache.
+        from codai.models.llama_ram import pinned_host_bytes
+        pinned_b, pinned_txt = pinned_host_bytes(
+            path, self._engine_setting(backend, ent, "extra_args"), tier)
+        streams = f"{expert_b / 1e9:.1f} GB of experts"
+        if pinned_b:
+            tier_gb, tier_txt = pinned_b / 1e9, pinned_txt
+            if pinned_b == expert_b:
+                streams = "no experts"
         try:
             free_vram = float(self._get_free_vram_gb(exclude_key=model_key) or 0.0)
         except TypeError:
@@ -7856,7 +7865,7 @@ class MultiModelManager:
             round(need, 2), "declared",
             f"{tier_txt} + {spill_gb:.1f} GB of {non_expert_gb:.1f} GB non-expert "
             f"weights that do not fit the free VRAM + {host_ram.STAGING_GB:g} GB "
-            f"staging; {expert_b / 1e9:.1f} GB of experts"
+            f"staging; {streams}"
             + (f" and {lookup_b / 1e9:.1f} GB of per-layer token tables"
                if lookup_b else "") + " stream from disk")
 

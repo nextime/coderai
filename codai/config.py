@@ -1204,6 +1204,11 @@ class LlamaSrvConfig:
     ram_keep_gb: str = "auto"
     # A fixed group size in GiB (0 = the RAM available at launch minus ram_keep_gb).
     ram_cgroup_gb: float = 0.0
+    # The smallest group the server may start in, in GiB: a load is refused (503,
+    # retryable) while the RAM free gives it less, instead of thrashing. 0 = what
+    # the launch pins (RAM tier, or experts loaded with mmap off) plus 6 GiB. Not
+    # applied to a fixed ram_cgroup_gb.
+    ram_cgroup_min_gb: float = 0.0
     # memory.high below memory.max, in GiB (0 = equal, no throttling band); see
     # the same setting on Strata.
     ram_cgroup_high_margin_gb: float = 0.5
