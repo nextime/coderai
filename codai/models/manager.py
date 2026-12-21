@@ -7824,10 +7824,10 @@ class MultiModelManager:
         if not path:
             return None
         try:
-            from codai.backends.gguf_mtp import expert_split
-            total_b, expert_b = expert_split(path)
+            from codai.backends.gguf_mtp import layout_split
+            total_b, expert_b, lookup_b = layout_split(path)
         except Exception:
-            total_b, expert_b = 0, 0
+            total_b, expert_b, lookup_b = 0, 0, 0
         if total_b <= 0:
             return None
         tier = str(self._engine_setting(backend, ent, "ram_tier") or "off").strip().lower()
@@ -7841,7 +7841,9 @@ class MultiModelManager:
                 tier_gb = 0.0
         elif tier == "auto":
             tier_txt = "an auto-sized RAM tier (fits what is free)"
-        non_expert_gb = (total_b - expert_b) / 1e9
+        # Per-layer token lookup tables (PLE / Engram) are read row by row from
+        # the mapped file on the CPU: page cache, like the streamed experts.
+        non_expert_gb = max(0, total_b - expert_b - lookup_b) / 1e9
         try:
             free_vram = float(self._get_free_vram_gb(exclude_key=model_key) or 0.0)
         except TypeError:
@@ -7854,7 +7856,9 @@ class MultiModelManager:
             round(need, 2), "declared",
             f"{tier_txt} + {spill_gb:.1f} GB of {non_expert_gb:.1f} GB non-expert "
             f"weights that do not fit the free VRAM + {host_ram.STAGING_GB:g} GB "
-            f"staging; {expert_b / 1e9:.1f} GB of experts stream from disk")
+            f"staging; {expert_b / 1e9:.1f} GB of experts"
+            + (f" and {lookup_b / 1e9:.1f} GB of per-layer token tables"
+               if lookup_b else "") + " stream from disk")
 
     def _self_sized_verdict(self, cfg: dict, model_key: str, resolved_name=None,
                             requested_id=None):

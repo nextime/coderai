@@ -100,14 +100,15 @@ def read_layout(path) -> dict:
                     nextn = int(val)
             blocks = set()
             types: dict = {}
-            offsets = []                                        # (offset, is_expert)
+            offsets = []                                        # (offset, kind)
             for _ in range(n_tensors):
                 name = _read_str(f)
                 n_dims = struct.unpack('<I', f.read(4))[0]
                 f.read(8 * n_dims)                              # dims
                 ttype = struct.unpack('<I', f.read(4))[0]       # ggml type
                 off = struct.unpack('<Q', f.read(8))[0]         # offset
-                offsets.append((off, '_exps' in name))
+                offsets.append((off, 'e' if '_exps' in name
+                                else 'l' if _is_lookup_table(name) else ''))
                 types[ttype] = types.get(ttype, 0) + 1
                 if name.startswith('blk.'):
                     part = name.split('.', 2)[1]
@@ -115,22 +116,26 @@ def read_layout(path) -> dict:
                         blocks.add(int(part))
             # Tensor byte sizes from the offsets (each tensor runs to the next
             # one; the last to the end of the file): how much of the file is
-            # routed-expert weights (``*_exps``) and how much everything else.
+            # routed-expert weights (``*_exps``), how much per-layer token
+            # lookup tables (see _is_lookup_table) and how much everything else.
             import os as _os
             data_start = f.tell()
             data_start += (-data_start) % alignment
             file_end = _os.fstat(f.fileno()).st_size
-            tensor_bytes = expert_bytes = 0
+            tensor_bytes = expert_bytes = lookup_bytes = 0
             ordered = sorted(offsets)
-            for i, (off, is_exp) in enumerate(ordered):
+            for i, (off, kind) in enumerate(ordered):
                 nxt = ordered[i + 1][0] if i + 1 < len(ordered) else file_end - data_start
                 size = max(0, nxt - off)
                 tensor_bytes += size
-                if is_exp:
+                if kind == 'e':
                     expert_bytes += size
+                elif kind == 'l':
+                    lookup_bytes += size
             out = {
                 'tensor_bytes': tensor_bytes,
                 'expert_bytes': expert_bytes,
+                'lookup_bytes': lookup_bytes,
                 'arch': arch,
                 'block_count': block_count,
                 'nextn': nextn,
@@ -149,29 +154,52 @@ def read_layout(path) -> dict:
     return out
 
 
-def expert_split(path):
-    """``(total_bytes, expert_bytes)`` of a GGUF's tensors, summed over every
-    shard of a split file (``-00001-of-0000N.gguf``); ``(0, 0)`` when the header
-    cannot be read. ``expert_bytes`` is the routed-expert weights (``*_exps``)
-    an MoE engine streams or tiers on the host; the rest is what it keeps on the
-    GPU."""
-    import os as _os
+def _is_lookup_table(name: str) -> bool:
+    """A per-layer token lookup table (``per_layer_token_embd``: Gemma 3n PLE,
+    DeepSeek V4.x Engram). llama.cpp gathers only the rows of the tokens in the
+    batch, on the CPU, straight from the memory-mapped file: the table is
+    neither offloaded to the GPU nor pinned, so like streamed experts it is
+    reclaimable page cache, not a host-RAM need -- even when it is most of the
+    file (84 of 223 GB in DeepSeek V4.1 Flash IQ2_XXS-Engram)."""
+    return name.startswith('per_layer_token_embd')
+
+
+def _shard_paths(path):
     import re as _re
-    if not path:
-        return 0, 0
     paths = [path]
     m = _re.search(r"-(\d{5})-of-(\d{5})\.gguf$", str(path))
     if m:
         n = int(m.group(2))
         stem = str(path)[:m.start()]
         paths = [f"{stem}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
-    total = experts = 0
-    for p in paths:
+    return paths
+
+
+def layout_split(path):
+    """``(total_bytes, expert_bytes, lookup_bytes)`` of a GGUF's tensors,
+    summed over every shard of a split file (``-00001-of-0000N.gguf``);
+    zeros when the header cannot be read. ``expert_bytes`` is the routed-expert
+    weights (``*_exps``) an MoE engine streams or tiers on the host;
+    ``lookup_bytes`` the per-layer token lookup tables read from the mapped
+    file (:func:`_is_lookup_table`); the rest is what it keeps on the GPU."""
+    import os as _os
+    if not path:
+        return 0, 0, 0
+    total = experts = lookups = 0
+    for p in _shard_paths(path):
         if not _os.path.isfile(p):
             continue
         lay = read_layout(p) or {}
         total += int(lay.get('tensor_bytes') or 0)
         experts += int(lay.get('expert_bytes') or 0)
+        lookups += int(lay.get('lookup_bytes') or 0)
+    return total, experts, lookups
+
+
+def expert_split(path):
+    """``(total_bytes, expert_bytes)``: :func:`layout_split` without the
+    lookup tables."""
+    total, experts, _ = layout_split(path)
     return total, experts
 
 

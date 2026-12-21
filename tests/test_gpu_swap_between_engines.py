@@ -608,6 +608,32 @@ def moe_file(tmp_path):
     return str(p)
 
 
+@pytest.fixture
+def lookup_file(tmp_path):
+    """3 GB of experts, 5 GB of per-layer token tables (DeepSeek V4.x Engram /
+    Gemma 3n PLE) and 1 GB of everything else (as a sparse file)."""
+    p = tmp_path / "engram.gguf"
+
+    def s(x):
+        b = x.encode()
+        return struct.pack("<Q", len(b)) + b
+    tensors = [("blk.0.ffn_up_exps.weight", 3 * GB), ("per_layer_token_embd.weight", 5 * GB),
+               ("blk.0.attn_q.weight", 1 * GB)]
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 3) + struct.pack("<Q", 0)
+    off = 0
+    idx = b""
+    for name, n in tensors:
+        idx += s(name) + struct.pack("<I", 1) + struct.pack("<Q", n) \
+            + struct.pack("<I", 0) + struct.pack("<Q", off)
+        off += n
+    body = head + idx
+    body += b"\0" * ((-len(body)) % 32)
+    with open(p, "wb") as f:
+        f.write(body)
+        f.truncate(len(body) + off)
+    return str(p)
+
+
 def test_the_gguf_header_tells_experts_from_the_rest(moe_file):
     from codai.backends import gguf_mtp
     gguf_mtp._LAYOUT_CACHE.clear()
@@ -640,6 +666,29 @@ def test_llama_server_declares_its_tier_plus_the_non_expert_spill(monkeypatch, m
     assert need.basis == "declared"
     # Never "the file minus the free VRAM" (3.5 GB + staging here).
     assert need.gb < 4.0 - 0.5 + H.STAGING_GB
+
+
+def test_per_layer_token_tables_are_not_counted_as_resident(lookup_file):
+    from codai.backends import gguf_mtp
+    gguf_mtp._LAYOUT_CACHE.clear()
+    assert gguf_mtp.layout_split(lookup_file) == (9 * GB, 3 * GB, 5 * GB)
+    assert gguf_mtp.expert_split(lookup_file) == (9 * GB, 3 * GB)
+
+
+def test_a_lookup_table_is_not_host_ram_need(monkeypatch, lookup_file):
+    """DeepSeek V4.1 Flash Engram: 84 of 223 GB is per_layer_token_embd, read
+    row by row from the mapped file. Counted as non-expert weights it made a
+    model that runs in ~50 GB declare 116 GB and be refused."""
+    from codai.backends import gguf_mtp
+    gguf_mtp._LAYOUT_CACHE.clear()
+    m = _ram_manager(monkeypatch, free_vram=0.5)
+    ent = {"backend": "llamampere", "path": lookup_file,
+           "llamampere": {"ram_tier": "2048"}}
+    need = m._declared_ram_need(ent, lookup_file)
+    tier_gb = 2048 * 1048576 / 1e9
+    # only the 1 GB of other weights, minus 0.5 GB of free VRAM, spills
+    assert need.gb == pytest.approx(tier_gb + 0.5 + H.STAGING_GB, abs=0.01)
+    assert "per-layer token tables" in need.detail
 
 
 def test_llama_server_prefers_a_measurement_and_a_fixed_cgroup(monkeypatch, moe_file):
