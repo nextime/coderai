@@ -498,9 +498,12 @@ else
   PUBLISH="$PORT:8776"
 fi
 if [[ "$HOST_NETWORK" == "1" ]]; then
-  args=(run --rm --name "$NAME" --ipc=host --network host -e CODERAI_HOST="${HOST_BIND:-0.0.0.0}" -e CODERAI_PORT="$PORT")
+  # --stop-timeout: a stop lets the front drain and its engines stop their model
+  # servers, which write their prompt caches to disk (supervisord stopwaitsecs
+  # 45); the 10 s default would SIGKILL them mid-write.
+  args=(run --rm --name "$NAME" --stop-timeout 60 --ipc=host --network host -e CODERAI_HOST="${HOST_BIND:-0.0.0.0}" -e CODERAI_PORT="$PORT")
 else
-  args=(run --rm --name "$NAME" --ipc=host -p "$PUBLISH" -e CODERAI_HOST=0.0.0.0 -e CODERAI_PORT=8776)
+  args=(run --rm --name "$NAME" --stop-timeout 60 --ipc=host -p "$PUBLISH" -e CODERAI_HOST=0.0.0.0 -e CODERAI_PORT=8776)
 fi
 
 # A ceiling on the container, so a runaway engine dies instead of the machine.

@@ -3737,15 +3737,18 @@ def _serve_front(app, **uvicorn_kwargs) -> None:
             if supervisor is not None:
                 supervisor.stop_all(grace=0.0)
             return
-        print("\n[front] shutdown requested — stopping engines "
-              "(Ctrl-C again to force)…", flush=True)
+        try:
+            print("\n[front] shutdown requested — stopping engines "
+                  "(Ctrl-C again to force)…", flush=True)
+        except Exception:
+            pass   # a closed log pipe must not stop the shutdown below
 
         def _watchdog():
             # If the graceful drain hasn't finished promptly, force engines down
             # so a stuck upstream stream can't keep them (and us) alive.
             time.sleep(6.0)
             if supervisor is not None:
-                supervisor.stop_all(grace=5.0)
+                supervisor.stop_all(grace=ENGINE_STOP_GRACE_S)
             server.force_exit = True
         threading.Thread(target=_watchdog, daemon=True).start()
 
@@ -3760,7 +3763,14 @@ def _serve_front(app, **uvicorn_kwargs) -> None:
     finally:
         # Backstop: whatever path we exited by, make sure no engine survives us.
         if supervisor is not None:
-            supervisor.stop_all(grace=5.0)
+            supervisor.stop_all(grace=ENGINE_STOP_GRACE_S)
+
+
+#: How long an engine gets to exit after SIGTERM at shutdown before its group is
+#: SIGKILLed: it stops its model servers first, each of which may write its
+#: prompt cache to disk (llamasrv_worker.STOP_WAIT_S). Under supervisord's
+#: stopwaitsecs and the container's stop timeout.
+ENGINE_STOP_GRACE_S = 25.0
 
 
 class _TimestampedStdout:

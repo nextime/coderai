@@ -146,9 +146,14 @@ fi
 
 # Optional host-tailable file log. CODERAI_LOG_FILE should point under a mounted
 # volume (e.g. /cache/logs/coderai.log) so it's visible + tailable on the host.
-# We tee so output still reaches `docker logs` too. (supervisord runs this script
-# with killasgroup, so the coderai front + its engine subprocesses + tee are all
-# torn down together on stop.)
+# We tee so output still reaches `docker logs` too. supervisord stops this script
+# by signalling its whole process group (stopasgroup): this shell, the front and
+# tee. Only the front may act on it -- it drains, then stops its engines, which
+# stop their model servers (llama-server writes its prompt cache to disk then).
+# So this shell and tee ignore TERM/INT and exit only when the front has: were
+# they to die at once, supervisord would count coderai as stopped, the container
+# would end, and the front with every engine and model server would be SIGKILLed
+# mid-shutdown. (killasgroup still ends everything after stopwaitsecs.)
 if [ -n "${CODERAI_LOG_FILE:-}" ]; then
   mkdir -p "$(dirname "$CODERAI_LOG_FILE")" 2>/dev/null || true
   # Only use the file log if we can actually write it. When the container runs as
@@ -159,7 +164,12 @@ if [ -n "${CODERAI_LOG_FILE:-}" ]; then
   if ( : >> "$CODERAI_LOG_FILE" ) 2>/dev/null; then
     echo "[coderai-oci] debug='${CODERAI_DEBUG:-off}' → logging to $CODERAI_LOG_FILE" >&2
     # shellcheck disable=SC2086
-    exec $CODERAI_BIN "$@" $DEBUG_ARGS ${CODERAI_EXTRA_ARGS:-} 2>&1 | tee -a "$CODERAI_LOG_FILE"
+    # The front inherits the ignored TERM/INT and installs its own handlers;
+    # tee keeps them ignored and ends at EOF, when the front has exited.
+    trap '' TERM INT
+    set +e
+    $CODERAI_BIN "$@" $DEBUG_ARGS ${CODERAI_EXTRA_ARGS:-} 2>&1 | tee -a "$CODERAI_LOG_FILE"
+    exit $?
   else
     echo "[coderai-oci] WARNING: cannot write $CODERAI_LOG_FILE (not writable by uid $(id -u)) —" >&2
     echo "[coderai-oci]   logging to stdout only. Fix: remove the root-owned path on the host," >&2

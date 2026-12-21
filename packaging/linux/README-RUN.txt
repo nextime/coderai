@@ -50,7 +50,7 @@ the state dirs once, up front:
   sudo chown -R "$(id -u):$(id -g)" coderai-config coderai-models coderai-cache
 
 Basic run (NVIDIA):
-  docker run --gpus all --ipc=host -p 8776:8776 \
+  docker run --gpus all --ipc=host --stop-timeout 60 -p 8776:8776 \
     --user "$(id -u):$(id -g)" \
     -v "$PWD/coderai-config:/config" \
     -v "$PWD/coderai-models:/models" \
@@ -80,7 +80,7 @@ change — only the host side does.
    sudo chown -R "$(id -u):$(id -g)" /srv/coderai/config \
      /mnt/bigstorage/coderai/models /mnt/bigstorage/coderai/cache
 
-   docker run --gpus all --ipc=host -p 8776:8776 \
+   docker run --gpus all --ipc=host --stop-timeout 60 -p 8776:8776 \
      --user "$(id -u):$(id -g)" \
      -v /srv/coderai/config:/config \
      -v /mnt/bigstorage/coderai/models:/models \
@@ -100,7 +100,7 @@ change — only the host side does.
      --opt type=nfs --opt o=addr=10.0.0.5,rw,nfsvers=4 \
      --opt device=:/export/coderai/cache   coderai-cache
 
-   docker run --gpus all --ipc=host -p 8776:8776 \
+   docker run --gpus all --ipc=host --stop-timeout 60 -p 8776:8776 \
      --user "$(id -u):$(id -g)" \
      -v "$PWD/coderai-config:/config" \
      -v coderai-models:/models \
@@ -129,7 +129,7 @@ Option A — run as your own UID/GID (recommended for bind mounts):
    mkdir -p coderai-config coderai-models coderai-cache
    sudo chown -R "$(id -u):$(id -g)" coderai-config coderai-models coderai-cache
 
-   docker run --gpus all --ipc=host -p 8776:8776 \
+   docker run --gpus all --ipc=host --stop-timeout 60 -p 8776:8776 \
      --user "$(id -u):$(id -g)" \
      -v "$PWD/coderai-config:/config" \
      -v "$PWD/coderai-models:/models" \

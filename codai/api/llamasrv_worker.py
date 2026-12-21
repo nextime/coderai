@@ -588,6 +588,10 @@ _help_flags: dict = {}
 
 #: Optional flags a model setting maps to. A build that lacks one would exit at
 #: once on an unknown flag, so each is passed only when the binary lists it.
+#: How long stop_service waits for a server to exit after SIGTERM before it
+#: kills it: a llama-server writes its prompt cache to disk on the way out.
+STOP_WAIT_S = 20
+
 OPTIONAL_FLAGS = ("--moe-ram-mib", "--moe-ram-headroom-mib", "--moe-ram-reserve-mib")
 
 
@@ -933,8 +937,19 @@ def ensure_service(cfg, model_file: Optional[str] = None,
             _join = engine_cgroup.joiner(_grp)
             print(f"[llamasrv] {_why}", flush=True)
 
+        # A process group of its own: a stop signalled to the engine's group
+        # (the front stops engines with killpg) must not reach the server too.
+        # The engine then stops it with ONE SIGTERM (stop_service): llama.cpp
+        # exits at once on a second one, and a SIGTERM straight from the group
+        # followed by stop_service's cut short its shutdown, where it writes
+        # the prompt cache to disk (--cache-disk-path). The parent-death signal
+        # above still ends it if the engine dies uncleanly.
         def _preexec():
             _die_with_parent()
+            try:
+                os.setpgid(0, 0)
+            except Exception:
+                pass
             if _join is not None:
                 _join()
 
@@ -992,7 +1007,10 @@ def stop_service(svc_key: str) -> bool:
     if proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=10)
+            # It writes its RAM prompt cache to the disk tier before it exits
+            # (--cache-disk-path): ~100 MB per 12K-token conversation, up to
+            # --cache-ram, at NVMe speed.
+            proc.wait(timeout=STOP_WAIT_S)
         except Exception:
             pass
     if proc.poll() is None:
