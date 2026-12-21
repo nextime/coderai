@@ -25,6 +25,7 @@ The account settings (API key, endpoints, global caps) live in
 """
 
 from codai.api import pod_http
+import copy
 import json
 import os
 import re
@@ -3708,7 +3709,9 @@ class RunpodPodPool:
                  entry: dict = None):
         #: The model's models.json entry, when this pool serves one specific
         #: model: it decides the pod image and is seeded into the pod.
-        self.entry = entry if isinstance(entry, dict) else None
+        #: A copy: the catalogue's own dict may be edited in place, and an edit
+        #: seen on both sides of the comparison is no edit (follow_own_entry).
+        self.entry = copy.deepcopy(entry) if isinstance(entry, dict) else None
         #: Models a CAPABILITY pod should register at boot (it serves many).
         self.seed_entries: list = []
         #: Looked up once: the data center the network volume lives in.
@@ -6611,20 +6614,26 @@ class RunpodPodPool:
     def follow_own_entry(self) -> bool:
         """Re-read this pool's own models.json entry; True when its settings changed.
 
-        Called before a pod is rented. A pod model stays loaded after its last
-        pod is gone, so the backend's load -- where a pool used to pick up its
-        settings -- does not run again, and an edit to the entry (the cards, the
-        CUDA versions, the fallback) was ignored by every later rental until
-        the process restarted (Aruba, 2026-12-15). Only the pool's OWN model is
+        Called before a pod is rented and on every scaler pass. A pod model
+        stays loaded after its last pod is gone, so the backend's load -- where
+        a pool used to pick up its settings -- does not run again, and an edit to
+        the entry (the cards, the CUDA versions, the fallback) was ignored by
+        every later rental until the process restarted (Aruba, 2026-12-15). And
+        a pool that has all its pods never rents: `min_pods` lowered from 8 to 1
+        kept eight idle pods billing (2026-12-21). Only the pool's OWN model is
         read: a model that joined a shared pool never reshapes it.
         """
         own = (self.entry or {}) if isinstance(self.entry, dict) else {}
-        name = str(own.get("id") or own.get("alias") or "").strip()
-        if not name and not str(self.model_key).startswith("pool:"):
-            name = str(self.model_key)
-        if not name:
-            return False
-        fresh = _model_entry(name)
+        # By alias first: two entries may share an id (one file, two
+        # configurations), and only the alias tells them apart.
+        names = [str(own.get(k) or "").strip() for k in ("alias", "id")]
+        if not any(names) and not str(self.model_key).startswith("pool:"):
+            names = [str(self.model_key)]
+        fresh = {}
+        for name in names:
+            fresh = (_model_entry(name) if name else None) or {}
+            if fresh and (not own or _same_model(fresh, own)):
+                break
         block = fresh.get("runpod") if isinstance(fresh, dict) else None
         if not isinstance(block, dict) or (own and not _same_model(fresh, own)):
             return False
@@ -6638,9 +6647,9 @@ class RunpodPodPool:
             return False
         self.mcfg = mcfg
         if own:
-            self.entry = dict(fresh)
+            self.entry = copy.deepcopy(fresh)
         print(f"[runpod] {self.model_key!r} follows its edited entry "
-              f"(cards: {', '.join(mcfg.gpu_types or []) or 'any'}; "
+              f"(pods: {mcfg.min_pods} to {mcfg.max_pods}; cards: {', '.join(mcfg.gpu_types or []) or 'any'}; "
               f"other cards {'allowed' if mcfg.allow_other_gpus else 'refused'})",
               flush=True)
         return True
@@ -7134,6 +7143,16 @@ class RunpodPodPool:
         """One scaler pass: shed pods the load no longer needs, reap idle/dead
         ones to min_pods, keep min warm."""
         now = time.time()
+        # First, so this pass already sheds to -- or fills -- the limits the
+        # entry states now. Only a pool that knows its own entry: without one
+        # there is nothing to compare an edit against.
+        if isinstance(getattr(self, "entry", None), dict) \
+                and isinstance(self.entry.get("runpod"), dict):
+            try:
+                self.follow_own_entry()
+            except Exception as exc:
+                print(f"[runpod] {self.model_key!r}: could not re-read its entry "
+                      f"({exc}); keeping the settings it has", flush=True)
         # Before anything is torn down: a pod's log is only readable while the
         # pod exists, and the interesting lines are usually the last ones.
         with self._cv:
@@ -7711,7 +7730,7 @@ def get_pod_pool(model_key, account_cfg, mcfg: "RunpodModelConfig", served_name,
             # until the process restarted: Aruba, 2026-12-15, a named pool kept
             # renting cards its fixed entry no longer allowed.
             pool.account, pool.mcfg, pool.served = account_cfg, mcfg, served_name
-            pool.entry = dict(entry)
+            pool.entry = copy.deepcopy(entry)
         if shared and str(model_key).startswith("pool:"):
             # Every name this pod must answer for, not just the one that rented
             # it: the adapters are registered when its engine STARTS, so a model
