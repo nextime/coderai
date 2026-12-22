@@ -582,6 +582,7 @@ def test_managed_engines_escalate_and_keep_tracking_too(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 GB = 10 ** 9
+GIB = 2 ** 30 / 10 ** 9      # decimal GB in a GiB
 
 
 @pytest.fixture
@@ -660,9 +661,9 @@ def test_llama_server_declares_its_tier_plus_the_non_expert_spill(monkeypatch, m
     m = _ram_manager(monkeypatch, free_vram=0.5)
     ent = {"backend": backend, "path": moe_file, backend: {"ram_tier": "2048"}}
     need = m._declared_ram_need(ent, moe_file)
-    tier_gb = 2048 * 1048576 / 1e9
+    tier_gb = 2048 / 1024
     # 1 GB non-expert, 0.5 GB fits the free VRAM -> 0.5 GB spills; experts stream.
-    assert need.gb == pytest.approx(tier_gb + 0.5 + H.STAGING_GB, abs=0.01)
+    assert need.gb == pytest.approx(tier_gb + 0.5 / GIB + H.STAGING_GB, abs=0.01)
     assert need.basis == "declared"
     # Never "the file minus the free VRAM" (3.5 GB + staging here).
     assert need.gb < 4.0 - 0.5 + H.STAGING_GB
@@ -685,9 +686,9 @@ def test_a_lookup_table_is_not_host_ram_need(monkeypatch, lookup_file):
     ent = {"backend": "llamampere", "path": lookup_file,
            "llamampere": {"ram_tier": "2048"}}
     need = m._declared_ram_need(ent, lookup_file)
-    tier_gb = 2048 * 1048576 / 1e9
+    tier_gb = 2048 / 1024
     # only the 1 GB of other weights, minus 0.5 GB of free VRAM, spills
-    assert need.gb == pytest.approx(tier_gb + 0.5 + H.STAGING_GB, abs=0.01)
+    assert need.gb == pytest.approx(tier_gb + 0.5 / GIB + H.STAGING_GB, abs=0.01)
     assert "per-layer token tables" in need.detail
 
 
@@ -699,14 +700,26 @@ def test_llama_server_prefers_a_measurement_and_a_fixed_cgroup(monkeypatch, moe_
     need = m._declared_ram_need({"backend": "llamasrv", "path": moe_file,
                                  "llamasrv": {"ram_cgroup": "on", "ram_cgroup_gb": 20}},
                                 moe_file)
-    assert need.basis == "cgroup" and need.gb == pytest.approx(21.47, abs=0.01)
+    assert need.basis == "cgroup" and need.gb == pytest.approx(20)
+
+
+def test_a_group_that_fits_is_not_refused_over_units(monkeypatch, moe_file):
+    """The budget is MemAvailable in GiB. A 50 GiB group declared as 53.7 was
+    refused with 50.9 GiB to give (Flash-Next on llamAmpere, 62 GiB host)."""
+    m = _ram_manager(monkeypatch)
+    ent = {"backend": "llamampere", "path": moe_file,
+           "llamampere": {"ram_cgroup": "on", "ram_cgroup_gb": 50}}
+    m._host_ram_budget = lambda: H.budget(kernel_available_gb=54.9, floor_gb=4.0)
+    assert m._self_sized_verdict(ent, moe_file) is True
+    m._host_ram_budget = lambda: H.budget(kernel_available_gb=53.9, floor_gb=4.0)
+    assert m._self_sized_verdict(ent, moe_file).gb == 50
 
 
 def test_magnitude_declares_its_ram_max(monkeypatch):
     m = _ram_manager(monkeypatch)
     need = m._declared_ram_need({"backend": "magnitude",
                                  "magnitude": {"ram_max_gb": 40}}, "ds")
-    assert need.gb == pytest.approx(42.95, abs=0.01) and need.basis == "declared"
+    assert need.gb == pytest.approx(40) and need.basis == "declared"
     need = m._declared_ram_need({"backend": "magnitude", "measured_ram_gb": 30,
                                  "magnitude": {"ram_max_gb": 40}}, "ds")
     assert need.gb == 30

@@ -45,6 +45,10 @@ class LlamaSrvBackend(VllmBackend):
     #: flattened it would silently drop the image.
     supports_vision = True
 
+    #: llama-server puts the thought in its own field (--reasoning-format auto),
+    #: and the stream hands it on as <think>...</think>.
+    separates_reasoning = True
+
     def __init__(self, cfg=None):
         if cfg is None:
             from codai.config import LlamaSrvConfig

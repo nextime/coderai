@@ -7768,6 +7768,10 @@ class MultiModelManager:
           measured figure wins). 0 means Magnitude sizes itself from what the
           host leaves free: no pre-check, as for Strata.
 
+        The need is in GiB, the unit of the budget it is compared with
+        (MemAvailable and the caps, shown as "GB"): a 50 GiB group counted as
+        53.7 was refused with 50.9 GiB to give.
+
         This only changes what the RAM check is told; it adds no eviction."""
         from codai.models import host_ram
         backend = str((ent or {}).get("backend") or "").strip().lower()
@@ -7790,12 +7794,11 @@ class MultiModelManager:
                 print(f"Loading '{model_key}': Magnitude sizes its own host RAM "
                       f"(no ram_max_gb); no pre-check")
                 return True
-            cap_gb = cap_gib * 1.073741824
-            if measured and measured < cap_gb:
+            if measured and measured < cap_gib:
                 return host_ram.Need(round(measured, 2), "measured",
                                      f"measured {measured:.1f} GB (ram_max_gb "
                                      f"{cap_gib:g} GiB)")
-            return host_ram.Need(round(cap_gb, 2), "declared",
+            return host_ram.Need(round(cap_gib, 2), "declared",
                                  f"Magnitude's ram_max_gb is {cap_gib:g} GiB")
 
         # llama-server / llamAmpere
@@ -7806,7 +7809,7 @@ class MultiModelManager:
                 not in ("", "off", "false", "0", "none"):
             grp_gib = _num(self._engine_setting(backend, ent, "ram_cgroup_gb"))
             if grp_gib > 0:
-                return host_ram.Need(round(grp_gib * 1.073741824, 2), "cgroup",
+                return host_ram.Need(round(grp_gib, 2), "cgroup",
                                      f"its server runs in a {grp_gib:g} GiB memory cgroup")
         path = None
         for cand in (ent.get("path"), resolved_name, model_key, requested_id):
@@ -7835,7 +7838,7 @@ class MultiModelManager:
         tier_txt = "no RAM tier"
         if tier not in ("off", "auto", "", "0", "none", "false"):
             try:
-                tier_gb = float(tier) * 1048576 / 1e9
+                tier_gb = float(tier) / 1024
                 tier_txt = f"a {float(tier):g} MiB RAM tier"
             except ValueError:
                 tier_gb = 0.0
@@ -7843,14 +7846,14 @@ class MultiModelManager:
             tier_txt = "an auto-sized RAM tier (fits what is free)"
         # Per-layer token lookup tables (PLE / Engram) are read row by row from
         # the mapped file on the CPU: page cache, like the streamed experts.
-        non_expert_gb = max(0, total_b - expert_b - lookup_b) / 1e9
+        non_expert_gb = max(0, total_b - expert_b - lookup_b) / 2**30
         # Experts loaded into RAM (mmap off) stay there: a need, not page cache.
         from codai.models.llama_ram import pinned_host_bytes
         pinned_b, pinned_txt = pinned_host_bytes(
             path, self._engine_setting(backend, ent, "extra_args"), tier)
-        streams = f"{expert_b / 1e9:.1f} GB of experts"
+        streams = f"{expert_b / 2**30:.1f} GB of experts"
         if pinned_b:
-            tier_gb, tier_txt = pinned_b / 1e9, pinned_txt
+            tier_gb, tier_txt = pinned_b / 2**30, pinned_txt
             if pinned_b == expert_b:
                 streams = "no experts"
         try:
@@ -7859,6 +7862,7 @@ class MultiModelManager:
             free_vram = float(self._get_free_vram_gb() or 0.0)
         except Exception:
             free_vram = 0.0
+        free_vram /= 1.073741824      # reported in decimal GB
         spill_gb = max(0.0, non_expert_gb - free_vram)
         need = tier_gb + spill_gb + host_ram.STAGING_GB
         return host_ram.Need(
@@ -7866,7 +7870,7 @@ class MultiModelManager:
             f"{tier_txt} + {spill_gb:.1f} GB of {non_expert_gb:.1f} GB non-expert "
             f"weights that do not fit the free VRAM + {host_ram.STAGING_GB:g} GB "
             f"staging; {streams}"
-            + (f" and {lookup_b / 1e9:.1f} GB of per-layer token tables"
+            + (f" and {lookup_b / 2**30:.1f} GB of per-layer token tables"
                if lookup_b else "") + " stream from disk")
 
     def _self_sized_verdict(self, cfg: dict, model_key: str, resolved_name=None,

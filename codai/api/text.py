@@ -2839,6 +2839,13 @@ def _model_thinking_default(model_name: str):
     return None
 
 
+def _thinking_turned_off(passthrough) -> bool:
+    """Whether the request (or the model's own default) tells the chat template
+    not to think."""
+    kw = (passthrough or {}).get("chat_template_kwargs")
+    return isinstance(kw, dict) and kw.get("enable_thinking") is False
+
+
 def _chat_passthrough(request, want_think=None) -> Optional[Dict]:
     """The request fields coderai does not consume, for the backend to forward.
 
@@ -3271,7 +3278,15 @@ async def stream_chat_response(
         # runs whenever thinking is enabled — even with suppress_reasoning, where it
         # still strips the thought from content but emits no reasoning deltas. The
         # boundary may straddle chunks, so buffer until it's resolvable.
-        _reason_active = bool(reasoning_active)
+        # Not when the request turned thinking off and the server separates the
+        # thought itself: whatever it still thinks arrives inside <think> (see
+        # below), so bare text is the answer. `reasoning_active` comes from the
+        # model's name or template, and sent such an answer whole to the
+        # reasoning field, leaving the content empty (Flash-Next, 2026-12-21).
+        _reason_active = bool(reasoning_active) and not (
+            _thinking_turned_off(passthrough)
+            and getattr(getattr(current_manager, "backend", None),
+                        "separates_reasoning", False))
         _reason_closed = False
         _reason_buf = ""
         reasoning_text = ""
