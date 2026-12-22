@@ -6923,11 +6923,19 @@ class MultiModelManager:
         except Exception:
             return True
 
-    def _evict_models_for_ram(self, target_gb: float):
+    def _evict_models_for_ram(self, target_gb: float, for_key: str = ""):
         """Unload idle models (LRU first) until process-tree RSS drops to target_gb.
 
         Same safety rules as VRAM eviction: never pulls a busy model, and the active
-        model is only evicted as a last resort once idle."""
+        model is only evicted as a last resort once idle.
+
+        ``for_key`` names a model about to load that is NOT the live one (the
+        host-RAM admission passes it). The live model is protected so that a
+        request loop on one model does not unload and reload it; that reason
+        does not hold when another model is asking for the room, so with
+        ``for_key`` set an idle live model may go too, after every other idle
+        model. Without it (the RAM watcher, the near-cap sweep) nothing
+        changes."""
         if target_gb <= 0:
             return
         if self._get_process_ram_gb() <= target_gb:
@@ -6970,6 +6978,34 @@ class MultiModelManager:
                     self.active_in_vram = None
                 except EvictionFailed:
                     pass
+        # A different model is loading: the live model is no longer being
+        # protected from churn by its own request loop, so if it is idle it is
+        # just another resident model. Measured 2026-12-22: an idle MoE model
+        # holding ~43 GiB was the only one loaded, a second model needing
+        # 50.2 GB was refused "short by 42.0 GB", and "freeing host RAM before
+        # deciding" had unloaded nothing.
+        if for_key and self._get_process_ram_gb() > target_gb:
+            for key in self._lru_order():
+                if key not in _live or key == for_key:
+                    continue
+                if self._get_process_ram_gb() <= target_gb:
+                    break
+                if self._is_key_busy(key):
+                    print(f"  '{key}' is busy serving a request — not evicting it "
+                          f"for the load of '{for_key}' (RAM)")
+                    continue
+                print(f"RAM eviction: unloading idle '{key}' for the load of "
+                      f"'{for_key}' (RSS {self._get_process_ram_gb():.1f} GB > "
+                      f"target {target_gb:.1f} GB)")
+                try:
+                    self._evict_one(key, reason=f"ram: the load of '{for_key}' "
+                                                f"needed host RAM (was the live model)")
+                except EvictionFailed:
+                    continue
+                if self.active_in_vram == key:
+                    self.active_in_vram = None
+                if self.current_model_key == key:
+                    self.current_model_key = None
         _freed = _before - self._get_process_ram_gb()
         if _freed > 0.05:
             print(f"RAM eviction freed {_freed:.1f} GB (RSS now {self._get_process_ram_gb():.1f} GB)")
@@ -8024,7 +8060,11 @@ class MultiModelManager:
                 # resident model and still refuse, so don't.
                 _room = _cap - self._ram_admission_floor_gb() - need.gb
                 if _room > 0:
-                    self._evict_models_for_ram(min(_cap * 0.85, _room))
+                    # for_key: this model is not resident under any of its ids
+                    # (checked at the top), so whatever is live is another
+                    # model and may make room for it once idle.
+                    self._evict_models_for_ram(min(_cap * 0.85, _room),
+                                               for_key=model_key)
                 else:
                     print(f"  the {_cap:.0f} GB server RAM cap cannot house a "
                           f"{need.gb:.1f} GB load even with nothing else "

@@ -89,8 +89,9 @@ def _manager(held, *, cap=CAP, floor=FLOOR, measured=MEASURED,
         kernel_available_gb=kernel, cap_gb=cap,
         fleet_held_gb=state["held"], floor_gb=floor)
 
-    def _evict(target):
+    def _evict(target, **kw):
         state["targets"].append(target)
+        state.setdefault("for_keys", []).append(kw.get("for_key"))
         state["held"] = max(0.0, state["held"] - frees)
     m._evict_models_for_ram = _evict
     m.unload_idle_models = lambda *a: state["idle"].append(a)
