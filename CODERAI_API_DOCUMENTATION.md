@@ -415,6 +415,94 @@ curl -s "$CODERAI_URL/v1/completions" \
   }' | jq
 ```
 
+### Anthropic Messages (Claude-compatible clients)
+
+`POST /v1/messages` and `POST /v1/messages/count_tokens`
+
+The same models can be used by a client written for Anthropic's Messages API,
+for example the Claude Code CLI:
+
+```bash
+export ANTHROPIC_BASE_URL="$CODERAI_URL"        # the root, WITHOUT /v1
+export ANTHROPIC_AUTH_TOKEN="$CODERAI_TOKEN"    # any gateway key
+export ANTHROPIC_MODEL="my-coder-alias"         # a model id or alias from GET /v1/models
+export ANTHROPIC_SMALL_FAST_MODEL="my-small-alias"
+claude
+```
+
+A Messages request is translated into a chat/completions request and runs
+through exactly the same path (model lookup, queue, GPU gates, engines,
+RunPod spillover); the answer is translated back. Nothing else changes for
+OpenAI clients.
+
+- **Auth:** `x-api-key: <key>` or `Authorization: Bearer <key>`, the same
+  gateway keys as every other `/v1` call. A path-scoped key must list both
+  `POST /v1/messages` and `POST /v1/chat/completions` (the call it runs).
+  `anthropic-version` and `anthropic-beta` are accepted; betas are ignored.
+- **Request:** `model`, `messages` (content blocks `text`, `image` with a
+  `base64` or `url` source, `document` with a `text`/`content`/`url` source,
+  `tool_use`, `tool_result` with `is_error` and string or block content),
+  `system` (string or text blocks), `max_tokens`, `temperature`, `top_p`,
+  `top_k`, `stop_sequences`, `metadata.user_id`, `stream`, `tools` +
+  `tool_choice` (`auto` / `any` / `tool` / `none`,
+  `disable_parallel_tool_use`), `thinking` (`enabled` / `disabled` map to
+  `enable_thinking`; `adaptive` keeps the model's default) and
+  `output_config.format` (`json_schema`). Other fields (`cache_control`,
+  `service_tier`, `container`, ...) are accepted and ignored. Anthropic's
+  server tools (web search, code execution) are not available and are left
+  out of the tool list.
+- **Model:** the name is resolved like on chat/completions (id, alias or short
+  name). A name the catalogue does not know answers `404 not_found_error`.
+  Every chat model is also reachable as `claude-coderai-<alias>` (the
+  models.json alias, or the id when there is none), e.g.
+  `claude-coderai-qwen4-35b-a3b`: the prefix is taken off and the real model
+  runs. Claude Code only keeps model ids starting with `claude` from a
+  gateway's list, so this is how its `/model` picker finds coderai models.
+- **Model list:** `GET /v1/models` with an `anthropic-version` header (every
+  Anthropic SDK and Claude Code send one; no OpenAI client does) answers in
+  Anthropic's shape: `{"data": [...], "has_more", "first_id", "last_id"}`,
+  chat models only, each `{"type": "model", "id": "claude-coderai-...",
+  "display_name": "<real name>", "created_at": "1970-01-01T00:00:00Z",
+  "max_input_tokens": <served window>, "max_tokens": <a quarter of it, at
+  most 32768>, "context_window": <served window>}`, with `limit` (1-1000,
+  default 20), `after_id` and `before_id`. `x-api-key` is accepted there too.
+  Without the header the OpenAI list is served exactly as before.
+- **Answer:** `text` and `tool_use` blocks, `stop_reason` `end_turn` /
+  `max_tokens` / `stop_sequence` / `tool_use` / `refusal`, and `usage`
+  (prompt tokens served from the prefix cache are reported as
+  `cache_read_input_tokens`). The model's reasoning is not returned: a
+  `thinking` block needs a signature coderai cannot produce, so reasoning is
+  dropped, and thinking blocks sent back by the client are ignored.
+- **Streaming:** `message_start`, `content_block_start` /
+  `content_block_delta` (`text_delta`, `input_json_delta` for tool calls) /
+  `content_block_stop`, `message_delta` (stop reason and usage),
+  `message_stop`. While the request is queued or the model loads, and while
+  a model thinks, `ping` events keep the connection alive. A failure after the
+  stream started is an `error` event.
+- **Errors:** `{"type": "error", "error": {"type": ..., "message": ...},
+  "request_id": ...}`. 400 `invalid_request_error`, 401
+  `authentication_error`, 403 `permission_error`, 404 `not_found_error`, 429
+  `rate_limit_error` (with `retry-after`), 500 `api_error`; coderai's 503
+  (queue full, model still loading, no engine ready) is answered as 529
+  `overloaded_error`, keeping `retry-after`.
+- **count_tokens:** `{"input_tokens": n}`. Exact (the model's own chat
+  template and tokenizer) when the model is already loaded on a backend that
+  can tokenize (llama-server / llamAmpere, vLLM, a transformers tokenizer);
+  otherwise an estimate (about four characters a token, plus framing and a
+  flat allowance per image). The `x-coderai-token-count` response header says
+  `tokenizer` or `estimate`. A count never loads a model or waits in the
+  queue. The engine-side route `POST /v1/chat/count_tokens` takes a
+  chat/completions body and answers the same way.
+
+```bash
+curl -s "$CODERAI_URL/v1/messages" \
+  -H "x-api-key: $CODERAI_TOKEN" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "my-coder-alias", "max_tokens": 256,
+       "messages": [{"role": "user", "content": "Hello"}]}' | jq
+```
+
 ## Images
 
 ### Image Progress
@@ -3215,7 +3303,7 @@ print(response.choices[0].message.content)
 
 ## Endpoint Index
 
-Every HTTP route the server defines — **271** of them — generated from the
+Every HTTP route the server defines — **276** of them — generated from the
 decorators in `codai/` by [`tools/gen_endpoint_index.py`](tools/gen_endpoint_index.py).
 `Source` names the module(s) that own the route: one owned by `frontproxy/*` is served
 by the torch-free front, one owned by `api/*` by an engine process, and a route listed
@@ -3265,6 +3353,7 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `PATCH` | `/v1/characters/{name}` | Update a character profile | `api/characters` |
 | `DELETE` | `/v1/characters/{name}` | Delete a character profile | `api/characters` |
 | `POST` | `/v1/chat/completions` | Chat completions | `api/text` |
+| `POST` | `/v1/chat/count_tokens` | Count the prompt tokens of a chat request (tokenizer if loaded, else estimate) | `api/count_tokens` |
 | `POST` | `/v1/chunk` | Split a document into retrieval chunks | `api/chunking` |
 | `POST` | `/v1/chunk/file` | Split an uploaded document into chunks | `api/chunking` |
 | `GET` | `/v1/chunk/templates` | List the structure templates on offer | `api/chunking` |
@@ -3314,6 +3403,8 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `POST` | `/v1/loras/upload` | Upload LoRA weights (content-addressed) | `api/loras` |
 | `GET` | `/v1/loras/{name}` | Get a registered LoRA | `api/loras` |
 | `DELETE` | `/v1/loras/{name}` | Delete a registered LoRA | `api/loras` |
+| `POST` | `/v1/messages` | Anthropic Messages API (Claude-compatible clients); runs as chat/completions | `frontproxy/anthropic_routes` |
+| `POST` | `/v1/messages/count_tokens` | Anthropic token count for a Messages request (tokenizer, else estimate) | `frontproxy/anthropic_routes` |
 | `GET` | `/v1/models` | List available models | `api/app`, `frontproxy/app`, `system_app` |
 | `GET` | `/v1/models/history` | Model load / eviction history | `api/app`, `frontproxy/app` |
 | `POST` | `/v1/models/register` | Register a model at runtime | `api/models_transfer` |
@@ -3431,6 +3522,7 @@ They are still part of the HTTP surface, which is why they are listed here.
 | `POST` | `/admin/api/embedder-venv-install` | Build an isolated embedder venv | `admin/routes` |
 | `POST` | `/admin/api/embedder-venv-remove` | Delete an isolated embedder venv | `admin/routes` |
 | `GET` | `/admin/api/embedder-venvs` | Isolated embedder venv status | `admin/routes` |
+| `GET` | `/admin/api/engine-model-fields` | Per-model engine settings the models page offers | `admin/routes` |
 | `GET` | `/admin/api/engines` | Engine nodes: name, health, VRAM, loaded models (front's own registry) | `frontproxy/app` |
 | `POST` | `/admin/api/engines/{eid}/restart` | Restart one engine subprocess | `frontproxy/app` |
 | `GET` | `/admin/api/environments` | List environments | `admin/routes` |
@@ -3520,8 +3612,8 @@ They are still part of the HTTP surface, which is why they are listed here.
 | Method | Path | Purpose | Source |
 |---|---|---|---|
 | `GET` | `/internal/engine-state` | This engine's loaded models, VRAM and queue depth | `api/app`, `system_app` |
-| `POST` | `/internal/evict-vram` | A co-located sibling asks this engine to release VRAM | `api/app` |
 | `POST` | `/internal/evict-model` | The front asks this engine to unload one model spanning two cards | `api/app` |
+| `POST` | `/internal/evict-vram` | A co-located sibling asks this engine to release VRAM | `api/app` |
 | `POST` | `/internal/gpu-release` | Lift a sibling's GPU reservation | `api/app` |
 | `POST` | `/internal/gpu-reserve` | A sibling reserves the card for an exclusive op | `api/app` |
 | `POST` | `/internal/reload-config` | Re-read `config.json` / `models.json` after an admin edit | `api/app`, `system_app` |

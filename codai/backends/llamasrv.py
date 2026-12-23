@@ -364,6 +364,38 @@ class LlamaSrvBackend(VllmBackend):
         """
         return {"Authorization": f"Bearer {self._bearer}"} if self._bearer else {}
 
+    def count_chat_tokens(self, messages, tools=None, timeout: float = 5.0):
+        """Prompt tokens of a chat request by llama-server's own chat template
+        and tokenizer (``/apply-template`` then ``/tokenize``), or None.
+
+        Reads ``_url`` rather than ``_base()``: ``_base()`` restarts a server
+        that exited, and a token count is not a reason to start one.
+        """
+        if not self._url:
+            return None
+        try:
+            import requests
+            body = {"messages": messages}
+            if tools:
+                body["tools"] = tools
+            r = requests.post(self._url + "/apply-template", json=body,
+                              headers=self._headers(), timeout=timeout)
+            if r.status_code != 200:
+                return None
+            prompt = (r.json() or {}).get("prompt")
+            if not isinstance(prompt, str):
+                return None
+            r = requests.post(self._url + "/tokenize",
+                              json={"content": prompt, "add_special": False,
+                                    "parse_special": True},
+                              headers=self._headers(), timeout=timeout)
+            if r.status_code != 200:
+                return None
+            toks = (r.json() or {}).get("tokens")
+            return len(toks) if isinstance(toks, list) else None
+        except Exception:
+            return None
+
     def context_length(self):
         """The window the SERVER reports, from ``/props``, or None.
 

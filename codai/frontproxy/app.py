@@ -62,6 +62,9 @@ _API_AUTH_EXEMPT = {
     "/v1/audio/progress",
     "/v1/loras/progress",
 }
+#: The Anthropic Messages endpoints (codai/frontproxy/anthropic_routes.py): they
+#: take the key as x-api-key too, and answer a refusal in Anthropic's shape.
+_ANTHROPIC_PATHS = {"/v1/messages", "/v1/messages/count_tokens"}
 from starlette.background import BackgroundTask
 
 from codai.api.disconnect import ClientGone, ManagedStream, unless_client_left
@@ -3641,8 +3644,24 @@ def build_app(config, config_dir=None) -> FastAPI:
         # probe that 401s is read as "backend down" by every health checker.
         if path in _API_AUTH_EXEMPT:
             return await call_next(request)
+        # Anthropic clients send the key as x-api-key: it is the bearer.
+        # (read from the scope: request.headers would be cached before the
+        # x-api-key -> bearer rewrite below and hide it from the check)
+        _anth = path in _ANTHROPIC_PATHS or (
+            path == "/v1/models" and any(
+                k.lower() == b"anthropic-version"
+                for k, _ in request.scope.get("headers") or []))
+        if _anth:
+            from codai.frontproxy.anthropic_routes import bearer_from_x_api_key
+            bearer_from_x_api_key(request.scope)
         if _api_request_authorised(request):
             return await call_next(request)
+        if _anth:
+            from codai.anthropic_messages import error_body, new_request_id
+            return JSONResponse(
+                error_body("authentication_error", "invalid x-api-key / bearer: "
+                           "send a key created in Admin -> Tokens", new_request_id()),
+                status_code=401)
         return JSONResponse(
             {"error": {"message": "Missing or invalid API key. Send "
                                   "'Authorization: Bearer <token>' — create one "
@@ -3747,6 +3766,12 @@ def build_app(config, config_dir=None) -> FastAPI:
     # the front assigned to it). Registered before the catch-all so it's aggregated.
     @app.get("/v1/models", include_in_schema=False)
     async def _models(request: Request):
+        # An Anthropic client (anthropic-version header) gets its own shape:
+        # the chat models under claude-coderai-* names. Everyone else, the
+        # OpenAI list below, unchanged.
+        from codai.frontproxy.anthropic_routes import models_list, wants_anthropic_models
+        if wants_anthropic_models(request):
+            return await models_list(front, request)
         headers = front._filter_headers(request.headers, _DROP_REQ)
         kind, val = await front.collect_models(headers)
         if kind == "passthrough":
@@ -4047,6 +4072,11 @@ def build_app(config, config_dir=None) -> FastAPI:
     except Exception as _exc:
         print(f"[front] could not register local admin-data endpoints ({_exc}); "
               f"they will be proxied to the engine", flush=True)
+
+    # Anthropic Messages API (/v1/messages, /v1/messages/count_tokens): translated
+    # to chat/completions and run through this same proxy, in process.
+    from codai.frontproxy.anthropic_routes import register_anthropic
+    register_anthropic(app, front)
 
     # Catch-all reverse proxy for everything else (admin UI, /v1 inference, files…).
     @app.api_route("/{path:path}", include_in_schema=False,

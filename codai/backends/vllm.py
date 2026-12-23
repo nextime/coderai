@@ -237,6 +237,34 @@ class VllmBackend(ModelBackend):
         """
         return {}
 
+    def count_chat_tokens(self, messages, tools=None, timeout: float = 5.0):
+        """Prompt tokens of a chat request by the server's own tokenizer and chat
+        template (vLLM ``/tokenize`` with ``messages``), or None.
+
+        Never starts anything: a server that is not up answers None, and the
+        caller estimates instead.
+        """
+        if not self._url:
+            return None
+        try:
+            import requests
+            body = {"model": getattr(self, "_served_name", self._model_id),
+                    "messages": messages, "add_generation_prompt": True}
+            if tools:
+                body["tools"] = tools
+            r = requests.post(self._url + "/tokenize", json=body,
+                              headers=self._headers(), timeout=timeout)
+            if r.status_code != 200:
+                return None
+            d = r.json() or {}
+            if isinstance(d.get("count"), int):
+                return d["count"]
+            if isinstance(d.get("tokens"), list):
+                return len(d["tokens"])
+        except Exception:
+            return None
+        return None
+
     def context_length(self):
         """The context window the SERVER reports, in tokens, or None.
 

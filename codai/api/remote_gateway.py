@@ -144,7 +144,11 @@ _SKIP_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/models",
                # itself (which IS routed to the model, wherever it runs) and only
                # turns the first-token logprobs into a letter distribution. The
                # model call travels; this scoring step stays on the front.
-               "/v1/decision")
+               "/v1/decision",
+               # A token count answers from a model already loaded HERE, or
+               # estimates; it never loads one, so there is nothing to send to a
+               # pod (and a pod-served model is estimated by design).
+               "/v1/chat/count_tokens")
 
 #: Paths that are this install's own, matched by prefix at run time (the literal
 #: route templates above are what the coverage test reads).
