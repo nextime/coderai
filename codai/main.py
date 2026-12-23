@@ -37,81 +37,21 @@ from codai.broker import BrokerConfigError, build_broker_runtime_config
 logger = logging.getLogger(__name__)
 
 
-def _migrate_hf_gguf_to_gguf_cache() -> None:
+def _migrate_hf_gguf_to_gguf_cache(config_mgr=None) -> None:
     """Move GGUF files stored in the HF cache into the flat GGUF cache directory.
 
-    Runs once at startup in a background thread.  For repos whose only
-    non-trivial content is GGUF files, the HF cache entry is removed after
-    the files are safely copied across.
-    """
-    import shutil
-    from codai.models.cache import get_hf_hub_cache_dir, get_model_cache_dir
-
-    hf_dir = get_hf_hub_cache_dir()
-    if not os.path.exists(hf_dir):
-        return
-
-    gguf_cache = get_model_cache_dir()
-
+    Runs once at startup in a background thread; codai/gguf_migration.py has the
+    rules. ``config_mgr`` says which files may refer to a repo by path: without
+    it nothing is deleted."""
     try:
-        from huggingface_hub import scan_cache_dir
-        info = scan_cache_dir(hf_dir)
-    except Exception:
-        return
-
-    _TRIVIAL_EXTS = {'.json', '.txt', '.md', '.py', '.gitattributes', '.model', '.tiktoken', '.vocab'}
-
-    migrated_count = 0
-    repos_to_purge = []   # HF cache repo dirs safe to delete after migration
-
-    for repo in info.repos:
-        if not repo.revisions:
-            continue
-        latest_rev = sorted(repo.revisions, key=lambda r: r.commit_hash)[-1]
-
-        gguf_files = [f for f in latest_rev.files if f.file_name.endswith('.gguf')]
-        if not gguf_files:
-            continue
-
-        # Determine whether this repo contains ONLY gguf + trivial metadata
-        non_trivial = [
-            f for f in latest_rev.files
-            if os.path.splitext(f.file_name)[1].lower() not in _TRIVIAL_EXTS
-        ]
-        gguf_only_repo = non_trivial and all(f.file_name.endswith('.gguf') for f in non_trivial)
-
-        all_migrated = True
-        for f in gguf_files:
-            dest = os.path.join(gguf_cache, os.path.basename(f.file_name))
-            if os.path.exists(dest):
-                continue  # already present in GGUF cache
-            try:
-                src = os.path.realpath(str(f.file_path))  # resolve symlink → blob
-                shutil.copy2(src, dest)
-                migrated_count += 1
-                logger.info("Migrated GGUF: %s → %s", f.file_name, dest)
-            except Exception as exc:
-                logger.warning("Could not migrate %s: %s", f.file_name, exc)
-                all_migrated = False
-
-        if gguf_only_repo and all_migrated:
-            repo_dir = os.path.join(hf_dir, f"models--{repo.repo_id.replace('/', '--')}")
-            if os.path.isdir(repo_dir):
-                repos_to_purge.append((repo.repo_id, repo_dir))
-
-    for repo_id, repo_dir in repos_to_purge:
-        try:
-            shutil.rmtree(repo_dir)
-            logger.info("Removed migrated HF cache entry: %s", repo_id)
-        except Exception as exc:
-            logger.warning("Could not remove HF cache entry %s: %s", repo_id, exc)
-
-    if migrated_count or repos_to_purge:
-        logger.info(
-            "GGUF cache migration: %d file(s) moved to %s, %d HF cache entr%s cleaned up.",
-            migrated_count, gguf_cache,
-            len(repos_to_purge), "ies" if len(repos_to_purge) != 1 else "y",
-        )
+        from codai.gguf_migration import migrate
+        from codai.models.cache import get_hf_hub_cache_dir, get_model_cache_dir
+        files = [getattr(config_mgr, name) for name in
+                 ("config_path", "models_path", "pipelines_path")
+                 if getattr(config_mgr, name, None)]
+        migrate(get_hf_hub_cache_dir(), get_model_cache_dir(), files)
+    except Exception as exc:
+        logger.warning("GGUF cache migration failed: %s", exc)
 
 
 # Category → (type string used by build_runtime_kwargs, manager config-key prefix)
@@ -844,7 +784,8 @@ def main():
         # so the admin model list (served from the primary) stays complete.
 
     # Migrate any GGUF files that ended up in the HF cache to the GGUF cache
-    _t.Thread(target=_migrate_hf_gguf_to_gguf_cache, daemon=True).start()
+    _t.Thread(target=_migrate_hf_gguf_to_gguf_cache, args=(config_mgr,),
+              daemon=True).start()
 
     # Start the global host-RAM watcher (leak detection + auto-mitigation). Safe to
     # start unconditionally: it idles cheaply and reads the cap/watch flags live, so
