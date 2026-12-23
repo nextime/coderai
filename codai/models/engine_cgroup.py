@@ -121,16 +121,17 @@ def meminfo_gib(field: str) -> Optional[float]:
 
 def keep_gib(cfg, engine: str) -> Optional[float]:
     """``ram_keep_gb``: the GiB of host RAM the engine must leave to everything
-    else. "auto" = coderai's sibling reserve (none on a RunPod pod, which is the
-    engine's alone); "engine"/"off"/"" = no reserve; else a number."""
+    else. "auto" = the machine-wide reserve (:func:`host_ram.default_keep_gb`;
+    none on a RunPod pod, which is the engine's alone); "engine"/"off"/"" = no
+    reserve; else a number."""
     raw = str(getattr(cfg, "ram_keep_gb", "auto") if cfg is not None else "auto").strip().lower()
     if raw in ("", "engine", "off", "none"):
         return None
     if raw == "auto":
         if os.environ.get("RUNPOD_POD_ID"):
             return None
-        from codai.models.host_ram import sibling_keep_gb
-        return sibling_keep_gb()
+        from codai.models.host_ram import default_keep_gb
+        return default_keep_gb()
     try:
         v = float(raw)
     except ValueError:
@@ -160,17 +161,15 @@ def wanted(cfg, engine: str, default: str = "off") -> bool:
                      or _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine) > 0)
 
 
-def limit_gib(cfg, engine: str) -> Optional[float]:
-    """The group's size: ``ram_cgroup_gb`` when set (refused if it would leave less
-    than ram_keep_gb of the host's total), else :func:`share_gib`. None when
-    neither can be worked out."""
+def limit_gib(cfg, engine: str, name: str = "") -> Optional[float]:
+    """The group's size: ``ram_cgroup_gb`` when set (see :func:`check_fixed`),
+    else :func:`share_gib`. None when neither can be worked out. ``name``: the
+    group the launch will start in, whose own memory is not "other"."""
     fixed = _gib_setting(cfg, "ram_cgroup_gb", 0.0, engine)
     keep = keep_gib(cfg, engine)
     if fixed:
-        total = meminfo_gib("MemTotal")
-        if keep is not None and total is not None and fixed > total - keep:
-            raise RuntimeError(f"{engine}: ram_cgroup_gb {fixed:g} would leave less than the "
-                               f"{keep:g} GiB reserve of the host's {total:g} GiB")
+        check_fixed(fixed, keep, meminfo_gib("MemTotal"), held_by_others_gib(name),
+                    engine, name)
         return fixed
     avail = meminfo_gib("MemAvailable")
     if keep is None or avail is None:
@@ -199,6 +198,59 @@ def share_gib(keep: float, avail: float, total: Optional[float],
     return round(max(0.0, min(avail - FREE_SLACK_GIB, total - keep - own)), 2)
 
 
+def check_fixed(fixed: float, keep: Optional[float], total: Optional[float],
+                others: Optional[float], engine: str, name: str = "") -> None:
+    """Whether a group of a fixed size (``ram_cgroup_gb``) may start now.
+
+    coderai as a whole may use the host's total less the reserve. A size that
+    alone leaves less than the reserve is a setting that can never work
+    (RuntimeError). Otherwise the size is judged like an unfixed share: what
+    coderai already holds elsewhere (``others``: its other engines and models)
+    counts against the same line, and a group that would cross it is refused
+    with :class:`HostRamExhausted` (a 503 the client can retry) -- the admin
+    fixed the group's size, not the room the rest of coderai leaves it. Not
+    judged when the reserve, the total or coderai's own use cannot be read."""
+    if keep is None or total is None:
+        return
+    if fixed > total - keep:
+        raise RuntimeError(f"{engine}: ram_cgroup_gb {fixed:g} would leave less than the "
+                           f"{keep:g} GiB reserve of the host's {total:g} GiB")
+    if others is None or fixed + others <= total - keep:
+        return
+    from codai.models.host_ram import Budget, HostRamExhausted, Need
+    gb = GiB / 1e9
+    room = max(0.0, total - keep - others)
+    raise HostRamExhausted(
+        name or engine,
+        Need(round(fixed * gb, 2), "cgroup", f"ram_cgroup_gb is {fixed:g} GiB"),
+        Budget(round(room * gb, 2), "reserve",
+               f"the host's {total:g} GiB less the {keep:g} GiB reserve and the "
+               f"{others:g} GiB coderai already holds"),
+        "Retry when other models have been unloaded, or lower ram_cgroup_gb.")
+
+
+def held_by_others_gib(name: str = "") -> Optional[float]:
+    """:func:`coderai_anon_gib` less the group ``name`` (the one a launch is
+    about to reuse: a relaunch's old server may still be leaving it). None when
+    coderai's own use cannot be read."""
+    own = coderai_anon_gib()
+    if own is None or not name:
+        return own
+    base = root()
+    mine = _anon_gib(base / name) if base is not None else None
+    return round(max(0.0, own - (mine or 0.0)), 2)
+
+
+def _anon_gib(grp: Path) -> Optional[float]:
+    try:
+        for line in (grp / "memory.stat").read_text().splitlines():
+            if line.startswith("anon "):
+                return round(int(line.split()[1]) / GiB, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def coderai_anon_gib() -> Optional[float]:
     """coderai's own anonymous memory in GiB: the cgroup the delegated engine
     directory sits in (coderai's container, its engines included). File cache is
@@ -206,13 +258,7 @@ def coderai_anon_gib() -> Optional[float]:
     base = root()
     if base is None:
         return None
-    try:
-        for line in (base.parent / "memory.stat").read_text().splitlines():
-            if line.startswith("anon "):
-                return round(int(line.split()[1]) / GiB, 2)
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+    return _anon_gib(base.parent)
 
 
 def for_launch(cfg, engine: str, name: str, default: str = "off",
@@ -223,10 +269,12 @@ def for_launch(cfg, engine: str, name: str, default: str = "off",
     ``min_gib``: the least the engine can run in. A share of the RAM free right
     now that is smaller is refused (:class:`HostRamExhausted`, a 503 the client
     can retry) rather than launched into: it would thrash and be OOM-killed. A
-    size fixed by ``ram_cgroup_gb`` is the admin's choice and is not judged."""
+    size fixed by ``ram_cgroup_gb`` is the admin's choice and is not held to
+    ``min_gib``; it is still refused while the rest of coderai leaves it less
+    than its size under the reserve (:func:`check_fixed`)."""
     if not wanted(cfg, engine, default):
         return None, ""
-    limit = limit_gib(cfg, engine)
+    limit = limit_gib(cfg, engine, name)
     if limit is None or limit < 2:
         raise RuntimeError(f"{engine}: only {limit} GiB would be left for it after the "
                            f"{keep_gib(cfg, engine)} GiB reserve")

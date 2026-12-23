@@ -160,6 +160,11 @@
     <span class="form-hint">Server-wide ceiling on host RAM (process-tree RSS). New model loads get a CPU-offload budget clamped to the remaining headroom, so the overflow spills to the offload directory (disk) instead of pushing past the limit. Applied live on save.</span>
   </div>
   <div class="form-row" style="margin:0">
+    <label class="form-label">Host RAM reserve (GiB) <span class="muted">(blank/0 = built-in, 7)</span></label>
+    <input type="number" id="s-ram-keep" class="form-input" min="0" step="0.5" placeholder="7">
+    <span class="form-hint">Host RAM coderai as a whole never uses: an engine or model with RAM reserve <b>auto</b> (<code>ram_keep_gb</code>) leaves this much of the machine's total to everything else, and a model with a fixed memory group is refused (or idle models are unloaded first) while that group plus what coderai already holds would cross it. A per-model or per-engine number overrides it. Engines pick it up when they restart.</span>
+  </div>
+  <div class="form-row" style="margin:0">
     <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer">
       <input type="checkbox" id="s-evict-idle-ram">
       <span>Evict idle models when over the RAM limit</span>
@@ -2449,6 +2454,7 @@ async function loadSettings(){
     document.getElementById('s-gguf-cache').value = d.models?.gguf_cache_dir ?? '';
     document.getElementById('s-offload-dir').value = d.offload?.directory ?? './offload';
     document.getElementById('s-max-ram').value = d.offload?.max_ram_gb ?? '';
+    document.getElementById('s-ram-keep').value = d.offload?.ram_keep_gb || '';
     document.getElementById('s-evict-idle-ram').checked = d.offload?.evict_idle_on_ram !== false;
     document.getElementById('s-gpu-split').checked = !!d.offload?.gpu_split;
     document.getElementById('s-split-strategy').value = d.offload?.split_strategy ?? 'vram';
@@ -2873,6 +2879,7 @@ async function saveSettings(silent){
     offload:{
       directory: document.getElementById('s-offload-dir').value.trim() || './offload',
       max_ram_gb: (parseFloat(document.getElementById('s-max-ram').value) || null),
+      ram_keep_gb: (parseFloat(document.getElementById('s-ram-keep').value) || 0),
       evict_idle_on_ram: document.getElementById('s-evict-idle-ram').checked,
       gpu_split: document.getElementById('s-gpu-split').checked,
       split_strategy: document.getElementById('s-split-strategy').value,

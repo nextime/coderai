@@ -7831,9 +7831,11 @@ class MultiModelManager:
         blk = ent.get(backend) if isinstance(ent.get(backend), dict) else None
         cfg_obj = None
         try:
-            cfg_obj = {"llamasrv": get_active_llamasrv_config,
-                       "llamampere": get_active_llamampere_config,
-                       "magnitude": get_active_magnitude_config}[backend]()
+            getter = {"llamasrv": get_active_llamasrv_config,
+                      "llamampere": get_active_llamampere_config,
+                      "magnitude": get_active_magnitude_config}.get(backend) \
+                or globals().get(f"get_active_{backend}_config")
+            cfg_obj = getter() if getter else None
         except Exception:
             cfg_obj = None
         if not blk:
@@ -7972,6 +7974,70 @@ class MultiModelManager:
             + (f" and {lookup_b / 2**30:.1f} GB of per-layer token tables"
                if lookup_b else "") + " stream from disk")
 
+    def _load_entry(self, cfg: dict, model_key: str, resolved_name=None,
+                    requested_id=None) -> dict:
+        """The models.json entry a load is judged by: ``cfg`` when it carries a
+        backend, else the entry for the name the client asked for first (one
+        file can have an entry per engine, and only the alias says which)."""
+        if (cfg or {}).get("backend"):
+            return cfg
+        bts = getattr(self, "model_backend_types", {}) or {}
+        for k in (requested_id, resolved_name, model_key):
+            if k:
+                ent = _model_entry_for(k, engine=str(bts.get(model_key) or ""))
+                if ent:
+                    return ent
+        return {}
+
+    def _reserve_budget(self, ent: dict):
+        """For a model whose server runs in a memory group of a fixed size: the
+        host's total less the reserve (``ram_keep_gb``, the model's or its
+        engine's; "auto" = the machine-wide ``offload.ram_keep_gb``) less what
+        coderai already holds, as a ``Budget`` in GiB. None when no reserve
+        applies or the total cannot be read.
+
+        The engine refuses to start such a group past this line
+        (engine_cgroup.check_fixed); judging it here as well lets the load make
+        room first, as any load over its budget does."""
+        from types import SimpleNamespace
+        from codai.models import engine_cgroup, host_ram
+        backend = str((ent or {}).get("backend") or "").strip().lower()
+        if not backend:
+            return None
+        raw = self._engine_setting(backend, ent or {}, "ram_keep_gb")
+        try:
+            keep = engine_cgroup.keep_gib(
+                SimpleNamespace(ram_keep_gb="auto" if raw in (None, "") else raw), backend)
+        except RuntimeError:
+            keep = None
+        total = engine_cgroup.meminfo_gib("MemTotal")
+        if keep is None or total is None:
+            return None
+        readings = []
+        try:
+            readings.append(float(self._get_process_ram_gb() or 0.0) / 1.073741824)
+        except Exception:
+            pass
+        anon = engine_cgroup.coderai_anon_gib()
+        if anon is not None:
+            readings.append(anon)
+        held = max(readings) if readings else 0.0
+        room = max(0.0, total - keep - held)
+        return host_ram.Budget(
+            round(room, 2), "reserve",
+            f"the host's {total:g} GiB less the {keep:g} GiB reserve and the "
+            f"{held:.1f} GiB coderai already holds")
+
+    def _admission_budget(self, need, ent: dict):
+        """The budget ``need`` is judged by: the host-RAM budget, and for a
+        fixed memory group (basis "cgroup") also :meth:`_reserve_budget`,
+        whichever is smaller."""
+        bud = self._host_ram_budget()
+        if getattr(need, "basis", "") != "cgroup":
+            return bud
+        res = self._reserve_budget(ent)
+        return res if res is not None and res.gb < bud.gb else bud
+
     def _self_sized_verdict(self, cfg: dict, model_key: str, resolved_name=None,
                             requested_id=None):
         """For a model on a self-sizing engine (Strata): True when it may load
@@ -7987,20 +8053,13 @@ class MultiModelManager:
         can have an entry per engine, and only the alias says which.
         """
         from codai.models import host_ram
-        ent = cfg if (cfg or {}).get("backend") else None
-        if ent is None:
-            bts = getattr(self, "model_backend_types", {}) or {}
-            for k in (requested_id, resolved_name, model_key):
-                if k:
-                    ent = _model_entry_for(k, engine=str(bts.get(model_key) or ""))
-                    if ent:
-                        break
+        ent = self._load_entry(cfg, model_key, resolved_name, requested_id)
         declared = self._declared_ram_need(ent or {}, model_key, resolved_name,
                                            requested_id)
         if declared is True:
             return True
         if declared is not None:
-            if host_ram.verdict(declared, self._host_ram_budget()).ok:
+            if host_ram.verdict(declared, self._admission_budget(declared, ent)).ok:
                 return True
             return declared
         gib = self._self_sized_ram_need(ent or {})
@@ -8012,7 +8071,7 @@ class MultiModelManager:
             return True
         need = host_ram.Need(round(gib, 2), "cgroup",
                              f"its engine runs in a {gib:g} GiB memory cgroup")
-        if host_ram.verdict(need, self._host_ram_budget()).ok:
+        if host_ram.verdict(need, self._admission_budget(need, ent)).ok:
             return True
         return need
 
@@ -8079,7 +8138,10 @@ class MultiModelManager:
             offload_strategy=cfg.get("offload_strategy"),
             no_ram=bool(cfg.get("no_ram")),
         )
-        bud = self._host_ram_budget()
+        # A fixed memory group is also held to the reserve (see _reserve_budget).
+        _ent = (self._load_entry(cfg, model_key, resolved_name, requested_id)
+                if need.basis == "cgroup" else {})
+        bud = self._admission_budget(need, _ent)
         if host_ram.verdict(need, bud).ok:
             return
         if need.basis == "unknown":
@@ -8100,7 +8162,17 @@ class MultiModelManager:
             _trim_cpu_ram()
         except Exception:
             pass
-        if self._evict_idle_on_ram_enabled():
+        if self._evict_idle_on_ram_enabled() and bud.binding == "reserve":
+            # The reserve binds: coderai itself has to come down by the
+            # shortfall, so evict (idle models, LRU first) toward that.
+            _target = (self._get_process_ram_gb()
+                       - (need.gb - bud.gb) * 1.073741824)
+            if _target > 0:
+                self._evict_models_for_ram(_target, for_key=model_key)
+            else:
+                print(f"  the reserve cannot house a {need.gb:.1f} GiB group even "
+                      f"with nothing else resident — not evicting")
+        elif self._evict_idle_on_ram_enabled():
             _cap = self._ram_cap_gb()
             if _cap:
                 # Evict toward what THIS LOAD needs, not toward the cap.
@@ -8140,7 +8212,7 @@ class MultiModelManager:
                 # it to admit another load just trades one reload for another.
                 self.unload_idle_models(30.0)
 
-        bud = self._host_ram_budget()
+        bud = self._admission_budget(need, _ent)
         if host_ram.verdict(need, bud).ok:
             print(f"  host RAM freed — {bud.gb:.1f} GB now available, load admitted")
             return

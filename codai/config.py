@@ -367,6 +367,11 @@ class OffloadConfig:
     # codai/models/host_ram.py. Off means loads proceed as they did before.
     ram_admission: bool = True
     ram_admission_floor_gb: float = 4.0     # host RAM kept free for OS + engines
+    # Host RAM, in GiB, coderai as a whole leaves to everything else on the
+    # machine: what ram_keep_gb "auto" means on every engine and model (0 = the
+    # built-in sibling reserve, host_ram.sibling_keep_gb(), 7 GiB). See
+    # host_ram.default_keep_gb and engine_cgroup.check_fixed.
+    ram_keep_gb: float = 0.0
     # Unload a model that has gone untouched for this long, in seconds (0 = never).
     #
     # Eviction already frees a model when something else needs the memory, so this
@@ -1199,10 +1204,14 @@ class LlamaSrvConfig:
     # nothing changes unless asked), "auto" (used when there is one and a reserve
     # applies), "on" (refuse to launch without one).
     ram_cgroup: str = "off"
-    # The host RAM the server must leave to everything else: "auto" = coderai's
-    # sibling reserve, "engine" = none, or a number of GiB.
+    # The host RAM the server must leave to everything else: "auto" = the
+    # machine-wide reserve (offload.ram_keep_gb, else coderai's sibling reserve),
+    # "engine" = none, or a number of GiB.
     ram_keep_gb: str = "auto"
     # A fixed group size in GiB (0 = the RAM available at launch minus ram_keep_gb).
+    # A fixed size must leave ram_keep_gb of the host's total, and the launch is
+    # refused (503, retryable; idle models are unloaded first) while it plus what
+    # the rest of coderai holds would not.
     ram_cgroup_gb: float = 0.0
     # The smallest group the server may start in, in GiB: a load is refused (503,
     # retryable) while the RAM free gives it less, instead of thrashing. 0 = what
@@ -1394,9 +1403,9 @@ class StrataConfig(ManagedEngineConfig):
     # Host RAM Strata leaves free when it sizes its RAM expert tier at start
     # (STRATA_RAM_KEEP_GIB). Strata takes everything available minus its own
     # 4 GiB, which is exactly coderai's host-RAM floor -- so every other engine
-    # on the host is left unable to load anything afterwards. "auto" = coderai's
-    # floor + one load's staging + a margin (codai/models/host_ram.py
-    # sibling_keep_gb(), 7 GiB): about 3 GiB of experts fewer than Strata alone
+    # on the host is left unable to load anything afterwards. "auto" =
+    # offload.ram_keep_gb when set, else coderai's floor + one load's staging + a
+    # margin (codai/models/host_ram.py sibling_keep_gb(), 7 GiB): about 3 GiB of experts fewer than Strata alone
     # would take. A number = that many GiB; "engine" = Strata's own sizing,
     # which "auto" also means on a RunPod pod (Strata is alone there).
     #
@@ -1431,7 +1440,9 @@ class StrataConfig(ManagedEngineConfig):
     # 25 GiB and 1.4 tok/s on a 378K-token conversation, where a fixed 46 GiB
     # (8.8 GiB left on a 54.8 GiB host) measured 4.6-6.1 tok/s. The rest of the
     # host then has what is left of the RAM; idle pages go to swap. It must
-    # still leave ram_keep_gb of the host's total RAM, or the launch refuses.
+    # still leave ram_keep_gb of the host's total RAM, or the launch refuses;
+    # it plus what the rest of coderai holds must too, or the launch is refused
+    # (503, retryable) until other models are unloaded.
     ram_cgroup_gb: float = 0.0
     # How far the cgroup's memory.high sits below memory.max, in GiB (0 = equal:
     # no throttling band, reclaim still happens inside the limit and the only
@@ -2937,6 +2948,7 @@ class ConfigManager:
                 "ram_watch_cuda": self.config.offload.ram_watch_cuda,
                 "ram_admission": self.config.offload.ram_admission,
                 "ram_admission_floor_gb": self.config.offload.ram_admission_floor_gb,
+                "ram_keep_gb": self.config.offload.ram_keep_gb,
                 "gpu_split": self.config.offload.gpu_split,
                 "tensor_split": self.config.offload.tensor_split,
                 "split_strategy": self.config.offload.split_strategy,

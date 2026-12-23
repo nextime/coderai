@@ -1357,6 +1357,8 @@ def main():
     # kernel's OOM killer take the engine (codai/models/host_ram.py).
     global_args.ram_admission = config.offload.ram_admission
     global_args.ram_admission_floor_gb = config.offload.ram_admission_floor_gb
+    # The machine-wide host-RAM reserve (ram_keep_gb "auto"; host_ram.default_keep_gb).
+    global_args.ram_keep_gb = getattr(config.offload, "ram_keep_gb", 0.0)
     # Cross-backend GPU pooling defaults (per-model config can override). Read by
     # the GGUF loader to set llama.cpp split_mode/tensor_split.
     global_args.gpu_split = getattr(config.offload, "gpu_split", False)

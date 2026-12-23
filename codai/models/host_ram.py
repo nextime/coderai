@@ -88,6 +88,22 @@ def sibling_keep_gb(floor_gb: float = DEFAULT_FLOOR_GB,
                  + max(0.0, float(margin_gb)), 2)
 
 
+def default_keep_gb() -> float:
+    """The host RAM coderai as a whole leaves to everything else, in GiB: what
+    ``ram_keep_gb: "auto"`` means on an engine or a model.
+
+    ``offload.ram_keep_gb`` when set above 0 (the machine-wide reserve: a host
+    that must keep a fixed amount for other work sets it once), else
+    :func:`sibling_keep_gb`."""
+    try:
+        from codai.api.state import get_global_args
+        ga = get_global_args()
+        v = float(getattr(ga, "ram_keep_gb", 0) or 0) if ga is not None else 0.0
+    except Exception:
+        v = 0.0
+    return round(v, 2) if v > 0 else sibling_keep_gb()
+
+
 # Strategies that put the weights on the HOST by design, rather than as overflow.
 # For these the host cost is the model's whole footprint, not the part that missed
 # the GPU: that is what the operator asked for.

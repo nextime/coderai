@@ -46,8 +46,8 @@ def ram_keep_gib(cfg) -> Optional[float]:
         # and every GiB kept free there is a GiB of experts read from the volume.
         if os.environ.get("RUNPOD_POD_ID"):
             return None
-        from codai.models.host_ram import sibling_keep_gb
-        return sibling_keep_gb()
+        from codai.models.host_ram import default_keep_gb
+        return default_keep_gb()
     try:
         v = float(raw)
     except ValueError:
@@ -216,7 +216,7 @@ def use_cgroup(cfg) -> bool:
     return have and (ram_keep_gib(cfg) is not None or fixed_cgroup_gib(cfg) > 0)
 
 
-def cgroup_limit_gib(cfg) -> Optional[float]:
+def cgroup_limit_gib(cfg, group: str = "") -> Optional[float]:
     """Strata's whole share: coderai's share of the host less the reserve
     (:func:`codai.models.engine_cgroup.share_gib`).
 
@@ -225,17 +225,17 @@ def cgroup_limit_gib(cfg) -> Optional[float]:
     inside it (it reads its group's memory.max), and its file cache is charged
     to it, so the reserve is enforced by the kernel rather than estimated.
     """
+    from codai.models import engine_cgroup
     fixed = fixed_cgroup_gib(cfg)
     if fixed:
-        keep, total = ram_keep_gib(cfg), _mem_total_gib()
-        if keep is not None and total is not None and fixed > total - keep:
-            raise RuntimeError(f"strata: ram_cgroup_gb {fixed:g} would leave less than the "
-                               f"{keep:g} GiB reserve of the host's {total:g} GiB")
+        # What the rest of coderai holds counts against the reserve, as it does
+        # for an unfixed share (engine_cgroup.check_fixed).
+        engine_cgroup.check_fixed(fixed, ram_keep_gib(cfg), _mem_total_gib(),
+                                  engine_cgroup.held_by_others_gib(group), "strata", group)
         return fixed
     keep, avail = ram_keep_gib(cfg), _mem_available_gib()
     if keep is None or avail is None:
         return None
-    from codai.models import engine_cgroup
     return engine_cgroup.share_gib(keep, avail, _mem_total_gib(), engine_cgroup.coderai_anon_gib())
 
 
@@ -458,11 +458,12 @@ class StrataAdapter(EngineAdapter):
         # it, its own headroom only has to cover its working set, and parking
         # stops at Strata's own floors (they are measured in the group).
         from codai.models import engine_cgroup
-        limit = cgroup_limit_gib(cfg)
+        gname = f"strata-{_slug(name)}"
+        limit = cgroup_limit_gib(cfg, gname)
         if limit is None or limit < 2:
             raise RuntimeError(f"strata: only {limit} GiB would be left for it after the "
                                f"{ram_keep_gib(cfg)} GiB reserve")
-        group = engine_cgroup.prepare(f"strata-{_slug(name)}", int(limit * engine_cgroup.GiB),
+        group = engine_cgroup.prepare(gname, int(limit * engine_cgroup.GiB),
                                       high_margin=engine_cgroup.high_margin_bytes(cfg, "strata"))
         keep = relaunch_keep_gib(cfg, state, ram_self_gib(cfg), avail=limit)
         env = self._env(cfg, root, state, key, keep=keep, planned=True)

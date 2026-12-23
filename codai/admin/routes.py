@@ -4472,6 +4472,7 @@ def build_settings_dict(c, gpu_cards):
             "ram_watch_cuda": c.offload.ram_watch_cuda,
             "ram_admission": c.offload.ram_admission,
             "ram_admission_floor_gb": c.offload.ram_admission_floor_gb,
+            "ram_keep_gb": c.offload.ram_keep_gb,
             "gpu_split": c.offload.gpu_split,
             "tensor_split": c.offload.tensor_split,
             "split_strategy": c.offload.split_strategy,
@@ -4979,6 +4980,15 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
         if "ram_admission_floor_gb" in off:
             c.offload.ram_admission_floor_gb = float(
                 off["ram_admission_floor_gb"] or c.offload.ram_admission_floor_gb)
+        if "ram_keep_gb" in off:
+            try:
+                _keep = float(off["ram_keep_gb"] or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400,
+                                    detail="offload.ram_keep_gb must be a number of GiB")
+            if _keep < 0:
+                raise HTTPException(status_code=400, detail="offload.ram_keep_gb must be >= 0")
+            c.offload.ram_keep_gb = _keep
         c.offload.gpu_split = bool(off.get("gpu_split", c.offload.gpu_split))
         if "tensor_split" in off:
             c.offload.tensor_split = off["tensor_split"] or None
@@ -5016,6 +5026,7 @@ async def api_save_settings(request: Request, username: str = Depends(require_ad
                 ga.ram_watch_cuda = c.offload.ram_watch_cuda
                 ga.ram_admission = c.offload.ram_admission
                 ga.ram_admission_floor_gb = c.offload.ram_admission_floor_gb
+                ga.ram_keep_gb = c.offload.ram_keep_gb
                 ga.gpu_split = c.offload.gpu_split
                 ga.tensor_split = c.offload.tensor_split
                 ga.split_strategy = c.offload.split_strategy
