@@ -4102,7 +4102,6 @@ async def decision(request: DecisionRequest):
 from codai.pydantic.textrequest import CompletionRequest
 
 
-@router.post("/v1/completions", summary="Legacy text completions")
 def _hold_loaded(model_key, obj):
     """The request that LOADED its model holds it like one that found it loaded.
 
@@ -4122,6 +4121,7 @@ def _hold_loaded(model_key, obj):
     return acq[0]
 
 
+@router.post("/v1/completions", summary="Legacy text completions")
 async def completions(request: CompletionRequest):
     """Legacy text completions endpoint (for backward compatibility)."""
     # Get the model for this request
