@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 import sys
@@ -274,3 +275,23 @@ async def test_execute_broker_request_rejects_unsupported_endpoint():
             "message": "Unsupported endpoint: /internal",
         },
     }
+
+
+@pytest.mark.anyio("asyncio")
+async def test_execute_internal_request_returns_a_streamed_body():
+    """The caller was reported as disconnected as soon as the request was read, so
+    a StreamingResponse stopped before its first chunk."""
+    from fastapi.responses import StreamingResponse
+    app = FastAPI()
+
+    async def chunks():
+        for part in ("one ", "two"):
+            await asyncio.sleep(0.01)
+            yield part
+
+    @app.get("/v1/stream")
+    async def stream():
+        return StreamingResponse(chunks(), media_type="text/event-stream")
+
+    response = await execute_internal_request(app, method="GET", path="/v1/stream")
+    assert response["status_code"] == 200 and response["body"] == b"one two"

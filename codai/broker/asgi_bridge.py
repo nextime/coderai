@@ -1,5 +1,6 @@
 """Helpers for executing in-process ASGI HTTP requests."""
 
+import asyncio
 import base64
 import logging
 import uuid
@@ -123,10 +124,14 @@ async def execute_internal_request(app, *, method, path, headers=None, query=Non
 
     response = {"status_code": 500, "headers": {}, "body": b""}
     request_sent = False
+    answered = asyncio.Event()
 
     async def receive():
         nonlocal request_sent
         if request_sent:
+            # Not before the answer is complete: a handler that listens for its
+            # client leaving would take this caller for gone and stop the model.
+            await answered.wait()
             return {"type": "http.disconnect"}
         request_sent = True
         return {
@@ -144,6 +149,8 @@ async def execute_internal_request(app, *, method, path, headers=None, query=Non
             }
         elif message["type"] == "http.response.body":
             response["body"] += message.get("body", b"")
+            if not message.get("more_body", False):
+                answered.set()
 
     await app(scope, receive, send)
 
