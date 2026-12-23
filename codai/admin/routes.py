@@ -3258,6 +3258,21 @@ async def api_model_configure(request: Request, username: str = Depends(require_
             entry["distribute"] = blk
         else:
             entry.pop("distribute", None)
+    # Models that hold VRAM on more than one card (codai/frontproxy/multicard.py):
+    # the cards used besides the engine's, and which of them may evict it.
+    # Unset/blank = the engine's card only, evicted by any request needing it.
+    from codai.frontproxy.multicard import parse_cards as _parse_cards
+    for _ck in ("uses_cards", "evicted_by_cards"):
+        if _ck not in data:
+            # A caller that does not edit them (the API, an older page) keeps them.
+            if _parse_cards(_prev_entry.get(_ck)):
+                entry[_ck] = _parse_cards(_prev_entry.get(_ck))
+            continue
+        _cv = _parse_cards(data.get(_ck))
+        if _cv:
+            entry[_ck] = _cv
+        else:
+            entry.pop(_ck, None)
     # Parts of a video pipeline on other machines (codai/cluster/components.py).
     if "components" in data:
         src = data.get("components") if isinstance(data.get("components"), dict) else {}

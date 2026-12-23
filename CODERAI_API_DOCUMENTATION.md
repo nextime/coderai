@@ -2508,6 +2508,7 @@ debugging VRAM contention or a thermal pause will see them in the logs.
 |---|---|---|
 | `GET` | `/internal/engine-state` | This engine's loaded models, VRAM and queue depth |
 | `POST` | `/internal/evict-vram` | A co-located sibling asks this engine to release VRAM it is holding |
+| `POST` | `/internal/evict-model` | The front asks this engine to unload one model because a request on another card needs a card that model also holds (`uses_cards` / `evicted_by_cards`) |
 | `POST` | `/internal/gpu-reserve` | A sibling reserves the card for an exclusive op (so this engine will not load a model and contend with its training VRAM) |
 | `POST` | `/internal/gpu-release` | Lift that reservation |
 | `POST` | `/internal/thermal-pause` | Pause at the next safe point — request entry, or between tokens |
@@ -3520,6 +3521,7 @@ They are still part of the HTTP surface, which is why they are listed here.
 |---|---|---|---|
 | `GET` | `/internal/engine-state` | This engine's loaded models, VRAM and queue depth | `api/app`, `system_app` |
 | `POST` | `/internal/evict-vram` | A co-located sibling asks this engine to release VRAM | `api/app` |
+| `POST` | `/internal/evict-model` | The front asks this engine to unload one model spanning two cards | `api/app` |
 | `POST` | `/internal/gpu-release` | Lift a sibling's GPU reservation | `api/app` |
 | `POST` | `/internal/gpu-reserve` | A sibling reserves the card for an exclusive op | `api/app` |
 | `POST` | `/internal/reload-config` | Re-read `config.json` / `models.json` after an admin edit | `api/app`, `system_app` |

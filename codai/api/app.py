@@ -767,6 +767,35 @@ async def internal_evict_vram(request: Request):
         return {"ok": False, "error": str(e), "freed_gb": 0.0}
 
 
+@app.post("/internal/evict-model", include_in_schema=False)
+async def internal_evict_model(request: Request):
+    """The front asks this engine to unload ONE model: a request on another
+    card needs a card this model also holds (a model spanning two cards, see
+    codai/frontproxy/multicard.py), and the engine owning that card cannot evict
+    what it did not load. A busy model finishes its answers in flight first
+    (bounded by ``wait_timeout``, else server.gpu_swap_wait_timeout_s)."""
+    import asyncio, json as _json
+    try:
+        data = _json.loads((await request.body()) or b"{}") or {}
+    except Exception:
+        data = {}
+    name = str(data.get("model") or "").strip()
+    if not name:
+        return {"ok": False, "error": "model required", "evicted": []}
+    try:
+        wait_timeout = float(data.get("wait_timeout") or 0.0) or None
+    except (TypeError, ValueError):
+        wait_timeout = None
+    try:
+        from codai.models.manager import multi_model_manager
+        res = await asyncio.to_thread(
+            multi_model_manager.release_model_for_card, name, wait_timeout,
+            str(data.get("reason") or ""))
+        return {"ok": True, **res}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "evicted": []}
+
+
 @app.post("/internal/gpu-reserve", include_in_schema=False)
 async def internal_gpu_reserve(request: Request):
     """A co-located sibling engine (same GPU) reserves the card for an exclusive op

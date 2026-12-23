@@ -97,6 +97,7 @@ OVERRIDES = {
     # Front ↔ engine control plane
     "GET /internal/engine-state": "This engine's loaded models, VRAM and queue depth",
     "POST /internal/evict-vram": "A co-located sibling asks this engine to release VRAM",
+    "POST /internal/evict-model": "The front asks this engine to unload one model spanning two cards",
     "POST /internal/gpu-reserve": "A sibling reserves the card for an exclusive op",
     "POST /internal/gpu-release": "Lift a sibling's GPU reservation",
     "POST /internal/thermal-pause": "Front-driven thermal pause at the next safe point",

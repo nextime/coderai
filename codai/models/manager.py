@@ -7585,6 +7585,64 @@ class MultiModelManager:
         return {"freed_gb": _freed(), "evicted": evicted,
                 "timed_out": timed_out, "failed": failed, "mutual": mutual}
 
+    def release_model_for_card(self, name: str, wait_timeout: float = None,
+                               reason: str = "") -> dict:
+        """Unload ONE model because a request on another card needs a card it
+        also holds (a multi-card model: see codai/frontproxy/multicard.py).
+
+        The engine owning that other card cannot evict a model it did not load,
+        so the front asks this engine. ``name`` is the key this engine reports
+        the model under (exact match first, then the same loose match as the
+        admin unload). A busy model takes no new request, finishes the answers
+        in flight -- bounded by ``wait_timeout`` (server.gpu_swap_wait_timeout_s
+        when None) -- and is then evicted; still serving at the limit, it is
+        left loaded and reported in ``timed_out`` (the front refuses its
+        request with 429).
+
+        Returns ``{"evicted", "timed_out", "failed", "was_loaded"}``."""
+        keys = list(self.models.keys()) + [k for k in self.model_pools.keys()
+                                           if k not in self.models]
+        key = name if name in keys else None
+        if key is None and name:
+            tail = str(name).split("/")[-1]
+            for k in keys:
+                if k.endswith(f":{name}") or k.split("/")[-1] == tail:
+                    key = k
+                    break
+        out = {"evicted": [], "timed_out": [], "failed": [], "was_loaded": False}
+        if key is None:
+            return out
+        out["was_loaded"] = True
+        if wait_timeout is None or wait_timeout <= 0:
+            wait_timeout = self._swap_wait_timeout_s()
+        why = reason or "another card's request needed a card it also uses"
+        with self._leaving_mark(key):
+            if self._is_key_busy(key):
+                print(f"  [multi-card] '{key}' is serving — it takes no new request; "
+                      f"waiting for its answers in flight, then releasing it "
+                      f"(safety limit {wait_timeout:.0f}s)")
+                if not self._wait_until_idle(key, timeout=wait_timeout):
+                    out["timed_out"].append(key)
+                    print(f"  [multi-card] ✖ '{key}' was still serving after "
+                          f"{wait_timeout:.0f}s: NOT released", flush=True)
+                    return out
+            if key not in self.models and key not in self.model_pools:
+                out["evicted"].append(key)       # went while we waited
+                return out
+            try:
+                print(f"  [multi-card] releasing '{key}' ({why})")
+                self._evict_one(key, reason=f"multi-card: {why}")
+                if key == self.active_in_vram:
+                    self.active_in_vram = None
+                out["evicted"].append(key)
+            except EvictionFailed as e:
+                out["failed"].append(key)
+                print(f"  [multi-card] '{key}' could not be released: {e}")
+            except Exception as e:
+                out["failed"].append(key)
+                print(f"  [multi-card] failed to release '{key}': {e}")
+        return out
+
     def ensure_vram_for(self, model_key: str, resolved_name: str = None,
                         extra_vram_gb: float = 0.0, requested_id: str = None) -> None:
         """Make room in VRAM for a model about to load — ANY type, ANY load mode.

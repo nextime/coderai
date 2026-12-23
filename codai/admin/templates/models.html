@@ -711,6 +711,14 @@ window.__DEFAULT_WHISPER_SERVER_PATH__ = {{ default_whisper_server_path|tojson }
           Fall back to another engine if the pinned one is unavailable
         </label>
         <span class="form-hint" style="font-size:11px">When off (default), a request fails if the pinned engine is down/busy-unreachable instead of running on a different card.</span>
+        <div style="margin-top:.6rem;border-top:1px dashed var(--border,#333);padding-top:.5rem">
+          <label class="form-label" style="font-weight:600;margin:0">Other cards this model uses <span class="muted" style="font-weight:400">— a model spanning two cards</span></label>
+          <input type="text" id="cfg-uses-cards" class="form-input" placeholder="blank = only its engine's card   (e.g. radeon)">
+          <span class="form-hint" style="font-size:11px">Cards the model holds VRAM on besides its engine's own: <b>radeon</b>/<b>amd</b>, <b>intel</b>, <b>nvidia</b>, a CUDA index or a GPU UUID, comma separated. Use it when the engine reaches another card by itself (a layer split, or a cache the engine keeps in that card's VRAM, e.g. through its environment). Loading the model first evicts whatever the other engines hold on those cards.</span>
+          <label class="form-label" style="font-weight:600;margin:.5rem 0 0">Cards whose requests may evict it</label>
+          <input type="text" id="cfg-evicted-by-cards" class="form-input" placeholder="blank = any card it uses   (e.g. nvidia)">
+          <span class="form-hint" style="font-size:11px">While the model is loaded, a request for another model that has to load on one of these cards evicts it. A request that would load on one of its <b>other</b> cards is refused with <b>429</b> (<i>queue busy, retry in 15 minutes</i>, Retry-After 900) until the model is unloaded. Models already loaded on a card are served either way.</span>
+        </div>
       </div>
       <div class="form-row" id="cfg-gpu-split-row" style="margin-top:.75rem;display:none;border:1px solid var(--border,#333);border-radius:8px;padding:.6rem">
         <label class="form-label" style="font-weight:600">Split strategy <span class="muted" style="font-weight:400">(when ratio is auto)</span></label>
@@ -4791,6 +4799,9 @@ function openCfgModal(idx, cfgIdx){
   // first engine if none); otherwise show the single-card pin. Ratio fills the field.
   _populateEnginePin(s.gpu_split ? ('__split__:' + ((s.engine || '').trim() || (_engineNames[0] || ''))) : (s.engine || ''));
   document.getElementById('cfg-engine-fallback').checked = !!s.engine_fallback;
+  { const _cl = v => Array.isArray(v) ? v.join(', ') : (v || '');
+    const _u = document.getElementById('cfg-uses-cards'); if (_u) _u.value = _cl(s.uses_cards);
+    const _e = document.getElementById('cfg-evicted-by-cards'); if (_e) _e.value = _cl(s.evicted_by_cards); }
   document.getElementById('cfg-tensor-split').value = s.tensor_split || '';
   document.getElementById('cfg-split-strategy').value = s.split_strategy || 'vram';
   document.getElementById('cfg-split-secondary-cap').value =
@@ -6137,6 +6148,10 @@ async function saveModelConfig(){
     engine:            (function(){ const v=document.getElementById('cfg-engine').value.trim();
                           return v.startsWith('__split__:') ? (v.slice(10) || null) : (v || null); })(),
     engine_fallback:   document.getElementById('cfg-engine-fallback').checked,
+    // Multi-card model: other cards it uses, and which cards may evict it
+    // (blank = its engine's card only / any card it uses).
+    uses_cards:        ((document.getElementById('cfg-uses-cards') || {}).value || '').trim(),
+    evicted_by_cards:  ((document.getElementById('cfg-evicted-by-cards') || {}).value || '').trim(),
     gpu_split:         document.getElementById('cfg-engine').value.trim().startsWith('__split__:'),
     tensor_split:      (document.getElementById('cfg-engine').value.trim().startsWith('__split__:')
                           ? (document.getElementById('cfg-tensor-split').value.trim() || null) : null),

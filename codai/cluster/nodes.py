@@ -182,7 +182,8 @@ def aggregate_state(registry, rpc_endpoints: Optional[list] = None,
 #: is the one that spreads them.
 _HEAD_ONLY = ("engine", "engine_fallback", "runpod", "host", "gpu_split",
               "tensor_split", "split_strategy", "split_secondary_cap_gb",
-              "node_path", "node_paths", "cluster_source", "placement")
+              "node_path", "node_paths", "cluster_source", "placement",
+              "uses_cards", "evicted_by_cards")
 
 
 def portable_entry(entry: dict) -> dict:

@@ -70,6 +70,7 @@ from codai.frontproxy.registry import EngineRegistry
 from codai.frontproxy.engine_supervisor import EngineSupervisor
 from codai.frontproxy import router as _router
 from codai.frontproxy.reqqueue import FrontQueue, QueueFull
+from codai.frontproxy.multicard import parse_cards as _parse_cards
 
 # Hop-by-hop headers that must not be forwarded verbatim (RFC 7230 §6.1) plus
 # length/host headers that the client/StreamingResponse recompute.
@@ -163,6 +164,14 @@ class FrontProxy:
         # same-model requests before swapping. Keyed by the engines' shared-GPU
         # selector; created lazily for engines that actually have a co-located sibling.
         self._swap_gates = {}
+        # Models that hold VRAM on more than one card (codai/frontproxy/multicard.py):
+        # key -> (monotonic time admitted, engine) for a request just let through,
+        # so the cards count as held before the engine reports the model; one lock
+        # so two admissions never plan against the same holders at once; the
+        # NVIDIA UUID list canonical card ids are resolved against (lazy).
+        self._mc_claims: dict = {}
+        self._mc_lock = None
+        self._mc_uuids = None
         # Per-engine request-rate throttle state (engine name → asyncio.Lock /
         # per-engine throttle lock & token. See _rate_acquire/_rate_release.
         self._rate_locks: dict = {}
@@ -614,6 +623,14 @@ class FrontProxy:
         # A parked on-demand engine starts now, overlapping its boot with the
         # gates below; the request waits for it just before it is forwarded.
         await self._wake_engine(engine, f"request for {model or path}")
+        _mc_refused = await self._multicard_admit(engine, model, path, method)
+        if _mc_refused:
+            from codai.frontproxy.multicard import BUSY_MESSAGE, RETRY_AFTER_S
+            return {"status_code": 429,
+                    "headers": {"content-type": "application/json",
+                                "retry-after": str(RETRY_AFTER_S)},
+                    "body": _json.dumps({"error": BUSY_MESSAGE,
+                                         "reason": _mc_refused}).encode()}
         send_headers = {k: v for k, v in (headers or {}).items()
                         if k.lower() not in _DROP_REQ}
         # Mark this as a broker-relayed, already-authenticated request so the engine
@@ -779,6 +796,13 @@ class FrontProxy:
             yield 'data: {"error":"No engine is ready yet."}\n\n'
             return
         await self._wake_engine(engine, f"request for {model or path}")
+        _mc_refused = await self._multicard_admit(engine, model, path, method)
+        if _mc_refused:
+            from codai.frontproxy.multicard import BUSY_MESSAGE, RETRY_AFTER_S
+            yield "data: " + _json.dumps({"error": BUSY_MESSAGE, "status": 429,
+                                          "retry_after": RETRY_AFTER_S,
+                                          "reason": _mc_refused}) + "\n\n"
+            return
         send_headers = {k: v for k, v in (headers or {}).items()
                         if k.lower() not in _DROP_REQ}
         if self.internal_token:
@@ -1072,7 +1096,12 @@ class FrontProxy:
                                             if isinstance(m.get("runpod_spillover"), dict) else None),
                        # Work-parallel fan-out over engines/nodes (cluster/fanout.py).
                        "distribute": (m.get("distribute")
-                                      if isinstance(m.get("distribute"), dict) else None)}
+                                      if isinstance(m.get("distribute"), dict) else None),
+                       # Cards the model uses besides its engine's, and which of
+                       # its cards may evict it (codai/frontproxy/multicard.py).
+                       "alias": (m.get("alias") or "").strip().lower() or None,
+                       "uses_cards": _parse_cards(m.get("uses_cards")),
+                       "evicted_by_cards": _parse_cards(m.get("evicted_by_cards"))}
                 for field_ in (m.get("path"), m.get("id"), m.get("alias")):
                     if not field_:
                         continue
@@ -1655,6 +1684,246 @@ class FrontProxy:
                 token[0].release(token[1])
             except Exception:
                 pass
+
+    # ------------------------------------------------------------ multi-card
+    #: How long a multi-card model just admitted counts as holding its cards
+    #: before its engine reports it (resident, answering or queued for it) --
+    #: and only until that engine answers a poll taken after the admission.
+    _MC_CLAIM_GRACE_S = 60.0
+
+    def _mc_nvidia_uuids(self) -> list:
+        if getattr(self, "_mc_uuids", None) is None:
+            try:
+                from codai.frontproxy.gpu_detect import nvidia_gpus
+                self._mc_uuids = [g.get("uuid") for g in nvidia_gpus() if g.get("uuid")]
+            except Exception:
+                self._mc_uuids = []
+        return self._mc_uuids
+
+    def _mc_canon(self, selectors) -> frozenset:
+        from codai.frontproxy.engine_supervisor import canonical_cards
+        if isinstance(selectors, (list, tuple, set, frozenset)):
+            selectors = ",".join(str(x) for x in selectors)
+        return canonical_cards(selectors or "", self._mc_nvidia_uuids())
+
+    def _mc_cards_of(self, engine) -> frozenset:
+        """The physical cards a LOCAL engine owns (canonical ids); empty for a
+        cluster node, the system worker or an engine with no card selector."""
+        if engine is None or getattr(engine, "remote", False) \
+                or getattr(engine, "role", "engine") == "system":
+            return frozenset()
+        sel = ((getattr(engine, "env", None) or {}).get("CODERAI_ENGINE_GPUS") or "").strip()
+        return self._mc_canon(sel) if sel else frozenset()
+
+    def _mc_local_engines(self) -> list:
+        try:
+            return [e for e in self.registry.all()
+                    if not getattr(e, "remote", False)
+                    and getattr(e, "role", "engine") != "system"]
+        except Exception:
+            return []
+
+    def _mc_records(self) -> list:
+        """The models.json records that name cards besides their engine's."""
+        if not getattr(self, "_models_path", None):
+            return []
+        self._model_info("\x00")          # refreshes the map on an mtime change
+        seen, out = set(), []
+        for rec in (getattr(self, "_pins", None) or {}).values():
+            if id(rec) in seen or not rec.get("uses_cards") or not rec.get("model_id"):
+                continue
+            seen.add(id(rec))
+            out.append(rec)
+        return out
+
+    def _mc_describe(self, key: str, engine, rec: dict, loaded_key=None):
+        from codai.frontproxy.multicard import Holder
+        own = self._mc_cards_of(engine)
+        every = own | self._mc_canon(rec.get("uses_cards") or [])
+        if rec.get("evicted_by_cards"):
+            ev = self._mc_canon(rec.get("evicted_by_cards")) & every
+        else:
+            ev = every
+        return Holder(key=key, engine=engine, own_cards=own, all_cards=every,
+                      evictable_by=frozenset(ev), loaded_key=loaded_key)
+
+    def _mc_holder(self, rec: dict):
+        """The multi-card model of ``rec`` as a Holder when it holds its cards:
+        loaded on an engine, answering, waiting at the front for its engine, or
+        admitted a moment ago. None when it holds nothing."""
+        key = (rec.get("model_id") or "").lower()
+        if not key:
+            return None
+        engines = self._mc_local_engines()
+        names = {key, rec.get("alias") or key}
+        shared_path = (rec.get("path") or "").lower()
+        for e in engines:
+            for m in (getattr(e, "loaded_models", None) or ()):
+                ml = str(m).lower()
+                # By id or alias. A file path is not proof: two entries may
+                # serve one file (one with the extra card, one without), and
+                # the path then means whichever entry was read last.
+                if ml in names or (ml != shared_path
+                                   and self._model_info(str(m)) is rec):
+                    return self._mc_describe(key, e, rec, loaded_key=str(m))
+        for e in engines:
+            for meta in list((getattr(e, "active", None) or {}).values()):
+                if self._queue_key((meta or {}).get("model")) == key:
+                    return self._mc_describe(key, e, rec)
+        pinned = self._engine_by_name(rec.get("engine")) if rec.get("engine") else None
+        waiting = False
+        for gate in list((getattr(self, "_swap_gates", None) or {}).values()):
+            try:
+                snap = gate.snapshot()
+            except Exception:
+                continue
+            if key in (snap.get("running_by") or {}) or any(
+                    w.get("key") == key for w in snap.get("waiting") or ()):
+                waiting = True
+        try:
+            for w in self.reqqueue.snapshot():
+                if self._queue_key(w.get("model")) == key:
+                    waiting = True
+                    pinned = pinned or self._engine_by_name(w.get("engine"))
+        except Exception:
+            pass
+        claim = (getattr(self, "_mc_claims", None) or {}).get(key)
+        if claim is not None:
+            at, ceng = claim
+            fresh = (time.monotonic() - at < self._MC_CLAIM_GRACE_S
+                     and float(getattr(ceng, "last_ok", 0.0) or 0.0) <= at)
+            if fresh:
+                return self._mc_describe(key, ceng, rec)
+            self._mc_claims.pop(key, None)
+        if waiting and pinned is not None:
+            return self._mc_describe(key, pinned, rec)
+        return None
+
+    def _mc_plan(self, engine, model, recs):
+        from codai.frontproxy.multicard import plan_admission
+        key = self._queue_key(model)
+        rec = self._model_info(model)
+        req_mc = self._mc_describe(key, engine, rec) if rec.get("uses_cards") else None
+        holders = [h for h in (self._mc_holder(r) for r in recs) if h is not None]
+        engines = [(e, self._mc_cards_of(e), bool(getattr(e, "loaded_models", None)))
+                   for e in self._mc_local_engines()]
+        plan = plan_admission(
+            req_key=key, req_engine=engine,
+            req_cards=(req_mc.all_cards if req_mc is not None else self._mc_cards_of(engine)),
+            req_resident=self._resident_on(engine, key),
+            req_multicard=req_mc, holders=holders, engines=engines)
+        return plan, req_mc
+
+    async def _multicard_admit(self, engine, model, path, method) -> Optional[str]:
+        """Apply the multi-card rules (codai/frontproxy/multicard.py) to a GPU
+        request before it goes to ``engine``: evict a multi-card model whose
+        card this request needs and may take, clear the cards a multi-card
+        model borrows before it loads. Returns None to go ahead, or the reason
+        the request must be refused (429, Retry-After 900)."""
+        if str(method).upper() != "POST" or not _router.is_gpu_inference_path(path):
+            return None
+        if engine is None or self._computed_off_this_gpu(engine, model, path):
+            return None
+        recs = self._mc_records()
+        if not recs:
+            return None                       # no multi-card model configured
+        plan, req_mc = self._mc_plan(engine, model, recs)
+        if not (plan.refuse or plan.evict_models or plan.clear_engines):
+            # Nothing to evict or refuse: no lock, so a request that touches no
+            # multi-card model never waits behind one that is making room.
+            if req_mc is not None:
+                self.__dict__.setdefault("_mc_claims", {})[req_mc.key] = (
+                    time.monotonic(), engine)
+            return None
+        import asyncio as _a
+        if getattr(self, "_mc_lock", None) is None:
+            self._mc_lock = _a.Lock()
+        async with self._mc_lock:
+            # Planned again under the lock: another admission may have changed
+            # what holds the cards while this one waited for it.
+            plan, req_mc = self._mc_plan(engine, model, recs)
+            if plan.refuse:
+                print(f"[front] [multi-card] refused {model!r} on {engine.name}: "
+                      f"{plan.refuse}", flush=True)
+                return plan.refuse
+            for eng, h, why in plan.evict_models:
+                if not h.loaded_key:
+                    why2 = f"'{h.key}' is loading or answering and holds the card"
+                    print(f"[front] [multi-card] refused {model!r}: {why2}", flush=True)
+                    return why2
+                ok, detail = await self._mc_evict_model(eng, h, why)
+                if not ok:
+                    return f"'{h.key}' could not be released: {detail}"
+            for eng, why in plan.clear_engines:
+                ok, detail = await self._mc_clear_engine(eng, why)
+                if not ok:
+                    return f"card of engine '{eng.name}' could not be cleared: {detail}"
+            if req_mc is not None:
+                self.__dict__.setdefault("_mc_claims", {})[req_mc.key] = (
+                    time.monotonic(), engine)
+        return None
+
+    def _mc_post_timeout(self):
+        return httpx.Timeout(connect=10.0, read=None, write=30.0, pool=30.0)
+
+    async def _mc_post(self, engine, path: str, payload: dict):
+        headers = {"x-coderai-internal": getattr(self, "internal_token", None) or ""}
+        return await self._lc(engine).post(engine.url + path, json=payload,
+                                           headers=headers,
+                                           timeout=self._mc_post_timeout())
+
+    async def _mc_evict_model(self, engine, holder, why: str):
+        """Ask ``engine`` to unload one multi-card model (it waits for the
+        model's answers in flight, bounded by server.gpu_swap_wait_timeout_s)."""
+        print(f"[front] [multi-card] evicting '{holder.key}' from {engine.name}: {why}",
+              flush=True)
+        try:
+            r = await self._mc_post(engine, "/internal/evict-model",
+                                    {"model": holder.loaded_key, "reason": why})
+            d = r.json() if r.status_code == 200 else {}
+        except httpx.ConnectError:
+            return True, "engine not running"
+        except Exception as exc:
+            return False, f"request failed: {exc}"
+        if r.status_code != 200:
+            return False, f"HTTP {r.status_code}"
+        if d.get("timed_out"):
+            return False, "still answering after the wait limit"
+        if d.get("failed") or d.get("ok") is False:
+            return False, str(d.get("error") or "eviction failed")
+        gone = {holder.loaded_key} | set(d.get("evicted") or ())
+        engine.loaded_models = {k for k in (engine.loaded_models or ()) if k not in gone}
+        (getattr(self, "_mc_claims", None) or {}).pop(holder.key, None)
+        return True, ""
+
+    async def _mc_clear_engine(self, engine, why: str):
+        """Ask ``engine`` to free its whole card (every model it holds; a busy
+        one finishes its answers first)."""
+        print(f"[front] [multi-card] clearing {engine.name}'s card: {why}", flush=True)
+        try:
+            r = await self._mc_post(engine, "/internal/evict-vram",
+                                    {"needed_gb": 1.0e6, "wait": True})
+            d = r.json() if r.status_code == 200 else {}
+        except httpx.ConnectError:
+            return True, "engine not running"
+        except Exception as exc:
+            return False, f"request failed: {exc}"
+        if r.status_code != 200:
+            return False, f"HTTP {r.status_code}"
+        if d.get("timed_out"):
+            return False, "a model there was still answering after the wait limit"
+        if d.get("failed") or d.get("ok") is False:
+            return False, str(d.get("error") or ", ".join(d.get("failed") or ()) or "refused")
+        gone = set(d.get("evicted") or ())
+        engine.loaded_models = {k for k in (engine.loaded_models or ()) if k not in gone}
+        return True, ""
+
+    @staticmethod
+    def _mc_busy_response(reason: str) -> JSONResponse:
+        from codai.frontproxy.multicard import BUSY_MESSAGE, RETRY_AFTER_S
+        return JSONResponse({"error": BUSY_MESSAGE, "reason": reason},
+                            status_code=429,
+                            headers={"Retry-After": str(RETRY_AFTER_S)})
 
     def _model_capacity(self, model: Optional[str]) -> int:
         """Per-model concurrency = its max_instances, falling back to the global
@@ -2856,6 +3125,13 @@ class FrontProxy:
             return JSONResponse(
                 {"error": "No engine is ready yet (still starting/loading)."},
                 status_code=503)
+
+        # Models that hold more than one card: evict / clear what this request
+        # needs, or refuse it while a card it needs is protected (429).
+        if method == "POST":
+            _mc_refused = await self._multicard_admit(engine, model, path, method)
+            if _mc_refused:
+                return self._mc_busy_response(_mc_refused)
 
         # Bound page-data reads with a finite timeout + graceful fallback, so a
         # busy engine can never hang a page *forever*. The catch-all otherwise uses
