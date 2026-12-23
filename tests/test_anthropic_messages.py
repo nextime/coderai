@@ -385,18 +385,24 @@ def front_app(tmp_path, monkeypatch):
     app = build_app(cm.config, config_dir=str(tmp_path))
     front = app.state.front
     state = types.SimpleNamespace(calls=[], reply=None, models=["coder-model"],
-                                  released=0)
+                                  released=0, ctx=None)
+    from codai.frontproxy import anthropic_routes as _R
+    from codai.api import context_overflow as _co
+    _R._WINDOWS.clear()
+    _co.forget()
 
     async def _collect(headers):
         return ("ok", {"object": "list", "data": [
-            {"id": "Org/Coder-Model-GGUF", "alias": m} for m in state.models]})
+            {"id": "Org/Coder-Model-GGUF", "alias": m, "max_model_len": state.ctx}
+            for m in state.models]})
     monkeypatch.setattr(front, "collect_models", _collect)
 
     async def _proxy(request):
         body = json.loads(await request.body())
         state.calls.append({"path": request.url.path, "body": body,
                             "auth": request.headers.get("authorization"),
-                            "x-api-key": request.headers.get("x-api-key")})
+                            "x-api-key": request.headers.get("x-api-key"),
+                            "compacts": request.headers.get("x-coderai-client-compacts")})
         status, ctype, parts, headers = state.reply
 
         async def _it():
@@ -416,7 +422,9 @@ def front_app(tmp_path, monkeypatch):
         return ManagedStream(_it(), status_code=status, media_type=ctype,
                              headers=headers or {}, on_close=_rel)
     monkeypatch.setattr(front, "proxy", _proxy)
-    return TestClient(app), state, front
+    yield TestClient(app), state, front
+    _R._WINDOWS.clear()
+    _co.forget()
 
 
 def _sse_chunks(*chunks):
@@ -929,3 +937,365 @@ def test_system_entries_inside_messages():
     both = A.anthropic_to_openai({"model": "m", "system": "main", "messages": [
         {"role": "system", "content": "extra"}, {"role": "user", "content": "q"}]})
     assert both["messages"][0] == {"role": "system", "content": "main\n\nextra"}
+
+
+# ------------------------------------- context-window refusals (0.6.159)
+#
+# Claude Code compacts its own history only on an error that matches this
+# (taken from its 2.1.357 binary); every length refusal on the Messages routes
+# must read so, with HTTP 400 / invalid_request_error.
+
+import re as _re
+
+CLAUDE_CODE_RE = _re.compile(r"^request_too_large:|prompt is too long\W{0,3}\d+ tokens? > \d+")
+TOO_LONG = _re.compile(r"^prompt is too long: (\d+) tokens > (\d+) maximum$")
+
+#: What each source actually says, as it reaches the front.
+VLLM_027 = ("This model's maximum context length is 32768 tokens. However, you "
+            "requested 1000 output tokens and your prompt contains at least 40000 "
+            "input tokens, for a total of at least 41000 tokens. Please reduce the "
+            "length of the input prompt or the number of requested output tokens.")
+VLLM_V1 = "The decoder prompt (length 40000) is longer than the maximum model length of 32768."
+LLAMA_SERVER = "the request exceeds the available context size, try increasing it"
+
+
+def _coderai_wrapped(raw):
+    """What an engine's coderai answers for an engine refusal (text.py)."""
+    from codai.api import context_overflow as co
+    return co.message(co.parse(raw), model="coder-model", raw=raw)
+
+
+def _too_long(r):
+    assert r.status_code == 400, r.text
+    d = r.json()
+    assert d["type"] == "error" and d["error"]["type"] == "invalid_request_error"
+    m = TOO_LONG.match(d["error"]["message"])
+    assert m, d["error"]["message"]
+    assert CLAUDE_CODE_RE.search(d["error"]["message"])
+    return int(m.group(1)), int(m.group(2))
+
+
+def test_the_sentence_is_the_one_claude_code_matches():
+    msg = A.prompt_too_long_message(40000, 32768)
+    assert msg == "prompt is too long: 40000 tokens > 32768 maximum"
+    assert CLAUDE_CODE_RE.search(msg)
+
+
+def test_each_refusal_source_yields_its_figures():
+    cases = [
+        (VLLM_027, 400, (40000, 32768)),
+        (VLLM_V1, 400, (40000, 32768)),
+        ("Requested tokens (40000) exceed context window of 32768", 400, (40000, 32768)),
+        (_coderai_wrapped(VLLM_027), 400, (40000, 32768)),
+        # A pod's coderai in front of vLLM, wrapped again by the head (a 5xx
+        # with the figures in it is still a length refusal).
+        ("pod https://x-8000.proxy.runpod.net answered 502: " + _coderai_wrapped(VLLM_V1),
+         502, (40000, 32768)),
+    ]
+    for text, status, want in cases:
+        info = A.length_refusal(text, status=status)
+        assert info is not None, text
+        assert A.too_long_figures(info, 1, 1) == want, text
+
+
+def test_coderai_s_own_split_gives_the_prompt_not_the_total():
+    from codai.api import context_overflow as co
+    text = co.message({"limit": 32768, "requested": 35000, "prompt": 34000,
+                       "completion": 1000}, model="m")
+    info = A.length_refusal(text, status=400)
+    assert A.too_long_figures(info) == (34000, 32768)
+
+
+def test_a_refusal_without_figures_uses_coderai_s_window_and_count():
+    info = A.length_refusal(_coderai_wrapped(LLAMA_SERVER), status=400)
+    assert info == {}
+    assert A.too_long_figures(info, prompt_hint=33000, limit_hint=32768) == (33000, 32768)
+    # An undercounting estimate still yields N > M.
+    assert A.too_long_figures(info, prompt_hint=30000, limit_hint=32768) == (32769, 32768)
+
+
+def test_prompt_inside_but_total_over_reports_the_total():
+    info = A.length_refusal(
+        "This model's maximum context length is 32768 tokens. However, you requested "
+        "4000 output tokens and your prompt contains at least 30000 input tokens, for "
+        "a total of at least 34000 tokens.", status=400)
+    assert A.too_long_figures(info) == (34000, 32768)
+
+
+def test_other_errors_are_not_length_refusals():
+    assert A.length_refusal("Server busy: the generation queue is full", 503) is None
+    assert A.length_refusal("CUDA out of memory loading with n_ctx=32768", 500) is None
+    assert A.length_refusal("engine#0 unreachable: boom") is None
+    assert A.length_refusal("Model not found", 404) is None
+    # In a stream (no status) the code or figures are needed.
+    assert A.length_refusal("x", code="context_length_exceeded") == {}
+    assert A.length_refusal("loading with n_ctx too large") is None
+
+
+def _json_err(status, message, code=None):
+    err = {"message": message, "type": "invalid_request_error"}
+    if code:
+        err["code"] = code
+    return (status, "application/json", [json.dumps({"error": err}).encode()], None)
+
+
+def test_endpoint_engine_refusals_become_the_sentence(front_app):
+    c, st, _ = front_app
+    st.ctx = 32768
+    for status, text in ((400, _coderai_wrapped(VLLM_027)),
+                         (400, _coderai_wrapped(VLLM_V1)),
+                         (502, "pod answered: " + VLLM_027)):
+        st.reply = _json_err(status, text)
+        assert _too_long(c.post("/v1/messages", json=REQ,
+                                headers={"x-api-key": KEY})) == (40000, 32768)
+        # The same refusal answering a streamed request, before the stream began.
+        assert _too_long(c.post("/v1/messages", json=dict(REQ, stream=True),
+                                headers={"x-api-key": KEY})) == (40000, 32768)
+    # FastAPI's HTTPException shape ({"detail": ...}) from an engine.
+    st.reply = (400, "application/json",
+                [json.dumps({"detail": _coderai_wrapped(VLLM_V1)}).encode()], None)
+    assert _too_long(c.post("/v1/messages", json=REQ,
+                            headers={"x-api-key": KEY})) == (40000, 32768)
+
+
+def test_endpoint_llama_server_refusal_is_completed_by_an_exact_count(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 32768
+    counted = []
+
+    async def _count(front, request, body):
+        counted.append(body)
+        return 33001, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count)
+    st.reply = _json_err(400, _coderai_wrapped(LLAMA_SERVER))
+    assert _too_long(c.post("/v1/messages", json=REQ,
+                            headers={"x-api-key": KEY})) == (33001, 32768)
+    assert counted and "stream" not in counted[-1]
+
+
+def test_endpoint_streamed_refusal_at_the_head_is_a_400_before_any_event(front_app):
+    c, st, _ = front_app
+    st.ctx = 32768
+    err = {"error": {"message": _coderai_wrapped(VLLM_027), "type": "invalid_request_error",
+                     "code": "context_length_exceeded", "param": "messages"}}
+    st.reply = (200, "text/event-stream",
+                [b": queued\n\n", b"data: " + json.dumps(err).encode() + b"\n\n",
+                 b"data: [DONE]\n\n"], None)
+    r = c.post("/v1/messages", json=dict(REQ, stream=True), headers={"x-api-key": KEY})
+    assert _too_long(r) == (40000, 32768)
+    assert "event:" not in r.text
+    assert st.released == 1
+    # A plain error body after the 200 was committed (keepalive path).
+    st.reply = (200, "text/event-stream",
+                [json.dumps({"detail": _coderai_wrapped(VLLM_V1)}).encode()], None)
+    assert _too_long(c.post("/v1/messages", json=dict(REQ, stream=True),
+                            headers={"x-api-key": KEY})) == (40000, 32768)
+
+
+def test_endpoint_streamed_refusal_after_message_start_is_an_error_event(front_app, monkeypatch):
+    """A refusal that comes after the look-ahead (a model that had to load
+    first) goes out as an error event in the same words."""
+    import asyncio
+    from codai.frontproxy import anthropic_routes as R
+    monkeypatch.setattr(R, "PEEK_S", 0.05)
+    c, st, _ = front_app
+    st.ctx = 32768
+    err = {"error": {"message": _coderai_wrapped(VLLM_V1), "type": "invalid_request_error",
+                     "code": "context_length_exceeded"}}
+
+    async def _late():
+        await asyncio.sleep(0.3)
+        yield b"data: " + json.dumps(err).encode() + b"\n\n"
+        yield b"data: [DONE]\n\n"
+    st.reply = (200, "text/event-stream", _late(), None)
+    r = c.post("/v1/messages", json=dict(REQ, stream=True), headers={"x-api-key": KEY})
+    assert r.status_code == 200
+    evs = parse_sse(r.content)
+    assert evs[0][0] == "message_start" and evs[-1][0] == "error"
+    e = evs[-1][1]["error"]
+    assert e["type"] == "invalid_request_error"
+    assert e["message"] == "prompt is too long: 40000 tokens > 32768 maximum"
+    assert st.released == 1
+
+
+def test_endpoint_stream_look_ahead_passes_keepalives_and_relays_them(front_app):
+    c, st, _ = front_app
+    st.ctx = 32768
+    wait = {"id": "chatcmpl-wait", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "loading"}, "finish_reason": None}],
+            "x_queue_info": {"status": "loading"}}
+    st.reply = (200, "text/event-stream",
+                [b": waiting\n\n", b"data: " + json.dumps(wait).encode() + b"\n\n"]
+                + _sse_chunks(chunk({"content": "ok"}), chunk({}, finish="stop")), None)
+    evs = parse_sse(c.post("/v1/messages", json=dict(REQ, stream=True),
+                           headers={"x-api-key": KEY}).content)
+    names = [e for e, _ in evs]
+    assert names[:3] == ["message_start", "ping", "ping"]
+    assert names[-1] == "message_stop" and "error" not in names
+    assert st.released == 1
+
+
+def _big_req(chars, max_tokens, **kw):
+    return dict(REQ, max_tokens=max_tokens,
+                messages=[{"role": "user", "content": "x" * chars}], **kw)
+
+
+def test_pre_check_refuses_an_exactly_counted_prompt_that_does_not_fit(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 32768
+
+    async def _count(front, request, body):
+        return 40000, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count)
+    for stream in (False, True):
+        r = c.post("/v1/messages", json=_big_req(120000, 4096, stream=stream),
+                   headers={"x-api-key": KEY})
+        assert _too_long(r) == (40000, 32768)
+    assert st.calls == []                    # never queued
+
+
+def test_pre_check_clamps_max_tokens_when_only_the_reply_does_not_fit(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 32768
+
+    async def _count(front, request, body):
+        return 30000, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count)
+    st.reply = (200, "application/json", [json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()], None)
+    r = c.post("/v1/messages", json=_big_req(100000, 8000), headers={"x-api-key": KEY})
+    assert r.status_code == 200, r.text
+    assert st.calls[-1]["body"]["max_tokens"] == 32768 - 30000
+    # Fewer than MIN_REPLY_TOKENS left: refused, N = prompt + the reply it needs.
+    async def _count2(front, request, body):
+        return 32500, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count2)
+    n_calls = len(st.calls)
+    assert _too_long(c.post("/v1/messages", json=_big_req(100000, 8000),
+                            headers={"x-api-key": KEY})) == (32500 + R.MIN_REPLY_TOKENS, 32768)
+    assert len(st.calls) == n_calls
+
+
+def test_pre_check_on_an_estimate_clamps_but_never_refuses(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 32768
+
+    async def _none(front, request, body):
+        return None, None
+    monkeypatch.setattr(R, "_engine_count", _none)
+    st.reply = (200, "application/json", [json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()], None)
+    # ~25000 estimated tokens + 16000 asked: lowered to the room the estimate leaves.
+    r = c.post("/v1/messages", json=_big_req(100000, 16000), headers={"x-api-key": KEY})
+    assert r.status_code == 200
+    est = A.estimate_tokens(st.calls[-1]["body"])
+    assert st.calls[-1]["body"]["max_tokens"] == 32768 - est
+    # An estimate over the window is not refused here: the engine counts exactly.
+    r = c.post("/v1/messages", json=_big_req(200000, 1000), headers={"x-api-key": KEY})
+    assert r.status_code == 200 and st.calls[-1]["body"]["max_tokens"] == 1000
+
+
+def test_pre_check_does_not_count_a_prompt_clearly_inside(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 1048576
+    called = []
+
+    async def _count(front, request, body):
+        called.append(1)
+        return 1, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count)
+    st.reply = (200, "application/json", [json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()], None)
+    r = c.post("/v1/messages", json=_big_req(200000, 32000), headers={"x-api-key": KEY})
+    assert r.status_code == 200 and called == []
+    assert st.calls[-1]["body"]["max_tokens"] == 32000
+
+
+def test_a_window_an_engine_states_is_used_by_the_next_pre_check(front_app, monkeypatch):
+    from codai.frontproxy import anthropic_routes as R
+    c, st, _ = front_app
+    st.ctx = 131072                      # configured; the server runs 32768
+    st.reply = _json_err(400, _coderai_wrapped(VLLM_027))
+    assert _too_long(c.post("/v1/messages", json=REQ,
+                            headers={"x-api-key": KEY})) == (40000, 32768)
+
+    async def _count(front, request, body):
+        return 40000, "tokenizer"
+    monkeypatch.setattr(R, "_engine_count", _count)
+    n_calls = len(st.calls)
+    assert _too_long(c.post("/v1/messages", json=_big_req(130000, 1000),
+                            headers={"x-api-key": KEY})) == (40000, 32768)
+    assert len(st.calls) == n_calls
+
+
+def test_messages_requests_tell_the_engine_not_to_compact(front_app):
+    c, st, _ = front_app
+    st.reply = (200, "application/json", [json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode()], None)
+    c.post("/v1/messages", json=REQ, headers={"x-api-key": KEY,
+                                              "x-coderai-client-compacts": "0"})
+    assert st.calls[-1]["compacts"] == "1"
+
+
+def test_the_engine_skips_compaction_for_a_client_that_compacts():
+    from codai.api import text as T
+    H = types.SimpleNamespace
+    assert T._client_compacts(H(headers={"x-coderai-client-compacts": "1"}))
+    assert not T._client_compacts(H(headers={}))
+    assert not T._client_compacts(None)
+    src = open(T.__file__).read()
+    # Both the compaction before generation and the shorter retry after an
+    # engine refusal hang off this one plan.
+    assert ("_compact_plan = (None if _client_compacts(http_request)\n"
+            "                     else _resolve_compaction(request, current_manager))") in src
+    assert src.count("_resolve_compaction(") == 2          # its def and this call
+
+
+def test_openai_route_keeps_its_own_refusal_and_compaction(tmp_path, monkeypatch):
+    """chat/completions: the engine's refusal passes through as it always did,
+    and no client-compacts mark is added."""
+    import httpx
+    from fastapi.testclient import TestClient
+    from codai.config import ConfigManager
+    from codai.frontproxy.registry import Engine
+    cm = ConfigManager(str(tmp_path))
+    cm.load()
+    cm.config.server.port = 18779
+    cm.auth_data.setdefault("tokens", []).append({"id": 1, "name": "t", "token": KEY})
+    cm.save_auth()
+    from codai.frontproxy.app import build_app
+    app = build_app(cm.config, config_dir=str(tmp_path))
+    front = app.state.front
+    e = Engine(id=0, gpu=None, port=1, name="nvidia", backend="nvidia")
+    front.registry.add(e)
+    front.registry.update_state(0, healthy=True, loaded_models=["coder-model"])
+
+    async def _collect(headers):
+        return ("ok", {"data": [{"id": "coder-model", "max_model_len": 32768}]})
+    monkeypatch.setattr(front, "collect_models", _collect)
+    refusal = _coderai_wrapped(VLLM_027)
+    seen = []
+
+    def handler(req: httpx.Request):
+        seen.append(req.headers.get("x-coderai-client-compacts"))
+        return httpx.Response(400, stream=httpx.ByteStream(json.dumps(
+            {"detail": refusal}).encode()), headers={"content-type": "application/json"})
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(front, "_lc", lambda engine, path="": mock)
+    c = TestClient(app)
+    r = c.post("/v1/chat/completions", json={"model": "coder-model", "max_tokens": 10,
+                                             "messages": [{"role": "user", "content": "hi"}]},
+               headers={"Authorization": f"Bearer {KEY}"})
+    assert r.status_code == 400
+    assert r.json() == {"detail": refusal}
+    assert "prompt is too long" not in r.text
+    assert seen == [None]
+    # The Messages route on the same engine answers in Claude Code's words.
+    r = c.post("/v1/messages", json=REQ, headers={"x-api-key": KEY})
+    assert _too_long(r) == (40000, 32768)
+    assert seen[-1] == "1"

@@ -967,6 +967,20 @@ def _detect_tool_loop(messages_dict, threshold=3, window=12):
             f"user instead of repeating the call.")
 
 
+#: Request header by which a client says it compacts its own history, so the
+#: server must not compact, trim or retry-shorter its conversation. The front
+#: sets it on every Anthropic Messages request; any client may send it.
+CLIENT_COMPACTS_HEADER = "x-coderai-client-compacts"
+
+
+def _client_compacts(http_request) -> bool:
+    try:
+        v = http_request.headers.get(CLIENT_COMPACTS_HEADER) if http_request is not None else None
+    except Exception:
+        return False
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _resolve_compaction(request, current_manager):
     """Resolve effective auto-compaction settings for a request by merging the
     per-model config over the global ``compaction`` defaults. Returns a plan dict
@@ -2045,7 +2059,13 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     # stream progress to the client, while the non-streaming path applies it
     # inline just below. The raw two-pass path builds its prompt from only the
     # system + last user turn, so compaction there is a no-op and is skipped.
-    _compact_plan = _resolve_compaction(request, current_manager)
+    # A client that keeps and compacts its own history (the front marks every
+    # Anthropic Messages request so: Claude Code holds tool_use / tool_result
+    # pairs a server-side trim would break without telling it) gets no
+    # compaction and no shorter retry here: a length refusal goes back to it,
+    # and it shrinks the conversation itself.
+    _compact_plan = (None if _client_compacts(http_request)
+                     else _resolve_compaction(request, current_manager))
     if _compact_plan and not request.stream:
         async def _compact(_msgs):
             async with closing_stream(_auto_compact_events(_compact_plan, _msgs)) as _events:

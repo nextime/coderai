@@ -485,6 +485,38 @@ OpenAI clients.
   `rate_limit_error` (with `retry-after`), 500 `api_error`; coderai's 503
   (queue full, model still loading, no engine ready) is answered as 529
   `overloaded_error`, keeping `retry-after`.
+- **Context window (since 0.6.159):** every refusal for length, from any
+  source (coderai's own check, llama-server / llamAmpere, vLLM, a RunPod
+  pod, streamed or not), is answered with HTTP 400 `invalid_request_error`
+  and exactly the message `prompt is too long: <N> tokens > <M> maximum`
+  (integers, nothing appended). This is the sentence Claude Code reacts to by
+  compacting its own conversation and retrying, so a session on a small
+  window carries on instead of stopping on an error. M is the window the
+  engine reported, else the one the model is served with (`max_model_len` in
+  `GET /v1/models`); N is the engine's prompt count, else coderai's own
+  (the model's tokenizer when it is loaded, otherwise an estimate). When only
+  prompt + `max_tokens` was over the window, N is that total, so N > M
+  always holds. Before a request is queued it is checked against the window:
+  a prompt clearly inside costs nothing; one near or over it is counted with
+  the model's tokenizer when its engine holds it, and then a prompt that
+  leaves fewer than 512 tokens (or `max_tokens`, if smaller) for the reply is
+  refused at once, and a `max_tokens` larger than the room left is lowered to
+  the room instead of refusing. Without a tokenizer only that lowering is
+  done (from the estimate, and only to 512 tokens or more); the engine's
+  exact refusal decides the rest. A window an engine states in a refusal is
+  remembered for the next requests. For a streamed request a refusal that
+  arrives in the first seconds (up to 5 s, before any event is sent) is the
+  HTTP 400; one that arrives later, after `message_start` (a model that had
+  to load first), is an `error` event with the same type and message.
+  Messages requests are never compacted or trimmed on the server
+  (`auto_compact`, `auto_compact_retry_on_overflow` do not apply): Claude
+  Code keeps tool_use / tool_result pairs that a trim it does not know about
+  would break. The front marks them with the request header
+  `x-coderai-client-compacts: 1`; any chat/completions client may send the
+  same header to opt out of server-side compaction. Without it, the OpenAI
+  routes keep their refusal text (`context_length_exceeded: ...`) and their
+  compaction exactly as before. A RunPod pod applies its own compaction
+  settings (off by default), as the mark does not travel to the pod.
 - **count_tokens:** `{"input_tokens": n}`. Exact (the model's own chat
   template and tokenizer) when the model is already loaded on a backend that
   can tokenize (llama-server / llamAmpere, vLLM, a transformers tokenizer);

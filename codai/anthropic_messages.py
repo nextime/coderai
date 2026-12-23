@@ -134,6 +134,105 @@ def upstream_message(body: Any, default: str = "") -> str:
     return default
 
 
+# ----------------------------------------------------- context-window refusals
+#
+# Claude Code holds ONE context window per process, whatever model it is
+# talking to, and shrinks its conversation itself ("reactive compaction") only
+# when a refusal reads exactly ``prompt is too long: <N> tokens > <M> maximum``
+# (it also accepts a ``request_too_large:`` prefix). Any other wording of the
+# same refusal -- coderai's ``context_length_exceeded: ...``, an engine's own
+# text -- is reported to the user as an error and the session stops. So on the
+# Messages routes every length refusal, whoever made it, is answered in that
+# one shape, and the gap N - M is meaningful: the client uses it to decide how
+# much to drop.
+
+def prompt_too_long_message(prompt_tokens: int, limit: int) -> str:
+    """The refusal Anthropic clients compact on, integers and nothing more."""
+    return f"prompt is too long: {int(prompt_tokens)} tokens > {int(limit)} maximum"
+
+
+def length_refusal(message: Any, status: Optional[int] = None,
+                   code: Optional[str] = None) -> Optional[dict]:
+    """The figures of a "does not fit the context window" refusal, or None
+    when ``message`` is some other error.
+
+    Returns the parse of codai.api.context_overflow (``limit`` / ``prompt`` /
+    ``requested`` / ``completion``, only what the text stated -- possibly
+    empty). ``status`` is the HTTP status the refusal came with, None for an
+    error that arrived inside a stream. The overflow markers are broad, so
+    the text alone is trusted only where it cannot mean something else: on a
+    400 / 413 / 422, or when it states a window, or carries the
+    ``context_length_exceeded`` code. A 5xx without figures (a model that
+    failed to load "with n_ctx ...") and a 503 (busy) are not length refusals.
+    """
+    from codai.api import context_overflow as co
+    text = str(message or "")
+    if code == co.CODE:
+        return _with_split(co.parse(text) or {}, text)
+    if not co.is_overflow(text):
+        return None
+    info = _with_split(co.parse(text), text)
+    if status is None:
+        if info or co.CODE in text:
+            return info or {}
+        return None
+    if status in (400, 413, 422):
+        return info or {}
+    if status >= 500 and status != 503 and info and info.get("limit"):
+        return info
+    return None
+
+
+#: The split coderai's own refusal states after its total:
+#: "35000 tokens requested, limit 32768 (34000 prompt + 1000 completion)".
+_SPLIT = re.compile(r"\((\d+) prompt(?: \+ (\d+) completion)?\)")
+
+
+def _with_split(info: Optional[dict], text: str) -> Optional[dict]:
+    if info is None or info.get("prompt"):
+        return info
+    m = _SPLIT.search(text)
+    if m:
+        info = dict(info)
+        info["prompt"] = int(m.group(1))
+        if m.group(2) and not info.get("completion"):
+            info["completion"] = int(m.group(2))
+    return info
+
+
+def too_long_figures(info: Optional[dict], prompt_hint: Optional[int] = None,
+                     limit_hint: Optional[int] = None) -> Tuple[int, int]:
+    """``(N, M)`` for :func:`prompt_too_long_message`.
+
+    The engine's own figures win (it tokenized the prompt; coderai's are a
+    count or an estimate made before). M is the window the engine named, else
+    the one coderai serves the model with. N is the prompt; when the prompt
+    alone fitted and the refusal was for prompt + max_tokens, N is that total,
+    so that N > M always holds and the gap says how far over the request was.
+    """
+    info = info or {}
+    limit = info.get("limit") or limit_hint
+    prompt = info.get("prompt")
+    requested = info.get("requested")
+    completion = info.get("completion")
+    if not prompt:
+        if requested and completion and requested > completion:
+            prompt = requested - completion
+        elif requested:
+            prompt = requested
+        else:
+            prompt = prompt_hint
+    prompt = int(prompt or 0)
+    limit = int(limit or 0) or prompt
+    if prompt > limit:
+        n = prompt
+    elif requested and int(requested) > limit:
+        n = int(requested)
+    else:
+        n = limit + 1
+    return n, limit
+
+
 # ------------------------------------------------------------ request side
 
 _TOOL_ID_OK = re.compile(r"^[A-Za-z0-9_-]+$")
