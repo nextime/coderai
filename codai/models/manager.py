@@ -32,6 +32,7 @@ from collections import deque
 # Import needed classes from other codai modules
 from codai.models.parser import ModelParserAdapter
 from codai.backends import detect_available_backends
+from codai.backends.base import closing_stream
 from codai.backends.cuda import NvidiaBackend
 from codai.backends.vulkan import VulkanBackend
 from codai.models.cache import get_cached_model_path, download_model, get_model_cache_dir, load_model
@@ -1514,8 +1515,10 @@ class ModelManager:
         """Generate text in streaming fashion."""
         if self.backend is None:
             raise RuntimeError("No model loaded")
-        async for chunk in self.backend.generate_stream(prompt, max_tokens, temperature, top_p, stop):
-            yield chunk
+        async with closing_stream(self.backend.generate_stream(
+                prompt, max_tokens, temperature, top_p, stop)) as chunks:
+            async for chunk in chunks:
+                yield chunk
     
     async def generate_chat_stream(self, messages: List[Dict], max_tokens: Optional[int] = None,
                                     temperature: float = 0.7, top_p: float = 1.0,
@@ -1563,8 +1566,9 @@ class ModelManager:
                     break
                 except TypeError:
                     continue
-            async for chunk in _gen:
-                yield chunk
+            async with closing_stream(_gen):
+                async for chunk in _gen:
+                    yield chunk
         else:
             # Fallback for NVIDIA backend
             from codai.pydantic.textrequest import ChatMessage
@@ -1573,8 +1577,9 @@ class ModelManager:
                 _gen = self.backend.generate_stream(prompt, max_tokens, temperature, top_p, stop, **_pen)
             except TypeError:
                 _gen = self.backend.generate_stream(prompt, max_tokens, temperature, top_p, stop)
-            async for chunk in _gen:
-                yield chunk
+            async with closing_stream(_gen):
+                async for chunk in _gen:
+                    yield chunk
     
     @property
     def model_name(self) -> str:

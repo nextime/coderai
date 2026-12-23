@@ -18,7 +18,8 @@ import asyncio
 import threading
 from typing import AsyncGenerator, Dict, List, Optional
 
-from codai.backends.base import (ModelBackend, RemoteStreamError, call_sink,
+from codai.api.http_call import HttpCall, stream_sse
+from codai.backends.base import (ModelBackend, RemoteStreamError, call_sink, closing_stream,
                                  merge_tool_call_deltas, messages_for_the_wire,
                                  sink_get, sink_put)
 
@@ -463,8 +464,9 @@ class VllmBackend(ModelBackend):
                 payload["response_format"] = response_format
             if tools:
                 payload["tools"] = tools
-            r = requests.post(self._base() + "/v1/chat/completions", json=payload,
-                              headers=self._headers(), timeout=3600)
+            with HttpCall(getattr(self, "_model_id", "")):
+                r = requests.post(self._base() + "/v1/chat/completions", json=payload,
+                                  headers=self._headers(), timeout=3600)
             self._raise_for_status(r, "chat/completions")
             data = r.json()
             self._store_usage(data.get("usage", {}))
@@ -511,9 +513,11 @@ class VllmBackend(ModelBackend):
                 payload["response_format"] = response_format
             if tools:
                 payload["tools"] = tools
-            async for chunk in self._stream(self._base() + "/v1/chat/completions", payload,
-                                            delta_key="delta"):
-                yield chunk
+            async with closing_stream(self._stream(
+                    self._base() + "/v1/chat/completions", payload,
+                    delta_key="delta")) as chunks:
+                async for chunk in chunks:
+                    yield chunk
         finally:
             self._exit_request()
 
@@ -530,9 +534,11 @@ class VllmBackend(ModelBackend):
                               top_p: float = 1.0, stop=None, repeat_penalty: float = 1.0,
                               presence_penalty: float = 0.0,
                               frequency_penalty: float = 0.0) -> AsyncGenerator[str, None]:
-        async for chunk in self.generate_chat_stream(
-                [{"role": "user", "content": prompt}], max_tokens, temperature, top_p, stop):
-            yield chunk
+        async with closing_stream(self.generate_chat_stream(
+                [{"role": "user", "content": prompt}], max_tokens, temperature, top_p,
+                stop)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     # ------------------------------------------------------------------ #
     # SSE streaming
@@ -540,9 +546,6 @@ class VllmBackend(ModelBackend):
     async def _stream(self, url: str, payload: dict, delta_key: str
                       ) -> AsyncGenerator[str, None]:
         import json
-        loop = asyncio.get_event_loop()
-        queue: asyncio.Queue = asyncio.Queue()
-        _SENTINEL = object()
         # Whether we are inside a reconstructed <think> block for THIS stream.
         _thought = {"open": False}
         # THIS stream's own accumulators, and the store for the call that opened
@@ -561,7 +564,7 @@ class VllmBackend(ModelBackend):
                 _sink[key] = value
             setattr(self, "_last_" + key, value)      # the no-sink fallback
 
-        def _handle_line(line: str) -> bool:
+        def _handle_line(line: str, emit) -> bool:
             if not line or not line.startswith("data:"):
                 return False
             data = line[len("data:"):].strip()
@@ -604,12 +607,12 @@ class VllmBackend(ModelBackend):
                 if not _thought["open"]:
                     _thought["open"] = True
                     think = "<think>" + think
-                loop.call_soon_threadsafe(queue.put_nowait, think)
+                emit(think)
             if text:
                 if _thought["open"]:
                     _thought["open"] = False
                     text = "</think>" + text
-                loop.call_soon_threadsafe(queue.put_nowait, text)
+                emit(text)
             # A streamed tool call arrives as deltas and carries no content at
             # all, so it cannot travel in the text this generator yields.
             _calls = merge_tool_call_deltas(_acc["tool_calls"],
@@ -629,37 +632,13 @@ class VllmBackend(ModelBackend):
                 _publish("finish_reason", _fr)
             return bool(_fr)
 
-        def _worker():
+        def _post():
             import requests
-            try:
-                with requests.post(url, json=payload, stream=True,
-                                   headers=self._headers(), timeout=3600) as r:
-                    self._raise_for_status(r, "streamed chat/completions")
-                    buf = b""
-                    done = False
-                    for bchunk in r.iter_content(chunk_size=8192):
-                        if not bchunk:
-                            continue
-                        buf += bchunk
-                        while b"\n" in buf:
-                            raw, buf = buf.split(b"\n", 1)
-                            if _handle_line(raw.decode("utf-8", "replace").strip()):
-                                done = True
-                                break
-                        if done:
-                            break
-                    if not done and buf.strip():
-                        _handle_line(buf.decode("utf-8", "replace").strip())
-            except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, exc)
-            finally:
-                loop.call_soon_threadsafe(queue.put_nowait, _SENTINEL)
+            return requests.post(url, json=payload, stream=True,
+                                 headers=self._headers(), timeout=3600)
 
-        threading.Thread(target=_worker, daemon=True).start()
-        while True:
-            item = await queue.get()
-            if item is _SENTINEL:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+        async with closing_stream(stream_sse(
+                _post, lambda r: self._raise_for_status(r, "streamed chat/completions"),
+                _handle_line, getattr(self, "_model_id", ""))) as events:
+            async for text in events:
+                yield text

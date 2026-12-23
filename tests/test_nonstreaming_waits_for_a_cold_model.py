@@ -20,7 +20,7 @@ def test_the_wait_matches_the_streaming_paths_budget():
 
 def test_the_non_streaming_forward_retries_not_ready_answers():
     src = inspect.getsource(F.FrontProxy.proxy)
-    i = src.index("rp_resp = await self._lc(engine, path).send(rp_req, stream=True)")
+    i = src.index("self._lc(engine, path).send(rp_req, stream=True)")
     tail = src[i:i + 2500]
     assert "_NONSTREAM_RETRY_STATUS" in tail and "_NONSTREAM_RETRIES" in tail
     assert "is_inference_path(path)" in tail            # only inference, never admin/data

@@ -38,6 +38,9 @@ logger = logging.getLogger(__name__)
 # Import from codai modules
 from codai.models.manager import ModelManager, WhisperServerManager, MultiModelManager, model_manager, multi_model_manager
 from codai.queue.manager import QueueManager, queue_manager
+from codai.api.disconnect import ManagedStream, unless_client_left
+from codai.api.http_call import cancel_and_wait, new_call_scope, run_abortable
+from codai.backends.base import close_stream, closing_stream
 from codai.api import admission as _admission
 from codai.tasks import task_registry
 from codai.api.prompt_cache import prompt_cache_manager
@@ -665,7 +668,7 @@ async def _summarize_one(manager, text: str, max_tokens: int = 400):
          "tasks. Output only the summary."},
         {"role": "user", "content": text},
     ]
-    out = await asyncio.to_thread(
+    out = await run_abortable(
         manager.generate_chat, messages=prompt, max_tokens=max_tokens, temperature=0.2)
     return (out or "").strip()
 
@@ -1209,12 +1212,16 @@ async def _auto_compact_events(plan, messages):
                     await _q.put(_DONE)
 
             _task = asyncio.create_task(_run())
-            while True:
-                _ev = await _q.get()
-                if _ev is _DONE:
-                    break
-                yield ("status", _ev)
-            summary = await _task
+            try:
+                while True:
+                    _ev = await _q.get()
+                    if _ev is _DONE:
+                        break
+                    yield ("status", _ev)
+                summary = await _task
+            finally:
+                # The client left: a summary nobody waits for holds the model too.
+                await cancel_and_wait(_task)
         else:
             yield ("status", f"🗜 Compacting context (~{prompt_est}+{mt} tok > {int(tol * 100)}% "
                              f"of {n_ctx}) using '{strategy}'…\n")
@@ -1249,12 +1256,15 @@ async def _auto_compact_events(plan, messages):
                     await _q2.put(_DONE2)
 
             _t2 = asyncio.create_task(_run2())
-            while True:
-                _ev = await _q2.get()
-                if _ev is _DONE2:
-                    break
-                yield ("status", _ev)
-            messages = await _t2
+            try:
+                while True:
+                    _ev = await _q2.get()
+                    if _ev is _DONE2:
+                        break
+                    yield ("status", _ev)
+                messages = await _t2
+            finally:
+                await cancel_and_wait(_t2)
             prompt_est = _estimate_tokens(messages)
             pest = int(prompt_est * safety)
 
@@ -1605,8 +1615,14 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
               f"(attempt {_attempt + 1}/{_MAX_WAIT_TRIES})…")
         await asyncio.sleep(5)
 
+    _instance_held = _instance_idx is not None and bool(_model_key)
+
     def _release_instance():
-        if _instance_idx is not None and _model_key:
+        # Once: a stream releases from its generator and again when the response
+        # closes, because a generator the client never let start has no `finally`.
+        nonlocal _instance_held
+        if _instance_held:
+            _instance_held = False
             multi_model_manager.release_model_instance(_model_key, _instance_idx)
 
     if mm is None:
@@ -2031,18 +2047,27 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     # system + last user turn, so compaction there is a no-op and is skipped.
     _compact_plan = _resolve_compaction(request, current_manager)
     if _compact_plan and not request.stream:
-        async for _ev in _auto_compact_events(_compact_plan, messages_dict):
-            if _ev[0] == "status":
-                print(f"[auto-compact] {_ev[1].strip()}", flush=True)
-            else:
-                _, messages_dict, _info, _cerr = _ev
-                if _info:
-                    print(f"[auto-compact] {getattr(request, 'model', '?')}: "
-                          f"~{_info['before_tokens']}→{_info['after_tokens']} tokens "
-                          f"(dropped {_info['dropped']} msgs via {_info['strategy']})",
-                          flush=True)
-                if _cerr:
-                    raise HTTPException(status_code=400, detail=_cerr)
+        async def _compact(_msgs):
+            async with closing_stream(_auto_compact_events(_compact_plan, _msgs)) as _events:
+                async for _ev in _events:
+                    if _ev[0] == "status":
+                        print(f"[auto-compact] {_ev[1].strip()}", flush=True)
+                        continue
+                    _, _msgs, _info, _cerr = _ev
+                    if _info:
+                        print(f"[auto-compact] {getattr(request, 'model', '?')}: "
+                              f"~{_info['before_tokens']}→{_info['after_tokens']} tokens "
+                              f"(dropped {_info['dropped']} msgs via {_info['strategy']})",
+                              flush=True)
+                    if _cerr:
+                        raise HTTPException(status_code=400, detail=_cerr)
+            return _msgs
+
+        try:
+            messages_dict = await unless_client_left(http_request, _compact(messages_dict))
+        except BaseException:
+            _release_instance()             # refused, failed, or the client left
+            raise
         # Apply any max_tokens trim decided by the layered compaction so the reply
         # reservation fits the window (the reply shares n_ctx with the prompt).
         _eff_mt = _compact_plan.get("effective_max_tokens")
@@ -2144,29 +2169,30 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     # parsed; reasoning_text still accumulates the full text for the
                     # end-of-stream tool extraction below.
                     _gate = _ToolCallStreamGate()
-                    async for chunk in current_manager.backend.generate_stream(
+                    async with closing_stream(current_manager.backend.generate_stream(
                         prompt=raw_prompt_for_generation,
                         max_tokens=request.max_tokens or 2048,
                         temperature=request.temperature,
                         top_p=request.top_p,
                         stop=raw_stop_sequences,
                         **extra_params,
-                    ):
-                        reasoning_text += chunk
+                    )) as _chunks:
+                        async for chunk in _chunks:
+                            reasoning_text += chunk
 
-                        # Debug: log first pass chunks
-                        if get_global_debug():
-                            print(f"DEBUG FIRST PASS: chunk length={len(chunk)}, total reasoning so far={len(reasoning_text)}")
-
-                        _emit = _gate.feed(chunk)
-                        if _emit:
-                            yield f"data: {json.dumps({'choices': [{'delta': {'content': _emit}, 'finish_reason': None}]})}\n\n"
-
-                        # Check if we hit the close tag
-                        if close_tag and close_tag in reasoning_text:
+                            # Debug: log first pass chunks
                             if get_global_debug():
-                                print(f"DEBUG: Close tag detected in first pass, reasoning length={len(reasoning_text)}")
-                            break
+                                print(f"DEBUG FIRST PASS: chunk length={len(chunk)}, total reasoning so far={len(reasoning_text)}")
+
+                            _emit = _gate.feed(chunk)
+                            if _emit:
+                                yield f"data: {json.dumps({'choices': [{'delta': {'content': _emit}, 'finish_reason': None}]})}\n\n"
+
+                            # Check if we hit the close tag
+                            if close_tag and close_tag in reasoning_text:
+                                if get_global_debug():
+                                    print(f"DEBUG: Close tag detected in first pass, reasoning length={len(reasoning_text)}")
+                                break
                     # Release any held-back tail that turned out not to be a tool call.
                     _tail = _gate.flush()
                     if _tail:
@@ -2175,7 +2201,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     # Fallback: non-streaming
                     if get_global_debug():
                         print(f"DEBUG: Using non-streaming fallback for first pass")
-                    first_pass_result = await asyncio.to_thread(
+                    first_pass_result = await run_abortable(
                         current_manager.generate,
                         prompt=raw_prompt_for_generation,
                         max_tokens=request.max_tokens or 2048,
@@ -2196,7 +2222,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                 if get_global_debug():
                     print(f"DEBUG: raw_stream_generate second pass, full_prompt length: {len(full_prompt)}")
                 
-                second_pass_result = await asyncio.to_thread(
+                second_pass_result = await run_abortable(
                     current_manager.generate,
                     prompt=full_prompt,
                     max_tokens=request.max_tokens or 2048,
@@ -2323,20 +2349,20 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     yield f"data: {json.dumps({'choices': [{'delta': {'content': second_pass_result}, 'finish_reason': 'stop'}]})}\n\n"
                 yield "data: [DONE]\n\n"
 
-            async def _raw_stream_with_release():
-                try:
-                    async for chunk in raw_stream_generate():
-                        yield chunk
-                finally:
-                    _release_instance()
-
-            from fastapi.responses import StreamingResponse
-            return StreamingResponse(_raw_stream_with_release(), media_type="text/event-stream")
+            return ManagedStream(raw_stream_generate(), on_close=_release_instance,
+                                 media_type="text/event-stream")
         
+        async def _raw_generate(**kwargs):
+            try:
+                return await unless_client_left(
+                    http_request, run_abortable(current_manager.generate, **kwargs))
+            except BaseException:
+                _release_instance()         # failed, or the client left
+                raise
+
         # Non-streaming path (already implemented above)
         # First pass: generate until reasoning close tag
-        first_pass_result = await asyncio.to_thread(
-            current_manager.generate,
+        first_pass_result = await _raw_generate(
             prompt=raw_prompt_for_generation,
             max_tokens=request.max_tokens or 2048,
             temperature=request.temperature,
@@ -2445,8 +2471,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             generated_text = reasoning_text + (close_tag or "") + final_text
         else:
             # Need second pass to get answer
-            second_pass_result = await asyncio.to_thread(
-                current_manager.generate,
+            second_pass_result = await _raw_generate(
                 prompt=full_prompt,
                 max_tokens=request.max_tokens or 2048,
                 temperature=request.temperature,
@@ -2458,6 +2483,9 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             second_pass_result = cleanup_control_tokens(second_pass_result)
             generated_text = reasoning_text + (close_tag or "") + second_pass_result
         
+        # The model is not used again below.
+        _release_instance()
+
         # Additional cleanup of the full generated text
         generated_text = cleanup_control_tokens(generated_text)
         
@@ -2667,41 +2695,55 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     # evicting half-finished replies and recomputing them, with throughput
     # collapsing while every counter looked busy. A limit of 0 (the default
     # unless the controller is running) makes the next line a no-op.
-    _adm_held = await _admission.request_slots.acquire()
+    async def _admit():
+        return await _admission.request_slots.acquire()
+
+    try:
+        _adm_held = await unless_client_left(
+            None if request.stream else http_request, _admit())
+    except BaseException:
+        _release_instance()                 # the client left while queued
+        raise
+
+    def _release_all():
+        nonlocal _adm_held
+        held, _adm_held = _adm_held, False
+        _admission.request_slots.release(held)
+        _release_instance()
 
     if request.stream:
         async def _managed_stream():
             try:
-                async for chunk in stream_chat_response(
-                    messages_dict,
-                    response_model_name,
-                    request.max_tokens,
-                    request.temperature,
-                    request.top_p,
-                    stop_sequences,
-                    tools_dict,
-                    current_manager,
-                    tool_parser,
-                    request.response_format,
-                    _prefix_key,
-                    enable_thinking=reasoning_enabled,
-                    compact_plan=_compact_plan,
-                    suppress_reasoning=_suppress_reasoning,
-                    reasoning_active=_reasoning_active,
-                    repeat_penalty=request.repeat_penalty,
-                    presence_penalty=request.presence_penalty,
-                    frequency_penalty=request.frequency_penalty,
-                    logprobs=request.logprobs,
-                    top_logprobs=request.top_logprobs,
-                    passthrough=_chat_passthrough(request, enable_thinking_req),
-                ):
-                    yield chunk
+                async with closing_stream(stream_chat_response(
+                        messages_dict,
+                        response_model_name,
+                        request.max_tokens,
+                        request.temperature,
+                        request.top_p,
+                        stop_sequences,
+                        tools_dict,
+                        current_manager,
+                        tool_parser,
+                        request.response_format,
+                        _prefix_key,
+                        enable_thinking=reasoning_enabled,
+                        compact_plan=_compact_plan,
+                        suppress_reasoning=_suppress_reasoning,
+                        reasoning_active=_reasoning_active,
+                        repeat_penalty=request.repeat_penalty,
+                        presence_penalty=request.presence_penalty,
+                        frequency_penalty=request.frequency_penalty,
+                        logprobs=request.logprobs,
+                        top_logprobs=request.top_logprobs,
+                        passthrough=_chat_passthrough(request, enable_thinking_req),
+                )) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
             finally:
-                _admission.request_slots.release(_adm_held)
-                _release_instance()
+                _release_all()
 
-        from fastapi.responses import StreamingResponse
-        return StreamingResponse(_managed_stream(), media_type="text/event-stream")
+        return ManagedStream(_managed_stream(), on_close=_release_all,
+                             media_type="text/event-stream")
     else:
         try:
             async def _generate(_msgs, _max_tokens):
@@ -2728,37 +2770,39 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     passthrough=_chat_passthrough(request, enable_thinking_req),
                 )
 
-            try:
-                return await _generate(messages_dict, request.max_tokens)
-            except HTTPException as _he:
-                # The engine refused the prompt for its length. Its refusal
-                # carries the two numbers the pre-flight estimate got wrong --
-                # the real window and the real prompt size -- so compact against
-                # those and send it once more. Without this a caller sees an
-                # error for a conversation coderai was configured to be able to
-                # shrink, and the next request repeats it.
-                from codai.api import context_overflow as _co
-                if not (_compact_plan and _compact_plan.get("retry_on_overflow")
-                        and _he.status_code == 400 and _co.is_overflow(_he.detail)):
-                    raise
-                _retry = await _compact_after_refusal(
-                    _compact_plan, messages_dict,
-                    getattr(request, "model", "") or response_model_name,
-                    _he.detail)
-                if not _retry:
-                    raise
-                _msgs2, _eff2, _info2 = _retry
-                print(f"[auto-compact] {getattr(request, 'model', '?')}: refused for "
-                      f"length; retrying once after compaction"
-                      + (f" (dropped {_info2['dropped']} msgs via {_info2['strategy']}, "
-                         f"~{_info2['before_tokens']}→{_info2['after_tokens']} tok)"
-                         if _info2 else "")
-                      + (f", max_tokens→{_eff2}" if _eff2 is not None else ""), flush=True)
-                return await _generate(
-                    _msgs2, _eff2 if _eff2 is not None else request.max_tokens)
+            async def _answer():
+                try:
+                    return await _generate(messages_dict, request.max_tokens)
+                except HTTPException as _he:
+                    # The engine refused the prompt for its length. Its refusal
+                    # carries the two numbers the pre-flight estimate got wrong --
+                    # the real window and the real prompt size -- so compact against
+                    # those and send it once more. Without this a caller sees an
+                    # error for a conversation coderai was configured to be able to
+                    # shrink, and the next request repeats it.
+                    from codai.api import context_overflow as _co
+                    if not (_compact_plan and _compact_plan.get("retry_on_overflow")
+                            and _he.status_code == 400 and _co.is_overflow(_he.detail)):
+                        raise
+                    _retry = await _compact_after_refusal(
+                        _compact_plan, messages_dict,
+                        getattr(request, "model", "") or response_model_name,
+                        _he.detail)
+                    if not _retry:
+                        raise
+                    _msgs2, _eff2, _info2 = _retry
+                    print(f"[auto-compact] {getattr(request, 'model', '?')}: refused for "
+                          f"length; retrying once after compaction"
+                          + (f" (dropped {_info2['dropped']} msgs via {_info2['strategy']}, "
+                             f"~{_info2['before_tokens']}→{_info2['after_tokens']} tok)"
+                             if _info2 else "")
+                          + (f", max_tokens→{_eff2}" if _eff2 is not None else ""), flush=True)
+                    return await _generate(
+                        _msgs2, _eff2 if _eff2 is not None else request.max_tokens)
+
+            return await unless_client_left(http_request, _answer())
         finally:
-            _admission.request_slots.release(_adm_held)
-            _release_instance()
+            _release_all()
 
 
 #: Fields of a chat request coderai reads itself. Everything ELSE a caller sends
@@ -3166,8 +3210,9 @@ async def stream_chat_response(
         # the reply it saves, which is why this follows the wait keepalive's
         # mode instead of always writing to the content.
         _smode = _status_mode(model_name)
+        _events = _auto_compact_events(compact_plan, messages)
         try:
-            async for _ev in _auto_compact_events(compact_plan, messages):
+            async for _ev in _events:
                 if _ev[0] == "status":
                     if _smode == "silent":
                         # An SSE comment: nothing for the client to render, but
@@ -3211,6 +3256,8 @@ async def stream_chat_response(
                         return
         except Exception as _ce:
             print(f"[auto-compact] streaming compaction failed: {_ce}", flush=True)
+        finally:
+            await close_stream(_events)
         # Apply any max_tokens trim decided by the layered compaction so the reply
         # reservation fits the window (the reply shares n_ctx with the prompt).
         _eff_mt = compact_plan.get("effective_max_tokens")
@@ -3263,6 +3310,18 @@ async def stream_chat_response(
     except Exception:
         _tool_names = set()
 
+    # Cancelling from the Tasks page is looked at between chunks below, and a model
+    # reading a long prompt sends none for minutes: this cuts its server instead.
+    _scope = new_call_scope()
+
+    async def _cut_when_cancelled():
+        while not task_registry.is_cancelled(_tid):
+            await asyncio.sleep(0.5)
+        _scope.abort()
+
+    _cancel_watch = asyncio.create_task(_cut_when_cancelled())
+    model_stream = None
+
     try:
         chunk_count = 0
         _gen_t0 = None          # wall-clock of the first generated token (for it/s)
@@ -3313,7 +3372,7 @@ async def stream_chat_response(
             print(f"{'='*80}\n")
         
         # Use generate_chat_stream for proper chat template handling
-        async for chunk in current_manager.generate_chat_stream(
+        model_stream = current_manager.generate_chat_stream(
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -3328,7 +3387,8 @@ async def stream_chat_response(
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             passthrough=passthrough,
-        ):
+        )
+        async for chunk in model_stream:
             # Cooperative cancellation: stop streaming if the task was cancelled.
             if task_registry.is_cancelled(_tid):
                 break
@@ -3527,6 +3587,10 @@ async def stream_chat_response(
                 yield f"data: {json.dumps(data)}\n\n"
 
 
+        # Left early (cancelled, or a runaway loop): stop the model now, not when
+        # the rest of this answer has been sent.
+        await close_stream(model_stream)
+
         # In debug mode, dump the full generated text
         if get_global_debug():
             print(f"\n{'='*80}")
@@ -3723,6 +3787,9 @@ async def stream_chat_response(
         yield f"data: {json.dumps(err)}\n\n"
         yield "data: [DONE]\n\n"
     finally:
+        _cancel_watch.cancel()
+        # First: the model must stop before anything here says it is free.
+        await close_stream(model_stream)
         # Always clean up queue state
         await queue_manager.finish_processing()
         if _tid:
@@ -3784,7 +3851,7 @@ async def generate_chat_response(
     
     try:
         # Use generate_chat for proper chat template handling
-        generated_text = await asyncio.to_thread(
+        generated_text = await run_abortable(
             current_manager.generate_chat,
             messages=messages,
             max_tokens=max_tokens,
@@ -4122,7 +4189,7 @@ def _hold_loaded(model_key, obj):
 
 
 @router.post("/v1/completions", summary="Legacy text completions")
-async def completions(request: CompletionRequest):
+async def completions(request: CompletionRequest, http_request: Request = None):
     """Legacy text completions endpoint (for backward compatibility)."""
     # Get the model for this request
     requested_model = request.model
@@ -4155,8 +4222,14 @@ async def completions(request: CompletionRequest):
             multi_model_manager.get_model_for_request, requested_model)
         _instance_idx = _hold_loaded(_model_key, mm)
 
+    _instance_held = _instance_idx is not None and bool(_model_key)
+
     def _release_instance():
-        if _instance_idx is not None and _model_key:
+        # Once: a stream releases from its generator and again when the response
+        # closes, because a generator the client never let start has no `finally`.
+        nonlocal _instance_held
+        if _instance_held:
+            _instance_held = False
             multi_model_manager.release_model_instance(_model_key, _instance_idx)
 
     if mm is None:
@@ -4174,26 +4247,18 @@ async def completions(request: CompletionRequest):
         stop_sequences = [request.stop] if isinstance(request.stop, str) else request.stop
 
     if request.stream:
-        async def _managed_completion_stream():
-            try:
-                async for chunk in stream_completion_response(
-                    prompts[0],
-                    request.model,
-                    request.max_tokens,
-                    request.temperature,
-                    request.top_p,
-                    stop_sequences,
-                    current_manager,
-                ):
-                    yield chunk
-            finally:
-                _release_instance()
-
-        from fastapi.responses import StreamingResponse
-        return StreamingResponse(_managed_completion_stream(), media_type="text/event-stream")
+        return ManagedStream(stream_completion_response(
+            prompts[0],
+            request.model,
+            request.max_tokens,
+            request.temperature,
+            request.top_p,
+            stop_sequences,
+            current_manager,
+        ), on_close=_release_instance, media_type="text/event-stream")
     else:
         try:
-            return await generate_completion_response(
+            return await unless_client_left(http_request, generate_completion_response(
                 prompts[0],
                 request.model,
                 request.max_tokens,
@@ -4201,7 +4266,7 @@ async def completions(request: CompletionRequest):
                 request.top_p,
                 stop_sequences,
                 current_manager,
-            )
+            ))
         finally:
             _release_instance()
 
@@ -4220,27 +4285,28 @@ async def stream_completion_response(
     generated_text = ""
     
     try:
-        async for chunk in current_manager.generate_stream(
+        async with closing_stream(current_manager.generate_stream(
             prompt=prompt,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             stop=stop,
-        ):
-            generated_text += chunk
-            data = {
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model_name,
-                "choices": [{
-                    "text": chunk,
-                    "index": 0,
-                    "logprobs": None,
-                    "finish_reason": None,
-                }],
-            }
-            yield f"data: {json.dumps(data)}\n\n"
+        )) as chunks:
+            async for chunk in chunks:
+                generated_text += chunk
+                data = {
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "text": chunk,
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": None,
+                    }],
+                }
+                yield f"data: {json.dumps(data)}\n\n"
         
         # Calculate token counts
         if current_manager.tokenizer:
@@ -4296,7 +4362,7 @@ async def generate_completion_response(
     created = int(time.time())
     
     try:
-        generated_text = await asyncio.to_thread(
+        generated_text = await run_abortable(
             current_manager.generate,
             prompt=prompt,
             max_tokens=max_tokens,

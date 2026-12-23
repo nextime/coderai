@@ -493,8 +493,18 @@ def test_the_text_path_holds_a_slot_across_the_whole_generation():
     assert acq > 0, "the inference path is ungated again"
     stream = src.find("if request.stream:", acq)
     assert 0 < stream, "the slot must be taken BEFORE the stream/non-stream branch"
-    rel = [i for i in range(len(src))
-           if src.startswith("_admission.request_slots.release(_adm_held)", i)]
+    # The slot goes back through one helper, beside `_release_instance`, which
+    # hands it back once however often it is called (a cancelled request reaches
+    # it from more than one place).
+    helper = src.find("def _release_all():", acq)
+    assert acq < helper < stream, "the release helper must be set up before the branch"
+    body = src[helper:stream]
+    assert "held, _adm_held = _adm_held, False" in body, (
+        "the helper must give the slot back once, not on every call")
+    assert "_admission.request_slots.release(held)" in body
+    assert "_release_instance()" in body
+    rel = [i for i in range(stream, len(src))
+           if src.startswith("_release_all()", i)]
     assert len(rel) == 2, (
         f"expected one release per branch, found {len(rel)}")
     for i in rel:

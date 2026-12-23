@@ -25,7 +25,8 @@ import asyncio
 import threading
 from typing import AsyncGenerator, Dict, List, Optional
 
-from codai.backends.base import (ModelBackend, RemoteStreamError, call_sink,
+from codai.api.http_call import HttpCall, or_undo, stream_sse
+from codai.backends.base import (ModelBackend, RemoteStreamError, call_sink, closing_stream,
                                  merge_tool_call_deltas, messages_for_the_wire,
                                  sink_get, sink_put)
 
@@ -549,8 +550,11 @@ class RunpodBackend(ModelBackend):
                         payload["response_format"] = response_format
                     if tools:
                         payload["tools"] = tools
-                    r = pod_http.post(base + "/chat/completions", json=payload,
-                                      headers=self._auth(bearer), timeout=3600)
+                    # A cut call leaves this block as CallAborted, so it is never
+                    # taken below for a pod that stopped answering.
+                    with HttpCall(getattr(self, "_model_id", "")):
+                        r = pod_http.post(base + "/chat/completions", json=payload,
+                                          headers=self._auth(bearer), timeout=3600)
                 except requests.exceptions.ConnectionError:
                     # Nothing answered at all: the pod is gone. Once, on a
                     # fresh pod — a second refusal is a real outage.
@@ -559,6 +563,11 @@ class RunpodBackend(ModelBackend):
                     if attempt == 2:
                         raise
                     continue
+                except BaseException:
+                    # Cancelled, or timed out: nothing below runs, so the pod is
+                    # given back here or never.
+                    release()
+                    raise
                 try:
                     try:
                         self._check(r)
@@ -615,7 +624,9 @@ class RunpodBackend(ModelBackend):
         try:
             for attempt in (1, 2):
                 # Pod acquire may provision (blocking) — do it off the event loop.
-                base, release, bearer = await asyncio.to_thread(self._acquire_endpoint)
+                # A client may leave during it; the pod is then released on arrival.
+                base, release, bearer = await or_undo(
+                    asyncio.to_thread(self._acquire_endpoint), lambda got: got[1]())
                 payload = self._chat_payload(messages, max_tokens, temperature, top_p, stop,
                                              True, logprobs=logprobs,
                                              top_logprobs=top_logprobs,
@@ -629,10 +640,12 @@ class RunpodBackend(ModelBackend):
                     payload["tools"] = tools
                 sent = False
                 try:
-                    async for chunk in self._stream(base + "/chat/completions", payload,
-                                                    delta_key="delta", bearer=bearer):
-                        sent = True
-                        yield chunk
+                    async with closing_stream(self._stream(
+                            base + "/chat/completions", payload,
+                            delta_key="delta", bearer=bearer)) as chunks:
+                        async for chunk in chunks:
+                            sent = True
+                            yield chunk
                 except requests.exceptions.ConnectionError:
                     # Refused before a byte arrived: the pod is gone. Drop it
                     # and go again on a fresh one, once.
@@ -669,9 +682,11 @@ class RunpodBackend(ModelBackend):
                               top_p: float = 1.0, stop=None, repeat_penalty: float = 1.0,
                               presence_penalty: float = 0.0,
                               frequency_penalty: float = 0.0) -> AsyncGenerator[str, None]:
-        async for chunk in self.generate_chat_stream(
-                [{"role": "user", "content": prompt}], max_tokens, temperature, top_p, stop):
-            yield chunk
+        async with closing_stream(self.generate_chat_stream(
+                [{"role": "user", "content": prompt}], max_tokens, temperature, top_p,
+                stop)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     # ------------------------------------------------------------------ #
     # SSE streaming
@@ -679,9 +694,6 @@ class RunpodBackend(ModelBackend):
     async def _stream(self, url: str, payload: dict, delta_key: str,
                       bearer: str = "") -> AsyncGenerator[str, None]:
         import json
-        loop = asyncio.get_event_loop()
-        queue: asyncio.Queue = asyncio.Queue()
-        _SENTINEL = object()
         # Whether we are inside a reconstructed <think> block for THIS stream.
         _thought = {"open": False}
         # THIS stream's own accumulators, and the store for the call that opened
@@ -701,7 +713,7 @@ class RunpodBackend(ModelBackend):
             setattr(self, "_last_" + key, value)      # the no-sink fallback
         headers = self._auth(bearer)
 
-        def _handle_line(line: str) -> bool:
+        def _handle_line(line: str, emit) -> bool:
             if not line or not line.startswith("data:"):
                 return False
             data = line[len("data:"):].strip()
@@ -744,12 +756,12 @@ class RunpodBackend(ModelBackend):
                 if not _thought["open"]:
                     _thought["open"] = True
                     think = "<think>" + think
-                loop.call_soon_threadsafe(queue.put_nowait, think)
+                emit(think)
             if text:
                 if _thought["open"]:
                     _thought["open"] = False
                     text = "</think>" + text
-                loop.call_soon_threadsafe(queue.put_nowait, text)
+                emit(text)
             # A streamed tool call arrives as deltas and carries no content at
             # all, so it cannot travel in the text this generator yields.
             _calls = merge_tool_call_deltas(_acc["tool_calls"],
@@ -769,39 +781,13 @@ class RunpodBackend(ModelBackend):
                 _publish("finish_reason", _fr)
             return bool(_fr)
 
-        def _worker():
-            import requests
-            try:
-                with pod_http.post(url, json=payload, headers=headers,
-                                   stream=True, timeout=3600) as r:
-                    # Not raise_for_status(): it discards the body, which on a
-                    # 404 is the pod telling us which models it actually has.
-                    self._check(r)
-                    buf = b""
-                    done = False
-                    for bchunk in r.iter_content(chunk_size=8192):
-                        if not bchunk:
-                            continue
-                        buf += bchunk
-                        while b"\n" in buf:
-                            raw, buf = buf.split(b"\n", 1)
-                            if _handle_line(raw.decode("utf-8", "replace").strip()):
-                                done = True
-                                break
-                        if done:
-                            break
-                    if not done and buf.strip():
-                        _handle_line(buf.decode("utf-8", "replace").strip())
-            except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, exc)
-            finally:
-                loop.call_soon_threadsafe(queue.put_nowait, _SENTINEL)
+        def _post():
+            return pod_http.post(url, json=payload, headers=headers,
+                                 stream=True, timeout=3600)
 
-        threading.Thread(target=_worker, daemon=True).start()
-        while True:
-            item = await queue.get()
-            if item is _SENTINEL:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+        # self._check, not raise_for_status(): that discards the body, which on a
+        # 404 is the pod telling us which models it actually has.
+        async with closing_stream(stream_sse(
+                _post, self._check, _handle_line, getattr(self, "_model_id", ""))) as events:
+            async for text in events:
+                yield text

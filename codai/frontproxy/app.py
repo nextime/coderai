@@ -14,6 +14,7 @@ model work. It streams requests/responses (incl. SSE) to the engine chosen by
 UI stays live even while an engine is busy loading a model.
 """
 
+import asyncio
 import json
 import re
 import sys
@@ -63,6 +64,8 @@ _API_AUTH_EXEMPT = {
 }
 from starlette.background import BackgroundTask
 
+from codai.api.disconnect import ClientGone, ManagedStream, unless_client_left
+from codai.api.http_call import or_undo
 from codai.frontproxy.registry import EngineRegistry
 from codai.frontproxy.engine_supervisor import EngineSupervisor
 from codai.frontproxy import router as _router
@@ -105,16 +108,19 @@ _SYSTEM_PATHS = (
 )
 
 
+#: Engine backends that proxy a model server over HTTP, as _required_cap names
+#: them. Their engine stops the model when it is disconnected, see
+#: FrontProxy._stops_with_its_client. A test holds this list to the manager's,
+#: which cannot be imported here: it brings torch with it.
+_HTTP_BACKENDS = {"ds4", "kt", "vllm", "llamasrv", "llamampere", "strata",
+                  "qwenflash", "magnitude", "maya", "glmflashlite", "runpod"}
+
 #: Non-streaming inference: how often, how long apart, and on which engine
 #: statuses the front retries (the engine declined before doing any work). The
 #: streaming path has the same budget, behind keepalives: 6 tries, 5 s apart.
 _NONSTREAM_RETRIES = 5
 _NONSTREAM_RETRY_S = 5.0
 _NONSTREAM_RETRY_STATUS = {425, 429, 503}
-
-
-class _ClientGone(Exception):
-    """The client disconnected while the front was waiting to retry."""
 
 
 async def _client_gone(request) -> bool:
@@ -815,6 +821,7 @@ class FrontProxy:
         # ~5min) and at the broker protocol level (periodic `pending` keepalives
         # keep the relay deadline extended).
         _RETRY_STATUS = {425, 429, 500, 502, 503, 504}
+        rp_resp = None
         try:
             for _attempt in range(_MAX_TRIES):
                 _last = (_attempt >= _MAX_TRIES - 1)
@@ -891,6 +898,13 @@ class FrontProxy:
                 await rp_resp.aclose()
                 break
         finally:
+            if rp_resp is not None:
+                # The relay may have been dropped between two chunks: the engine
+                # stops the model when this connection closes.
+                try:
+                    await rp_resp.aclose()
+                except Exception:
+                    pass
             engine.exit_request(_rid)
             if _qkey is not None:
                 await self.reqqueue.release(_qkey)
@@ -1040,6 +1054,7 @@ class FrontProxy:
                        # list should display so each model shows once, by its id.
                        "model_id": (m.get("id") or m.get("path")
                                     or m.get("alias") or "").strip() or None,
+                       "service_url": bool(str(m.get("service_url") or "").strip()),
                        "engine_fallback": bool(m.get("engine_fallback")),
                        # Per-model concurrency ceiling — the front queue sizes its
                        # gate to this so it never over-subscribes the engine.
@@ -1230,7 +1245,8 @@ class FrontProxy:
             # request that merely needs one — the admin page asking what the
             # fleet is doing — queues behind a pod boot. Its own pool.
             from codai.api.thread_pool import run_on_pod_pool
-            handle, url = await run_on_pod_pool(pool.acquire)
+            handle, url = await or_undo(
+                run_on_pod_pool(pool.acquire), lambda got: pool.release(got[0]))
         except Exception as exc:
             print("[runpod-spill] pod acquire failed, falling back to local: %s" % exc,
                   flush=True)
@@ -1253,11 +1269,13 @@ class FrontProxy:
                 _hdrs["Authorization"] = f"Bearer {_key}"
             rp_req = self._long.build_request("POST", dest, headers=_hdrs, content=body)
             rp_resp = await self._long.send(rp_req, stream=True)
-        except Exception as exc:
+        except BaseException as exc:
             try:
                 pool.release(handle)
             except Exception:
                 pass
+            if not isinstance(exc, Exception):
+                raise                       # the client left; nothing to fall back for
             print("[runpod-spill] pod request failed, falling back to local: %s" % exc,
                   flush=True)
             return None
@@ -1278,15 +1296,18 @@ class FrontProxy:
 
     async def _spill_to_runpod(self, model, trigger, request, path, body_bytes):
         """Burst one request to RunPod, as a Response. None = stay local."""
-        opened = await self._spill_open(model, trigger, path, body_bytes)
+        opened = await unless_client_left(
+            request, self._spill_open(model, trigger, path, body_bytes))
         if opened is None:
             return None
         rp_resp, done = opened
-        return StreamingResponse(
+        # Not a background task: that is skipped when sending fails, and a pod
+        # that is never handed back keeps billing.
+        return ManagedStream(
             rp_resp.aiter_raw(), status_code=rp_resp.status_code,
             headers=dict(self._filter_headers(rp_resp.headers, _DROP_RESP)),
             media_type=rp_resp.headers.get("content-type"),
-            background=BackgroundTask(done))
+            on_close=done)
 
     async def _spill_chunks(self, model, trigger, path, body_bytes):
         """Burst one request to RunPod, as raw chunks for the SSE generator path.
@@ -1389,6 +1410,22 @@ class FrontProxy:
             return bool(self._model_info(model).get("max_instances"))
         except Exception:
             return False
+
+    def _stops_with_its_client(self, engine, path: str, model) -> bool:
+        """Whether dropping a non-streaming request stops the work behind it.
+
+        True for text from a model server the engine reaches over HTTP: it closes
+        that connection and the server stops. A model running INSIDE the engine
+        cannot be interrupted mid-answer. Dropping its request would free the
+        queue slot and the card here while it still generates, and the next model
+        would be loaded on top of it -- so such a request is held to its end, as
+        it always was."""
+        if not (path or "").rstrip("/").endswith("/completions"):
+            return False
+        if getattr(engine, "remote", False):
+            return True             # a node's own front makes this same decision
+        return bool(self._model_info(model).get("service_url")
+                    or self._required_cap(path, model) in _HTTP_BACKENDS)
 
     def _swap_owner_key(self, engine, model: Optional[str], path: Optional[str] = None) -> str:
         """The model identity that determines GPU residency for the swap gate. Same
@@ -2535,8 +2572,8 @@ class FrontProxy:
                     self._record_activity(model, self._task_kind(path), _status, _started,
                                           engine=engine, headers=request.headers)
 
-        return StreamingResponse(_gen(), status_code=200,
-                                 media_type="text/event-stream")
+        return ManagedStream(_gen(), status_code=200,
+                             media_type="text/event-stream")
 
     def _cooling_engines(self) -> list:
         """Which engines are in thermal cooldown right now (for the Tasks banner).
@@ -2887,10 +2924,13 @@ class FrontProxy:
                     # fall through and queue locally, exactly as before.
             try:
                 if not _slot_held:
-                    await self.reqqueue.acquire(
-                        _qkey, self._model_capacity(model), self._queue_max_waiting(),
-                        rid=engine.name + ":" + (model or ""), model=model or "",
-                        engine=engine.name)
+                    async def _wait_for_slot():
+                        await self.reqqueue.acquire(
+                            _qkey, self._model_capacity(model),
+                            self._queue_max_waiting(),
+                            rid=engine.name + ":" + (model or ""), model=model or "",
+                            engine=engine.name)
+                    await unless_client_left(request, _wait_for_slot())
             except QueueFull:
                 # Local model at capacity — burst to RunPod if spillover is enabled
                 # for the concurrency case; else 503.
@@ -2909,11 +2949,29 @@ class FrontProxy:
         # Shared-GPU swap gate (all inference kinds, incl. image/video): wait for the
         # card if a different model currently owns it, so this forward never contends.
         _swap_tok = _rate_tok = None
+
+        async def _give_back():
+            if _qkey is not None:
+                await self.reqqueue.release(_qkey)
+            self._swap_release(_swap_tok)
+            self._rate_release(_rate_tok)
+
+        # Watched only once the body is in: listening for the disconnect reads
+        # from the same channel the body arrives on.
+        _client = (request if method == "POST" and body_bytes is not None
+                   and _router.is_inference_path(path) else None)
         try:
-            _swap_tok = await self._swap_acquire(engine, model, path, method)
-            _rate_tok = await self._rate_acquire(engine, path, method)
+            _swap_tok = await unless_client_left(
+                _client, self._swap_acquire(engine, model, path, method))
+            _rate_tok = await unless_client_left(
+                _client, self._rate_acquire(engine, path, method))
+        except (ClientGone, asyncio.CancelledError):
+            await _give_back()
+            raise
         except Exception:
             pass
+        if not self._stops_with_its_client(engine, path, model):
+            _client = None
 
         rp_req = self._lc(engine, path).build_request(
             method, url, headers=self._eh(engine, headers), params=request.query_params,
@@ -2929,7 +2987,8 @@ class FrontProxy:
         _started = _t.time()
         try:
             await self._engine_up(engine, f"request for {model or path}")
-            rp_resp = await self._lc(engine, path).send(rp_req, stream=True)
+            rp_resp = await unless_client_left(
+                _client, self._lc(engine, path).send(rp_req, stream=True))
             # A NON-streaming inference request gets the same wait the streaming
             # path has: the engine answers 503 while the model is not resident
             # yet (loading, or freeing host RAM / VRAM for it), and the streaming
@@ -2954,23 +3013,27 @@ class FrontProxy:
                         await rp_resp.aclose()
                     except Exception:
                         pass
-                    import asyncio as _asyncio
-                    await _asyncio.sleep(_NONSTREAM_RETRY_S)
+                    # The engine is doing nothing for us meanwhile, so whatever
+                    # serves the model, leaving ends the wait here.
+                    await unless_client_left(request, asyncio.sleep(_NONSTREAM_RETRY_S))
                     if await _client_gone(request):
                         print(f"[front] {model or path}: client left during the retry "
                               f"wait; not retrying", flush=True)
                         # Released by the handler below; nobody reads the answer.
-                        raise _ClientGone()
+                        raise ClientGone()
                     rp_req = self._lc(engine, path).build_request(
                         method, url, headers=self._eh(engine, headers),
                         params=request.query_params, content=body_bytes)
-                    rp_resp = await self._lc(engine, path).send(rp_req, stream=True)
-        except Exception as exc:
+                    rp_resp = await unless_client_left(
+                        _client, self._lc(engine, path).send(rp_req, stream=True))
+        except BaseException as exc:
             engine.exit_request(_rid)
-            if _qkey is not None:
-                await self.reqqueue.release(_qkey)
-            self._swap_release(_swap_tok)
-            self._rate_release(_rate_tok)
+            await _give_back()
+            if isinstance(exc, ClientGone):
+                print(f"[front] {model or path}: client left after "
+                      f"{_t.time() - _started:.1f}s; request dropped", flush=True)
+            if isinstance(exc, ClientGone) or not isinstance(exc, Exception):
+                raise
             return JSONResponse(
                 {"error": f"Engine#{engine.id} unreachable: {exc}"}, status_code=502)
 
@@ -3004,10 +3067,7 @@ class FrontProxy:
                 await rp_resp.aclose()
             finally:
                 engine.exit_request(_rid)
-                if _qkey is not None:
-                    await self.reqqueue.release(_qkey)
-                self._swap_release(_swap_tok)
-                self._rate_release(_rate_tok)
+                await _give_back()
                 if _meta is not None:
                     self._record_activity(model, self._task_kind(path),
                                           rp_resp.status_code, _started,
@@ -3068,12 +3128,13 @@ class FrontProxy:
                 await _release()
 
         resp_headers = self._filter_headers(rp_resp.headers, _DROP_RESP)
-        return StreamingResponse(
+        return ManagedStream(
             _relay_iter(),
             status_code=rp_resp.status_code,
             headers=dict(resp_headers),
             media_type=rp_resp.headers.get("content-type"),
             background=BackgroundTask(_release),
+            on_close=_release,
         )
 
     # ----------------------------------------------------------------- status

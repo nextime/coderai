@@ -16,6 +16,7 @@
 
 """Base classes for model backends."""
 
+import contextlib
 import contextvars
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, List, Optional
@@ -78,6 +79,28 @@ class RemoteStreamError(RuntimeError):
     Raised from an SSE reader so it reaches the caller as a failure rather than
     as a stream that ended early -- see the proxy backends' _handle_line.
     """
+
+
+@contextlib.asynccontextmanager
+async def closing_stream(stream):
+    """Close ``stream`` when the block ends, however it ends.
+
+    ``async for x in inner: yield x`` does not: a generator closed or abandoned at
+    its own ``yield`` leaves ``inner`` to the garbage collector, and the model
+    server behind it generating until that comes round. ``contextlib.aclosing``,
+    for anything iterable -- not every backend's stream is a real generator.
+    """
+    try:
+        yield stream
+    finally:
+        await close_stream(stream)
+
+
+async def close_stream(stream) -> None:
+    """Close ``stream`` if it can be closed. Harmless when it already ended."""
+    close = getattr(stream, "aclose", None)
+    if close is not None:
+        await close()
 
 
 class ModelBackend(ABC):
