@@ -635,9 +635,11 @@ class FrontProxy:
                     _qkey, self._model_capacity(model), self._queue_max_waiting(),
                     rid=engine.name + ":" + (model or ""), model=model or "",
                     engine=engine.name)
-            except QueueFull:
+            except BaseException as exc:
                 self._swap_release(_swap_tok)
                 self._rate_release(_rate_tok)
+                if not isinstance(exc, QueueFull):
+                    raise                   # cancelled while queued
                 return {"status_code": 503,
                         "headers": {"content-type": "application/json"},
                         "body": b'{"error":"Server busy: the generation queue is '
@@ -791,9 +793,11 @@ class FrontProxy:
                     _qkey, self._model_capacity(model), self._queue_max_waiting(),
                     rid=engine.name + ":" + (model or ""), model=model or "",
                     engine=engine.name)
-            except QueueFull:
+            except BaseException as exc:
                 self._swap_release(_swap_tok)
                 self._rate_release(_rate_tok)
+                if not isinstance(exc, QueueFull):
+                    raise                   # cancelled while queued
                 yield ('data: {"error":"Server busy: the generation queue is full, '
                        'please retry shortly."}\n\n')
                 return
@@ -2372,6 +2376,9 @@ class FrontProxy:
         _RETRY = 5.0
         _RETRY_STATUS = {425, 429, 500, 502, 503, 504}
 
+        def _granted(fut) -> bool:
+            return fut.done() and not fut.cancelled() and fut.exception() is None
+
         async def _gen():
             _qkey = None
             _acq = None
@@ -2511,7 +2518,9 @@ class FrontProxy:
                     _acq.cancel()
                 if _rid is not None:
                     engine.exit_request(_rid)
-                if _qkey is not None and (_acq is None or _acq.done()):
+                # Only a slot that was granted: a refused acquire (queue full) is
+                # done too, and releasing for it let one request too many run.
+                if _qkey is not None and (_acq is None or _granted(_acq)):
                     try:
                         await self.reqqueue.release(_qkey)
                     except Exception:
@@ -2519,6 +2528,8 @@ class FrontProxy:
                 # Release / cancel the shared-GPU swap slot.
                 if _swap_acq is not None and not _swap_acq.done():
                     _swap_acq.cancel()
+                elif _swap_acq is not None and _swap_tok is None and _granted(_swap_acq):
+                    _swap_tok = (_gate, _skey)      # granted as the client left
                 self._swap_release(_swap_tok)
                 if _router.is_inference_path(path):
                     self._record_activity(model, self._task_kind(path), _status, _started,
