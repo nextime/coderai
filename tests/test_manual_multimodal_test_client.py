@@ -180,6 +180,9 @@ def test_main_uses_fastapi_app_instance_for_state_and_server(monkeypatch):
         "pipelines_data": [],
     })()
 
+    # main() starts this on a thread, and it is no stand-in: it copies GGUFs out of
+    # the HuggingFace cache and deletes the repos it copied.
+    monkeypatch.setattr(main_module, "_migrate_hf_gguf_to_gguf_cache", lambda *a: None)
     monkeypatch.setattr(main_module, "parse_args", lambda: fake_args)
     monkeypatch.setattr(main_module, "ConfigManager", lambda path: type("CfgMgr", (), {
         "load": lambda self: fake_config,

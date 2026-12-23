@@ -135,10 +135,13 @@ def test_a_bare_name_never_reaches_requests(monkeypatch):
     assert download_model("qwen38-vision") is None
 
 
-def test_a_real_url_still_reaches_requests(monkeypatch):
+def test_a_real_url_still_reaches_requests(monkeypatch, tmp_path):
     import requests
     from codai.models.cache import download_model
     seen = {}
+    # The download is a stub, the cache was the real one: every run left a one-byte
+    # "model" in it.
+    monkeypatch.setenv("CODERAI_CACHE_DIR", str(tmp_path))
 
     # A one-byte body, not an empty one. download_model now refuses a download
     # that delivered nothing ("the server sent no data for ..."), which is

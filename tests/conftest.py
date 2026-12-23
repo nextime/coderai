@@ -41,6 +41,12 @@ import sys
 import tempfile
 import threading
 
+# Before anything a test imports: see the module for what it is there to prevent.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _cache_guard  # noqa: E402
+
+_cache_guard.install()
+
 _PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 RSS_LIMIT_MB = int(os.environ.get("CODERAI_TEST_RSS_LIMIT_MB") or 6144)
@@ -151,6 +157,18 @@ def pytest_sessionfinish(session, exitstatus):
             os.unlink(ABORT_LOG)
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _no_test_changes_a_real_model_cache():
+    """The guard refuses the operation; this makes sure somebody hears of it when
+    the code under test swallowed the error. A background thread may be caught in
+    the test after the one that started it."""
+    _cache_guard.refused.clear()
+    yield
+    refused = list(_cache_guard.refused)
+    _cache_guard.refused.clear()
+    assert not refused, f"tried to change a real model cache: {refused[:3]}"
 
 
 @pytest.fixture(autouse=True)
